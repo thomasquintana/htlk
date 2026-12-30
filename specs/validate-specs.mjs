@@ -11,7 +11,8 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const files = ["htlk-ir-syntax-reference.md", "compiler-spec.md", "runtime-spec.md",
   "mcp-spec.md", "../docs/user-guide.md", "../docs/mcp-guide.md",
   "examples/README.md", "examples/modules/README.md", "README.md", "standard-library-reference.md",
-  "inspection-reference.md", "execution-journal-spec.md", "execution-checkpoint-spec.md"];
+  "inspection-reference.md", "execution-journal-spec.md", "execution-checkpoint-spec.md",
+  "execution-storage-spec.md"];
 const docs = files.map(name => ({ name, text: fs.readFileSync(path.join(root, name), "utf8") }));
 const signatures = fs.readFileSync(path.join(root, "../docs/function-signatures.md"), "utf8");
 const reference = docs.find(doc => doc.name === "standard-library-reference.md").text;
