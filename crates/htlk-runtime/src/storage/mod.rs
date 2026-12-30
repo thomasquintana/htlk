@@ -4,6 +4,11 @@ use htlk_executable::digest::{Digest, hash_bytes};
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+mod memory;
+pub use memory::MemoryBlobs;
+#[cfg(test)]
+mod tests;
+
 /// Stable, payload-free storage failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlobError {
