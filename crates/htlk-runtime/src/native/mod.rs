@@ -274,6 +274,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../store/mcp/url/state/registration.rs"),
     include_bytes!("../store/mcp/url/state/consent.rs"),
     include_bytes!("../store/mcp/url/schema.sql"),
+    include_bytes!("../storage/mod.rs"),
     b"rusqlite=0.43.0;features=bundled,cache,fallible_uint",
     b"postgres=0.19.14;tokio-postgres=0.7.18;postgres-native-tls=0.5.3;native-tls=0.2.18",
 ];

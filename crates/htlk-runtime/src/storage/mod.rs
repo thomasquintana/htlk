@@ -1,0 +1,265 @@
+//! Trusted byte storage for portable execution. Possession grants raw access;
+//! applications must enforce authorization and retention above this layer.
+use htlk_executable::digest::{Digest, hash_bytes};
+use std::{fmt, future::Future, pin::Pin, sync::Arc};
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Stable, payload-free storage failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlobError {
+    /// Invalid namespace, length, or range.
+    Invalid,
+    /// Configured object limit exceeded.
+    Limit,
+    /// No object at this key.
+    Missing,
+    /// An existing object or response failed verification.
+    Corrupt,
+    /// Provider failure. Reconcile writes by key before progressing.
+    Unavailable,
+}
+
+impl fmt::Display for BlobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "object storage: {self:?}")
+    }
+}
+
+impl std::error::Error for BlobError {}
+
+/// Provider's declared persistence model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// Process-local testing only.
+    Ephemeral,
+    /// Qualified for restart under the host's documented failure model.
+    Durable,
+}
+
+/// A validated namespace and the digest of the exact stored bytes.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct BlobKey {
+    namespace: Arc<str>,
+    digest: Digest,
+}
+
+impl BlobKey {
+    /// Storage namespace, independent of run identities.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// SHA-256 over the complete object.
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    /// Relative portable path, without a provider URL or credentials.
+    pub fn path(&self) -> String {
+        let text = self.digest.to_string();
+        let hex = &text["sha256:".len()..];
+        format!("{}/objects/{}/{hex}", self.namespace, &hex[..2])
+    }
+}
+
+/// Create-only outcome. Existing data must be independently verified.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Creation {
+    /// All bytes were atomically stored at the declared durability.
+    Created,
+    /// The key existed and was left untouched.
+    Existing,
+}
+
+/// Future that may borrow the provider and request for one operation.
+pub type Transfer<'a, T> = Pin<Box<dyn Future<Output = Result<T, BlobError>> + Send + 'a>>;
+
+/// Application adapter. Never overwrite or expose partial writes. On cancellation
+/// an in-progress create may finish; keep staging protection until reconciled.
+/// Do not include provider diagnostics or credentials in returned errors.
+pub trait BlobProvider: Send + Sync {
+    /// Declared restart guarantee.
+    fn durability(&self) -> Durability;
+
+    /// Atomically create or report a collision without modifying existing data.
+    fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation>;
+
+    /// Return exact object length or `Missing`.
+    fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64>;
+
+    /// Stream one object in order, propagating sink errors and bounding buffers.
+    fn read<'a>(&'a self, key: &'a BlobKey, sink: &'a mut BlobSink) -> Transfer<'a, ()>;
+
+    /// Remove an object, succeeding also when already absent.
+    fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()>;
+}
+
+/// A single bounded transfer. No unverified data is released to callers.
+pub struct BlobSink {
+    limit: usize,
+    bytes: Vec<u8>,
+}
+
+impl BlobSink {
+    /// Maximum remaining response size.
+    pub fn remaining(&self) -> usize {
+        self.limit - self.bytes.len()
+    }
+
+    /// Append one fragment.
+    ///
+    /// # Errors
+    /// Rejects excess data before appending it.
+    pub fn push(&mut self, fragment: &[u8]) -> Result<(), BlobError> {
+        if fragment.len() > self.remaining() {
+            return Err(BlobError::Limit);
+        }
+        self.bytes
+            .try_reserve(fragment.len())
+            .map_err(|_| BlobError::Limit)?;
+        self.bytes.extend_from_slice(fragment);
+        Ok(())
+    }
+}
+
+/// Namespace-bound immutable object client. Stream large histories as separate
+/// bounded objects; each transfer buffers at most one object's logical contents.
+#[derive(Clone)]
+pub struct Blobs {
+    namespace: Arc<str>,
+    provider: Arc<dyn BlobProvider>,
+    limit: usize,
+}
+
+impl Blobs {
+    /// Bind a provider to a single namespace and a nonzero byte limit.
+    ///
+    /// # Errors
+    /// Rejects nonportable names or unusable limits.
+    pub fn new(
+        namespace: &str,
+        provider: Arc<dyn BlobProvider>,
+        limit: usize,
+    ) -> Result<Self, BlobError> {
+        if !(1..=128).contains(&namespace.len())
+            || !namespace
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !(1..=isize::MAX as usize).contains(&limit)
+        {
+            return Err(BlobError::Invalid);
+        }
+        Ok(Self {
+            namespace: namespace.into(),
+            provider,
+            limit,
+        })
+    }
+
+    /// Maximum bytes of one object.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Declared restart guarantee.
+    pub fn durability(&self) -> Durability {
+        self.provider.durability()
+    }
+
+    /// Bind a content digest to this namespace.
+    pub fn key(&self, digest: Digest) -> BlobKey {
+        BlobKey {
+            namespace: self.namespace.clone(),
+            digest,
+        }
+    }
+
+    /// Collect bounded chunks up to EOF before starting immutable publication.
+    ///
+    /// # Errors
+    /// Rejects read errors, oversized streams and storage failures.
+    pub async fn put_stream(&self, mut input: impl AsyncRead + Unpin) -> Result<Digest, BlobError> {
+        let mut sink = BlobSink {
+            limit: self.limit,
+            bytes: Vec::new(),
+        };
+        let mut chunk = [0; 8192];
+        loop {
+            let size = (sink.remaining() + 1).min(chunk.len());
+            let count = input
+                .read(&mut chunk[..size])
+                .await
+                .map_err(|_| BlobError::Unavailable)?;
+            if count == 0 {
+                return self.put(sink.bytes).await;
+            }
+            sink.push(&chunk[..count])?;
+        }
+    }
+
+    /// Store bytes once. A duplicate is successful only after exact verification.
+    ///
+    /// # Errors
+    /// Fails on excess length, corrupt existing data or provider failure.
+    pub async fn put(&self, bytes: Vec<u8>) -> Result<Digest, BlobError> {
+        if bytes.len() > self.limit {
+            return Err(BlobError::Limit);
+        }
+        let digest = hash_bytes(&bytes);
+        let size = bytes.len();
+        if self.provider.create(&self.key(digest), bytes).await? == Creation::Existing {
+            self.get(digest, Some(size)).await?;
+        }
+        Ok(digest)
+    }
+
+    /// Obtain unverified metadata without reading content.
+    ///
+    /// # Errors
+    /// Fails if absent, unavailable or too large.
+    pub async fn length(&self, digest: Digest) -> Result<usize, BlobError> {
+        let size = self.provider.length(&self.key(digest)).await?;
+        if size > self.limit as u64 {
+            return Err(BlobError::Limit);
+        }
+        Ok(size as usize)
+    }
+
+    /// Read and verify the whole object against its digest and optional exact size.
+    ///
+    /// # Errors
+    /// Fails on invalid size, provider error, truncation or digest mismatch.
+    pub async fn get(&self, digest: Digest, expected: Option<usize>) -> Result<Vec<u8>, BlobError> {
+        let limit = expected.unwrap_or(self.limit);
+        if limit > self.limit {
+            return Err(BlobError::Limit);
+        }
+        let mut sink = BlobSink { limit, bytes: Vec::new() };
+        self.provider.read(&self.key(digest), &mut sink).await?;
+        if expected.is_some_and(|size| size != sink.bytes.len())
+            || hash_bytes(&sink.bytes) != digest
+        {
+            return Err(BlobError::Corrupt);
+        }
+        Ok(sink.bytes)
+    }
+
+    /// Remove under an exclusive authority deletion reservation.
+    ///
+    /// # Errors
+    /// Reconcile provider failures before releasing the reservation.
+    pub async fn remove(&self, digest: Digest) -> Result<(), BlobError> {
+        self.provider.remove(&self.key(digest)).await
+    }
+}
+
+#[test]
+fn rejects_oversized_fragment_before_copying() {
+    let mut sink = BlobSink {
+        limit: 3,
+        bytes: Vec::new(),
+    };
+    sink.push(b"ab").unwrap();
+    assert_eq!(sink.push(b"cd"), Err(BlobError::Limit));
+    assert_eq!(sink.bytes, b"ab");
+}

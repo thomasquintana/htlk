@@ -8,6 +8,8 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Add bounded, namespace-scoped immutable object storage to `htlk-runtime`.
+  The source-pinned native identity changes; recompile new admissions.
 - Specify portable CBOR journal batches, streamed checkpoints and immutable
   storage publication, including visibility rules for dependent pure proposals.
 - CI runs quality checks and coverage backends in parallel. Mutation testing
