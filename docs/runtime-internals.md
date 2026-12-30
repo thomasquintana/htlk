@@ -107,6 +107,40 @@ expression/source decisions must not become eager database reads when adapting a
 backend. Recovery rebuilds derived indexes from authoritative metadata, and replay
 does not acquire provider capabilities.
 
+### What run replay does not restore
+
+`ReplayState` reconstructs a run header, revisioned records, internal command
+receipts and the original start receipt. For recovery or export, compare those
+facts with the following independent state. A successful replay alone does not
+qualify a backup for resuming execution.
+
+| State outside a single run replay | Why it matters |
+| --- | --- |
+| `graphs`, `graph_provenance` | The fingerprint identifies bytes but cannot supply them. Preserve every origin, including pre-extension definitions, and detached protected reports. Re-admit with the exact linked implementations. |
+| `runtime_identity`, `host_receipts`, other run headers | Namespace, allocated ID blocks (including gaps), time across runs and the **current** binding of a reusable admission key cannot be inferred from one creation receipt. Never restore an old lease as permission to execute. |
+| `value_blobs`, references from other runs | Metadata identifies the required bytes. A tombstone in a different producing run can affect a historical read. Rebuild `artifact_producers` from validated metadata, preserving uniqueness across runs. |
+| `inspection_clock`, `inspection_commits`, `inspection_runs`, `inspection_headers`, `inspection_record_keys`, `inspection_changes` | Per-run sequences cannot recover inter-run commit order, ordinal assignment or which logical steps were one physical transaction. Preserve pins and cursor boundaries. |
+| `outbox`, application consumer offsets | Acknowledging delivery changes pending bits without appending a run event. Application change-feed offsets have a different lifetime from outbox acknowledgments. |
+| `late_responses` | Diagnostic evidence is separate from accepted attempt outcomes; it cannot authorize progress. |
+| `mcp_owners`, `mcp_epochs`, `mcp_interactions`, `mcp_receipts`, `mcp_events`, `mcp_late_results` | Preserve generations, session IDs, counters, outstanding claims, protected replies, delivery and settlement separately, including host-only sessions. |
+| `mcp_url_*`, `mcp_resource_subscriptions`, `mcp_subscription_*` | Consent, completion, protected required errors and links, consumer intent and operation outcomes have their own concurrency and retry rules. |
+| `mcp_received_tasks`, `mcp_received_task_cancel_receipts`, `mcp_remote_tasks` | Preserve task identity, underlying work, acceptance, snapshots, errors and final evidence. A cancelled task does not prove that its underlying work never ran. |
+
+`record_heads` and `checkpoint_payloads` hold current records; historical versions
+can reference payloads no longer current. `commands` and journal-backed pure
+receipts are two physical representations of committed command identity.
+PostgreSQL's `htlk_metadata` and `htlk_opaque_keys` enforce layout and exact
+identity checks, not graph decisions. Retain sequences and constraints when
+restoring a physical schema. Live sockets, workers and process-local handles
+cannot be recovered by copying tables.
+
+For a consistent cut, preserve both sides of compound publications in the
+operation table above. In particular, a callback claim and ancestor reservation
+must agree even when the callback owner has its own journal. Creation and
+initialization can be separate logical events but a single visible commit.
+Reading each table independently while owners continue writing can combine
+states that never coexisted.
+
 ### Historical inspection projections
 
 `append_event` queues bounded record identities for `inspection_headers`,
