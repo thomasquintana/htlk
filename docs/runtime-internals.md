@@ -31,6 +31,53 @@ authentication, value checks, and application authorization. `StoreConfig` bound
 codec metadata, page sizes, and busy timeout. Structured errors omit database paths,
 submitted values, and raw SQLite diagnostics.
 
+### Storage operation inventory
+
+This is a map of the `Store` boundary in `crates/htlk-runtime/src/store/`.
+It groups operations by the facts they consume, not by SQL statement count.
+For example, one `commit_execution` can publish many records, and a single
+logical decision can require several reads before the write. Both drivers
+implement the same domain operations.
+
+| Concern | Operations | Consumers and data |
+| --- | --- | --- |
+| Registration | `store_graph`, `graph_bytes`, `attach_provenance`, `provenance` | Admission, reload, detached source evidence, historical definitions |
+| Admission | `reserve_run_id`, `coordinator_time`, `host_receipt`, `create_run`, `initialize_run` | Namespace, time watermark, principal-scoped retry, root and initial inputs |
+| Ownership | `acquire`/`acquire_inner`, `renew`/`renew_for`, `park_run` | Supervisor and coordinators; fence, expiry, next eligible time |
+| Discovery | `running_runs`, `due_runs`, `parked_at`, `parked_deadline`, `deadlines` | Work eligibility, host handoff and deadline enforcement |
+| Scheduling | `scheduling_page`, `invocation_group`, `run_header` | Header sequence, trusted time, scopes and invocation working set |
+| Current state | `record`, `find_record`, `records`, `inspection_records`, `record_protection` | Selected checkpoints, control, recovery and authorized live inspection |
+| Decisions | `commit`, `commit_execution`, `commit_with_artifacts`, `commit_pure_batch`, `commit_graph_response`, `terminal_receipt` | Acceptance, cancellation, extension, provider evidence and host commands |
+| Values | `stage_artifact`, `artifact_metadata`, `artifact_bytes`, `artifact_bytes_limited` | Staging, authorization, bounded value reads and verification |
+| Recovery and retention | `verify_artifacts`, `recover_artifacts`, `expire_artifact`, `collect_garbage`, `save_late_response` | Producer validation/rebuild, tombstones, collection and separate late evidence |
+| Delivery | `journal`, `pending_outbox`, `acknowledge` | Ordered replay and recoverable, independently acknowledged hints |
+| History | `inspection_position`, `inspection_position_at`, `open_inspection_snapshot`, `inspection_runs`, `inspection_changes` | Committed positions, discovery and independent change consumers |
+| Pinned data | `inspection_record`, `inspection_record_page`, `inspection_journal`, `inspection_artifact`, `inspection_artifact_origin` | Versioned navigation, history and selected values |
+| Operations | `checkpoint_payload_bytes`, write and publication metrics | Storage accounting and performance diagnostics |
+
+MCP also persists work outside a graph. The following operations are grouped by
+owner and interaction lifetimes; an epoch is not an execution lease.
+
+| Concern | Operations |
+| --- | --- |
+| Authority | `acquire_mcp_owner`, `renew_mcp_owner`, `release_mcp_owner`, `validate_mcp_owner`, `mcp_owner_usage`, `open_mcp_epoch`, `close_mcp_epoch`, `mcp_session`, `run_client_metadata` |
+| Intake | `receive_mcp_interaction`, `receive_run_mcp_interaction`, `receive_mcp_child_interaction`, `validate_run_mcp_interactions` |
+| Dispatch | `claim_mcp_host_operation`, `claim_mcp_native_operation`, `begin_mcp_work`, `complete_mcp_work`, `cancel_mcp_work`, `settle_mcp_work` |
+| Evidence | `submit_mcp_reply`, `record_mcp_cancelled_reply`, `record_mcp_delivery`, `retain_mcp_native_outcome`, `retain_mcp_late_reply` |
+| Queries | `mcp_interaction`, `mcp_interaction_ids`, `mcp_interaction_state`, `mcp_journal`, `mcp_late_replies`, `mcp_work_outcome`, `mcp_host_work_evidence` |
+| URL | `track_mcp_url_callback`, `record_mcp_url_required_error`, `submit_mcp_url_consent`, `complete_mcp_url_interaction`, `mcp_url_addresses`, `mcp_url_interaction`, `mcp_url_required_error` |
+| Subscriptions | `set_mcp_subscription_intent`, `claim_mcp_subscription`, `settle_mcp_subscription`, `restore_mcp_subscription`, `mcp_subscription`, `mcp_subscriptions` |
+| Received tasks | `create_mcp_received_task`, `set_mcp_received_task_input`, `record_mcp_received_task_acceptance_delivery`, `cancel_mcp_received_task`, `cancel_mcp_received_task_request`, `mcp_received_task_cancel_receipt`, `mcp_received_task`, `mcp_received_tasks` |
+| Remote tasks | `claim_mcp_remote_task`, `accept_mcp_remote_task`, `update_mcp_remote_task`, `resolve_mcp_remote_task`, `inspect_mcp_remote_task_intent`, `record_mcp_remote_task_create_error`, `record_mcp_remote_task_retrieval_error` |
+
+Provisioning (`initialize`, `open`, `in_memory`, `initialize_with_options`,
+`open_with_options`, `in_memory_with_options`, `close`), partition selection
+(`StorePartitions::new`, `with_limit`, `positions`)
+and worker dispatch (`start`, `open`, `open_in_memory`, `call`, `read`, `write_run`,
+`close`) manage connections and routing. They are not graph events. Application
+catalogs, dashboards and search indexes are consumers of authorized summaries;
+they cannot stand in for current state, pinned history or recovery evidence.
+
 ### Storage operation boundaries
 
 Backend implementations preserve the following compound operations. Preparation
