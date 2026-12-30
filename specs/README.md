@@ -12,6 +12,7 @@ point, use the [user guide](../docs/user-guide.md).
 | [Compiler specification](compiler-spec.md) | Catalogs, source packages/modules, interface reports, static verification, composition, canonical representation, and identity. |
 | [Runtime specification](runtime-spec.md) | Execution, effects, authorization, persistence, recovery, extension, and stable failures. |
 | [Portable execution journal](execution-journal-spec.md) | Immutable segments, logical event order and physical publication batches ([CDDL](execution-journal.cddl)). |
+| [Execution checkpoints](execution-checkpoint-spec.md) | Streamed checkpoint pages, complete state and restoration. |
 | [MCP result specification](mcp-spec.md) | Result envelopes, extraction, assessments, and schema inference/adoption. |
 | [MCP client specification](mcp-client-spec.md) | Bidirectional client services, session ownership, interactions, delivery, and recovery; consult the linked conformance inventory for implementation status. |
 | [EBNF](htlk-ir.ebnf) | Machine-readable source grammar, checked against the language reference. |
