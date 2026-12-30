@@ -134,7 +134,7 @@ pub enum JournalEvent {
 }
 
 impl JournalEvent {
-    fn parse(value: &str) -> Result<Self, StoreError> {
+    pub(crate) fn parse(value: &str) -> Result<Self, StoreError> {
         match value {
             "artifact_expired" => Ok(Self::ArtifactExpired),
             "terminal_receipt" => Ok(Self::TerminalReceipt),

@@ -4,6 +4,8 @@ use htlk_executable::digest::{Digest, hash_bytes};
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+pub mod codec;
+
 #[cfg(unix)]
 mod filesystem;
 #[cfg(unix)]
@@ -154,12 +156,7 @@ impl Blobs {
         provider: Arc<dyn BlobProvider>,
         limit: usize,
     ) -> Result<Self, BlobError> {
-        if !(1..=128).contains(&namespace.len())
-            || !namespace
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            || !(1..=isize::MAX as usize).contains(&limit)
-        {
+        if !valid_namespace(namespace) || !(1..=isize::MAX as usize).contains(&limit) {
             return Err(BlobError::Invalid);
         }
         Ok(Self {
@@ -285,6 +282,13 @@ impl Blobs {
     pub async fn remove(&self, digest: Digest) -> Result<(), BlobError> {
         self.provider.remove(&self.key(digest)).await
     }
+}
+
+fn valid_namespace(namespace: &str) -> bool {
+    (1..=128).contains(&namespace.len())
+        && namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 #[test]

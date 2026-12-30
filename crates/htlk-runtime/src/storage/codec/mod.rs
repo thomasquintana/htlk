@@ -1,0 +1,106 @@
+//! Deterministic portable objects. Decoding verifies structure, not authority.
+use crate::{identity::RunId, store::StoreError};
+use htlk_executable::{cbor::Value, digest::Digest};
+
+mod journal;
+pub use journal::{Batch, Segment};
+
+type Result<T> = std::result::Result<T, StoreError>;
+const INVALID: StoreError = StoreError::Corrupt;
+const VERSION: &str = "0.1";
+
+/// A run in one persistent storage namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stream {
+    /// Portable namespace.
+    pub namespace: String,
+    /// Opaque run name, never a path.
+    pub run: RunId,
+}
+
+impl Stream {
+    fn check(&self) -> Result<()> {
+        require(super::valid_namespace(&self.namespace))
+    }
+
+    fn prefix(&self, kind: &str) -> [Value; 4] {
+        [
+            text(kind),
+            text(VERSION),
+            text(&self.namespace),
+            text(self.run.as_str()),
+        ]
+    }
+
+    fn fields<'a, const N: usize>(&self, kind: &str, value: &'a Value) -> Result<&'a [Value; N]> {
+        self.check()?;
+        let values = list(value)?;
+        require(values.starts_with(&self.prefix(kind)))?;
+        values[4..].try_into().map_err(|_| INVALID)
+    }
+}
+
+fn require(valid: bool) -> Result<()> {
+    valid.then_some(()).ok_or(INVALID)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+fn string(value: &Value) -> Result<&str> {
+    match value {
+        Value::Text(s) => Ok(s),
+        _ => Err(INVALID),
+    }
+}
+
+fn bytes(value: &Value) -> Result<&[u8]> {
+    match value {
+        Value::Bytes(b) => Ok(b),
+        _ => Err(INVALID),
+    }
+}
+
+fn list(value: &Value) -> Result<&[Value]> {
+    match value {
+        Value::Array(items) => Ok(items),
+        _ => Err(INVALID),
+    }
+}
+
+fn fields<const N: usize>(value: &Value) -> Result<&[Value; N]> {
+    list(value)?.try_into().map_err(|_| INVALID)
+}
+
+fn number(value: &Value) -> Result<i64> {
+    match value {
+        Value::Integer(n) if *n >= 0 => Ok(*n),
+        _ => Err(INVALID),
+    }
+}
+
+fn positive(value: &Value) -> Result<i64> {
+    let n = number(value)?;
+    require(n > 0)?;
+    Ok(n)
+}
+
+fn digest(value: &Value) -> Result<Digest> {
+    string(value)?.parse().map_err(|_| INVALID)
+}
+
+fn optional<'a, T>(
+    value: &'a Value,
+    read: impl FnOnce(&'a Value) -> Result<T>,
+) -> Result<Option<T>> {
+    if matches!(value, Value::Null) {
+        Ok(None)
+    } else {
+        read(value).map(Some)
+    }
+}
+
+fn reference(digest: Option<Digest>) -> Value {
+    digest.map_or(Value::Null, |d| text(&d.to_string()))
+}

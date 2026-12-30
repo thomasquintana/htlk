@@ -8,6 +8,7 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Add portable execution history codecs and capability-free reconstruction.
 - Add bounded, namespace-scoped immutable object storage to `htlk-runtime`.
   The source-pinned native identity changes; recompile new admissions.
 - Specify portable CBOR journal batches, streamed checkpoints and immutable
