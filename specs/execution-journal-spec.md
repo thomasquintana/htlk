@@ -66,3 +66,8 @@ reconstruction on error. Replay performs no provider operations, policy decision
 on behalf of the original actor, receipt acknowledgments or authority acquisition.
 Raw journal data is protected content. Internal receipt indexes and delivery bits
 are not portable entry fields.
+
+The [creation vector](examples/execution-journal.json) shows the decoded event
+payload in the final entry field. Encode that array first and insert its bytes
+as a CBOR byte string before hashing the complete segment. Each negative case
+replaces the element at a zero-based index path in the decoded example.

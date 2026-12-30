@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { sourcePackageDigest, encodeSourceValue } from "./source-package-digest.mjs";
+import { checkJournal } from "./validate-journal.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const files = ["htlk-ir-syntax-reference.md", "compiler-spec.md", "runtime-spec.md",
@@ -626,6 +627,7 @@ console.log(JSON.stringify({
   executable_envelope_contract_checked: true,
   stable_failure_codes_checked: failureCodes.size,
   executable_fingerprint_vectors_checked: 2,
+  journal_vectors_checked: checkJournal(crateSource("htlk-runtime/src/store/transitions/mod.rs")),
   contract_syntax_regressions: contractSyntaxRegressions,
   lexical_regressions: invalidLexemes.length + validLexemes.length + 2,
   note: "Syntax and document checks passed; runtime behavior and full CDDL instance validation are not performed."
