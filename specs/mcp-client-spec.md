@@ -47,6 +47,15 @@ Ownership generation checks apply transactionally, independently of local actors
 Transport handles are process-local. Durable records are not proof that a remote
 session or stateful handle survived a process restart.
 
+For [portable storage](execution-storage-spec.md), a host owner retains a
+separate evidence history, never a fabricated graph run. Claims, replies,
+reservations and compound graph callbacks are accepted by the same transactional
+authority as their owner. Uploading evidence or observing it in a cache does
+not authorize dispatch. Publish all affected references atomically, including
+ancestor accounting. Reconcile uncertain results under the original operation
+identity before any further effectful progress. Inspection of a run cannot
+silently join the latest separately mutable session, subscription or task data.
+
 Retiring a host transport or ending a run's original lifetime MUST release its live
 session-registry capacity. A broken active-run session remains sticky until that
 lifetime ends. The native client's bounded `owner_identities` inventory retains

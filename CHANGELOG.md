@@ -8,6 +8,8 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Specify portable CBOR journal batches, streamed checkpoints and immutable
+  storage publication, including visibility rules for dependent pure proposals.
 - CI runs quality checks and coverage backends in parallel. Mutation testing
   targets 12 mutants per shard and runs up to eight shards concurrently.
 - Clarified processing callback execution contexts. The rustdoc correction

@@ -278,6 +278,28 @@ Pure `eval` nodes need no network lease or retry attempt. The coordinator may ca
 
 Preconditions and postconditions use the same engine. Each field contains one Boolean expression; multiple checks are combined with `and` or `or`, not a separate list or block. An omitted field means `true`. A false precondition yields `E_PRECONDITIONS` before the invocation starts its work; a false postcondition yields `E_POSTCONDITIONS` before proposed outputs are accepted and published. A failed postcondition cannot undo external effects already performed. An expression error remains an expression error with the contract site recorded. Contracts cannot invoke an external verifier. An LLM critic or human review is an ordinary MCP/wait node whose result feeds a pure contract or route.
 
+### 6.1 Private pure proposals
+
+A coordinator may prepare multiple dependent pure decisions in a bounded
+in-memory proposal against one committed generation. A later calculation may
+use an earlier provisional result **inside that proposal** only after the
+usual selection, authorization, protection, type, contract and manifest checks.
+Preserve decision order and actual-read influence. Never fetch an unselected
+source or unevaluated branch to populate a proposal. This cannot turn pending
+into absence, start a deadline later or bypass a processing grant. Metered
+execution retains the single-step rule in section 13.
+
+No proposed result is a published artifact. It cannot reach another worker as
+accepted input, a host response, an inspection snapshot, an external operation
+or an independent transaction. Commit every decision in order against preceding
+writes with the output manifest and success checks of section 8, or publish none.
+Record each logical decision in history and expose only the complete physical
+boundary. On conflict discard all dependent proposals and reload authoritative
+facts. Reconciliation precedes recomputation on uncertain commit. Bound bytes,
+decisions, elapsed work and control responsiveness; yield or publish at the
+applicable limit. No database observation is required between such decisions
+when the authorized inputs are resident.
+
 ## 7. MCP dispatch and attempts
 
 An MCP call sends an **argument object**, a collection of named input fields, to a connected service. The reply is first a proposal; it does not become an accepted graph value just because it arrived.
@@ -733,6 +755,21 @@ collection MUST NOT remove bytes required by an accepted artifact. Host-owned an
 run-owned MCP state retain their separate namespaces; compound callback accounting
 and run transitions share the same atomic storage boundary.
 
+### 14.2 Portable persistence
+
+Implementations offering [portable execution storage](execution-storage-spec.md)
+apply the same transaction rules to accepted object references. The
+[journal](execution-journal-spec.md) records committed decisions; a
+[checkpoint](execution-checkpoint-spec.md) shortens replay. A completed upload,
+cache entry or reporting projection alone is not acceptance. Durable
+initialization, ownership and control transitions, waits and their answers,
+approvals, cancellation, extension, suspension and completion require confirmed
+publication before acknowledgment or external visibility. A dispatch requires
+confirmed intent and reservations first. Preserve raw responses before
+normalization. A workflow inspection reads committed state only; its observation
+is reusable only after acceptance. Neither an administrative catalog nor
+checkpoint frequency determines these barriers.
+
 ## 15. Runtime API
 
 An ordinary engine shutdown acknowledges a local stop request. Confirmed
@@ -865,6 +902,15 @@ digest, canonical decoding and typed digest verification, with the original
 protection. The original ceiling inherits the selected-content limit (default
 1 MiB) unless the host explicitly replaces it on the inspector. Neither ceiling
 may exceed the codec document limit. Decoded reads retain their original bound.
+
+Key cached immutable entities by storage and security namespace, identity, and
+exact version or digest. Resolve mutable references against the selected committed
+position. Apply current authorization, expiry and selection limits even on a hit,
+including when downloads are shared. Cache neither grants nor query-dependent
+denials as entity state. Eviction, disabling a cache or losing cache files cannot
+change durable history. Reject corrupt entries and verify replacement bytes.
+Bound memory, disk and in-flight downloads independently. Metadata and content
+selection retain their respective read boundaries on every path.
 
 #### Current application policy and content
 
