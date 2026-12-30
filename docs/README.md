@@ -30,6 +30,7 @@ runtime, and MCP rules, with machine-readable grammar/schema assets. The
 - [MCP client conformance](mcp-conformance.md): version-specific native support and qualification gaps.
 - [Sibling MCP interoperability](mcp-interoperability-2026-11-06.md): dated real-server results and remaining upstream findings.
 - [Runtime internals](runtime-internals.md): private persistence and concurrency invariants.
+- [Portable execution storage](execution-storage.md): target storage boundaries and provider selection.
 - [Changelog](../CHANGELOG.md): user-visible changes and compatibility boundaries.
 
 ## Documentation conventions

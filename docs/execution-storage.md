@@ -1,0 +1,70 @@
+# Portable execution storage: design decisions
+
+This describes the target architecture. For the currently supported SQL stores,
+see [runtime internals](runtime-internals.md#storage-operation-inventory).
+
+## Split the data by who can change it
+
+| Data | Writer | Read path |
+| --- | --- | --- |
+| Proposed pure decisions and values | Fenced coordinator, in bounded memory | Only the same private proposal |
+| Executables, provenance, values, journal batches, checkpoints, indexes and manifests | Immutable object writer | Authorized selection by exact object identity, optionally cached |
+| Current heads, time, ownership, eligibility, receipts, reference arbitration and change positions | Transactional authority | Current read or pinned committed position |
+| Searchable registration and run summaries, reporting totals, archive references | Optional asynchronous catalog consumer | Discovery with an explicit progress position |
+
+The authority decides which immutable objects constitute a committed execution.
+Publication first stores the dependencies, then atomically changes their accepted
+references. Never hold a database transaction across an upload or provider call.
+At acceptance, recheck the expected generation and all mutable predicates, including
+time, authority, budgets, revision, producer and retention constraints. Compound
+changes share one acceptance point. An ambiguous commit requires reconciliation
+of the original identity before any effectful progress.
+
+The catalog cannot contain graph contexts, journal bodies, raw errors, human
+replies, provider payloads or artifact values. Only explicitly selected summaries
+cross that boundary. Its outage delays reporting. Losing access to the authority
+instead stops progress at required barriers, even when both roles share a server.
+
+## Provider selection
+
+Use a host-supplied immutable byte interface. Require bounded put, get, metadata
+and deletion; range access, listing and conditional writes are optimizations.
+Object identities are scoped to the storage namespace, not a bucket URL or a
+local path. A provider with neither conditional create nor trustworthy immutability
+needs an adapter that enforces those guarantees. A listing is never proof of
+acceptance. Memory-only implementations support ephemeral tests.
+
+For the Rust adapter, [Apache `object_store` 0.14.3](https://docs.rs/object_store/0.14.3/object_store/)
+supports streaming responses, ranges, multipart uploads and create-only puts.
+Its Rust 1.95 minimum fits the baseline Rust 1.98 toolchain and its dual
+MIT/Apache-2.0 license fits the workspace. Keep cloud support optional: its
+`aws` feature brings HTTP, TLS, signing and checksum dependencies. Qualify
+create-only behavior and exact-byte readback per provider. Bound chunks before
+allocation, abort incomplete uploads on failure, cap concurrent transfers and
+translate errors without exposing provider paths or payloads.
+
+For a filesystem deployment use a private local root and a single exclusive
+authority owner. The [local adapter](https://docs.rs/object_store/0.14.3/object_store/local/struct.LocalFileSystem.html)
+disables `fsync` by default and its directory synchronization is Unix-specific.
+Durable operation requires qualifying file and directory synchronization, atomic
+publication and restart after interruption on the selected filesystem. A successful
+buffered write alone is insufficient. Multiple hosts should use a shared qualified
+blob store and a PostgreSQL authority for compact transactional facts. Neither
+configuration needs relational execution payloads.
+
+## Compatibility and recovery
+
+Keep a fixed routing assignment for each atomic workload, including retries,
+callbacks and references. Local recovery requires the original authority and
+all committed dependencies. Moving the objects alone is suitable for a verified
+read-only export, not a transfer of execution authority. A controlled handoff
+must quiesce the source and establish a higher fence before resumption.
+
+Never open legacy SQL as a portable store or infer compatibility from `0.1`.
+An explicit offline conversion needs a consistent cut of the
+[non-journal evidence](runtime-internals.md#what-run-replay-does-not-restore),
+content verification, and independent replay comparison. Preserve original
+stores, fingerprints, deadlines, usage, uncertainty and protection. If an exact
+implementation is unavailable, historical inspection may still be possible
+but execution must fail closed. Do not switch writers while a conversion is
+unverified.
