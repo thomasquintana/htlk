@@ -14,6 +14,7 @@ actix = "0.13.6"
 base64 = "0.23.1"
 cbor2 = { version = "=1.2.0", default-features = false }
 half = { version = "=2.7.1", default-features = false }
+aws-sdk-s3 = { version = "=1.168.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 htlk-compiler = { version = "=0.3.0", path = "crates/htlk-compiler" }
 htlk-analyzer = { version = "=0.3.0", path = "crates/htlk-analyzer" }
 htlk-executable = { version = "=0.3.0", path = "crates/htlk-executable" }
@@ -82,6 +83,7 @@ htlk-runtime = { workspace = true, default-features = false }
 default = ["sqlite"]
 sqlite = ["htlk-runtime/sqlite"]
 postgres = ["htlk-runtime/postgres"]
+s3 = ["htlk-runtime/s3"]
 
 [dev-dependencies]
 actix.workspace = true

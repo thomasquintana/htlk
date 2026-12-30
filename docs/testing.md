@@ -20,6 +20,16 @@ Run `bash tools/quality.sh policy "$base"` from the
 quality checks themselves. Negative cases cover rejected dependencies, transferred
 lint suppressions, malformed files, workflow failures and weakened limits.
 
+## Immutable storage conformance
+
+Run `cargo test -p htlk-runtime --locked --lib storage::` to exercise the
+in-memory provider and, on Unix, durable files. To include S3-compatible
+storage, use a disposable loopback MinIO instance with an empty bucket named
+`htlk-conformance` and test-only user/password `htlk-test`/`htlk-disposable`.
+Pass its local port in `HTLK_TEST_MINIO_PORT` and add `--features s3` before
+`--lib`. The suite writes, deliberately corrupts and removes test keys. Discard
+the bucket after the campaign.
+
 ## Goals and measurement
 
 CI and release validation enforce per-crate coverage thresholds from

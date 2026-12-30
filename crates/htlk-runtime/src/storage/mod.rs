@@ -10,6 +10,10 @@ mod filesystem;
 pub use filesystem::FileBlobs;
 mod memory;
 pub use memory::MemoryBlobs;
+#[cfg(feature = "s3")]
+mod provider;
+#[cfg(feature = "s3")]
+pub use provider::S3Blobs;
 #[cfg(test)]
 mod tests;
 

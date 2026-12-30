@@ -37,8 +37,11 @@ acceptance. Memory-only implementations support ephemeral tests.
 For the Rust adapter, [Apache `object_store` 0.14.3](https://docs.rs/object_store/0.14.3/object_store/)
 supports streaming responses, ranges, multipart uploads and create-only puts.
 Its Rust 1.95 minimum fits the baseline Rust 1.98 toolchain and its dual
-MIT/Apache-2.0 license fits the workspace. Keep cloud support optional: its
-`aws` feature brings HTTP, TLS, signing and checksum dependencies. Qualify
+MIT/Apache-2.0 license fits the workspace. Its required `chrono` dependency
+fails the workspace advisory gate ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)).
+Instead, `BlobProvider` accepts application implementations directly. The
+optional `s3` feature accepts a configured AWS Rust SDK client and bucket.
+The host supplies endpoint, credentials, retry and timeout settings. Qualify
 create-only behavior and exact-byte readback per provider. Bound chunks before
 allocation, abort incomplete uploads on failure, cap concurrent transfers and
 translate errors without exposing provider paths or payloads.

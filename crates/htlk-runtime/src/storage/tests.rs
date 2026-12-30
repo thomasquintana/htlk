@@ -1,5 +1,33 @@
 use super::*;
 
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn conditional_s3_provider() {
+    use aws_sdk_s3::{
+        Client, Config,
+        config::{Credentials, Region},
+    };
+    let Ok(port) = std::env::var("HTLK_TEST_MINIO_PORT") else {
+        return;
+    };
+    let port: u16 = port.parse().unwrap();
+    let config = Config::builder()
+        .behavior_version_latest()
+        .force_path_style(true)
+        .endpoint_url(format!("http://127.0.0.1:{port}"))
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new(
+            "htlk-test",
+            "htlk-disposable",
+            None,
+            None,
+            "test",
+        ))
+        .build();
+    let provider = S3Blobs::new(Client::from_conf(config), "htlk-conformance".into());
+    conformance(Arc::new(provider)).await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn durable_provider_reopens_and_cleans_abandoned_writes() {

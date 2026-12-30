@@ -45,9 +45,11 @@ postgres = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 postgres-native-tls = { workspace = true, optional = true }
 native-tls = { workspace = true, optional = true }
+aws-sdk-s3 = { workspace = true, optional = true }
 
 [features]
 default = ["sqlite"]
+s3 = ["dep:aws-sdk-s3"]
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:postgres", "dep:tokio-postgres", "dep:postgres-native-tls", "dep:native-tls"]
 
