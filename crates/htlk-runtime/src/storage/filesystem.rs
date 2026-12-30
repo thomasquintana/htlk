@@ -99,18 +99,21 @@ fn writer(root: &Path) -> Result<File, BlobError> {
     Ok(lock)
 }
 
-fn location(root: &Path, key: &BlobKey, create: bool) -> Result<(PathBuf, PathBuf), BlobError> {
+fn object_directory(
+    root: &Path,
+    key: &BlobKey,
+    shard: &str,
+    create: bool,
+) -> Result<PathBuf, BlobError> {
     // Case-folding volumes must not alias two distinct namespace strings.
     let mut namespace = String::new();
     for byte in key.namespace().bytes() {
         use std::fmt::Write as _;
         write!(namespace, "{byte:02x}").expect("string writes cannot fail");
     }
-    let digest = key.digest().to_string();
-    let hex = &digest["sha256:".len()..];
     let mut dir = root.to_owned();
     let (prefix, suffix) = namespace.split_at(namespace.len().min(128));
-    for name in [format!("n{prefix}"), format!("o{suffix}"), hex[..2].into()] {
+    for name in [format!("n{prefix}"), format!("o{suffix}"), shard.into()] {
         let child = dir.join(name);
         if create {
             match fs::create_dir(&child) {
@@ -124,6 +127,13 @@ fn location(root: &Path, key: &BlobKey, create: bool) -> Result<(PathBuf, PathBu
         directory(&child)?;
         dir = child;
     }
+    Ok(dir)
+}
+
+fn location(root: &Path, key: &BlobKey, create: bool) -> Result<(PathBuf, PathBuf), BlobError> {
+    let digest = key.digest().to_string();
+    let hex = &digest["sha256:".len()..];
+    let dir = object_directory(root, key, &hex[..2], create)?;
     let file = dir.join(hex);
     match file.symlink_metadata() {
         Ok(meta) if meta.is_file() => {},

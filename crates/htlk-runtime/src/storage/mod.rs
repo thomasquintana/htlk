@@ -257,6 +257,27 @@ impl Blobs {
         Ok(sink.bytes)
     }
 
+    /// Read a byte range of an object with a known size. A whole-object digest
+    /// requires verifying even the bytes outside the requested range.
+    ///
+    /// # Errors
+    /// Rejects invalid bounds before I/O, then applies the checks of [`Self::get`].
+    pub async fn range(
+        &self,
+        digest: Digest,
+        size: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<u8>, BlobError> {
+        if range.start > range.end || range.end > size {
+            return Err(BlobError::Invalid);
+        }
+        let mut bytes = self.get(digest, Some(size)).await?;
+        let len = range.len();
+        bytes.copy_within(range, 0);
+        bytes.truncate(len);
+        Ok(bytes)
+    }
+
     /// Remove under an exclusive authority deletion reservation.
     ///
     /// # Errors

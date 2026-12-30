@@ -3,16 +3,20 @@ use super::*;
 #[cfg(feature = "s3")]
 #[tokio::test]
 async fn conditional_s3_provider() {
+    if let Ok(port) = std::env::var("HTLK_TEST_MINIO_PORT") {
+        conformance(s3(port.parse().unwrap())).await;
+    }
+}
+
+#[cfg(feature = "s3")]
+fn s3(port: u16) -> Arc<dyn BlobProvider> {
     use aws_sdk_s3::{
         Client, Config,
         config::{Credentials, Region},
     };
-    let Ok(port) = std::env::var("HTLK_TEST_MINIO_PORT") else {
-        return;
-    };
-    let port: u16 = port.parse().unwrap();
     let config = Config::builder()
         .behavior_version_latest()
+        .request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired)
         .force_path_style(true)
         .endpoint_url(format!("http://127.0.0.1:{port}"))
         .region(Region::new("us-east-1"))
@@ -25,7 +29,7 @@ async fn conditional_s3_provider() {
         ))
         .build();
     let provider = S3Blobs::new(Client::from_conf(config), "htlk-conformance".into());
-    conformance(Arc::new(provider)).await;
+    Arc::new(provider)
 }
 
 #[cfg(unix)]
@@ -63,6 +67,12 @@ async fn ephemeral_provider() {
 }
 
 async fn conformance(provider: Arc<dyn BlobProvider>) {
+    concurrent_clients(provider.clone()).await;
+    validate_names(&provider);
+    verify_objects(provider).await;
+}
+
+fn validate_names(provider: &Arc<dyn BlobProvider>) {
     for bad in [
         "",
         ".",
@@ -80,6 +90,9 @@ async fn conformance(provider: Arc<dyn BlobProvider>) {
         ));
     }
     assert!(Blobs::new("test", provider.clone(), 0).is_err());
+}
+
+async fn verify_objects(provider: Arc<dyn BlobProvider>) {
     let first = Blobs::new("Test-1_a", provider.clone(), 3).unwrap();
     let second = Blobs::new("test-1_a", provider.clone(), 3).unwrap();
     let digest = hash_bytes(b"abc");
@@ -117,6 +130,119 @@ async fn conformance(provider: Arc<dyn BlobProvider>) {
     // Inject wrong bytes behind a valid key, including on duplicate upload.
     provider.create(&key, b"xyz".to_vec()).await.unwrap();
     assert_eq!(first.get(digest, None).await, Err(BlobError::Corrupt));
+    assert_eq!(first.range(digest, 3, 1..2).await, Err(BlobError::Corrupt));
     assert_eq!(first.put(b"abc".to_vec()).await, Err(BlobError::Corrupt));
     first.remove(digest).await.unwrap();
+}
+
+async fn concurrent_clients(provider: Arc<dyn BlobProvider>) {
+    let client = || Blobs::new("race", provider.clone(), 65536).unwrap();
+    let (a, b) = (client(), client());
+    let bytes = vec![0x42; 65536];
+    let digest = hash_bytes(&bytes);
+    assert_eq!(b.range(digest, 1, 0..2).await, Err(BlobError::Invalid));
+    let (x, y, read) = tokio::join!(
+        a.put(bytes.clone()),
+        b.put_stream(&bytes[..]),
+        a.get(digest, None)
+    );
+    assert_eq!(x, Ok(digest));
+    assert_eq!(y, Ok(digest));
+    if read != Err(BlobError::Missing) {
+        assert_eq!(read.unwrap(), bytes);
+    }
+    assert_eq!(
+        b.range(digest, bytes.len(), 1..4).await.unwrap(),
+        &bytes[1..4]
+    );
+    b.remove(digest).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_before_eof_does_not_publish_a_prefix() {
+    use tokio::io::AsyncWriteExt;
+    let blobs = Blobs::new("cancel", Arc::new(MemoryBlobs::default()), 16).unwrap();
+    let (mut tx, rx) = tokio::io::duplex(1);
+    let writer = blobs.clone();
+    let task = tokio::spawn(async move { writer.put_stream(rx).await });
+    tx.write_all(b"ab").await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    for bytes in [b"a".as_slice(), b"ab"] {
+        assert_eq!(
+            blobs.get(hash_bytes(bytes), None).await,
+            Err(BlobError::Missing)
+        );
+    }
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn conditional_protocol_and_safe_errors() {
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blobs = Blobs::new("wire", s3(listener.local_addr().unwrap().port()), 3).unwrap();
+    let peer = tokio::spawn(async move {
+        for (method, status) in [
+            ("PUT", 200),
+            ("PUT", 412),
+            ("GET", 200),
+            ("HEAD", 200),
+            ("GET", 200),
+            ("DELETE", 204),
+            ("HEAD", 404),
+            ("GET", 403),
+            ("PUT", 403),
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            respond(socket, method, status).await;
+        }
+    });
+    let digest = blobs.put(b"abc".to_vec()).await.unwrap();
+    assert_eq!(blobs.put(b"abc".to_vec()).await, Ok(digest));
+    assert_eq!(blobs.length(digest).await, Ok(3));
+    assert_eq!(blobs.get(digest, Some(1)).await, Err(BlobError::Limit));
+    blobs.remove(digest).await.unwrap();
+    assert_eq!(blobs.length(digest).await, Err(BlobError::Missing));
+    assert_eq!(blobs.get(digest, None).await, Err(BlobError::Unavailable));
+    assert_eq!(
+        blobs.put(b"abc".to_vec()).await,
+        Err(BlobError::Unavailable)
+    );
+    peer.await.unwrap();
+}
+
+#[cfg(feature = "s3")]
+async fn respond(mut socket: tokio::net::TcpStream, method: &str, status: u16) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut request = BufReader::new(&mut socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(request.read_line(&mut headers).await.unwrap(), 0);
+    }
+    assert!(headers.starts_with(&format!("{method} /htlk-conformance/wire/objects/ba/")));
+    if method == "PUT" {
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("if-none-match: *\r\n")
+        );
+        let mut payload = [0; 3];
+        request.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"abc");
+    }
+    let len = if matches!(method, "GET" | "HEAD") && status == 200 {
+        3
+    } else {
+        0
+    };
+    let body = if len == 3 && method == "GET" {
+        "abc"
+    } else {
+        ""
+    };
+    let response = format!(
+        "HTTP/1.1 {status} test\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
 }
