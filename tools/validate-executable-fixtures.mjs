@@ -163,7 +163,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'store/mcp/tasks/mod.rs', 'store/mcp/tasks/admission.rs', 'store/mcp/tasks/control.rs', 'store/mcp/tasks/cancellation.rs', 'store/mcp/tasks/lifecycle.rs', 'store/mcp/tasks/records.rs', 'store/mcp/tasks/schema.sql', 'store/mcp/remote/mod.rs', 'store/mcp/remote/intent.rs', 'store/mcp/remote/outcomes.rs', 'store/mcp/remote/errors.rs', 'store/mcp/remote/records.rs', 'store/mcp/remote/schema.sql',
     'store/mcp/subscriptions/mod.rs', 'store/mcp/subscriptions/records.rs', 'store/mcp/subscriptions/intent.rs', 'store/mcp/subscriptions/settlement.rs', 'store/mcp/subscriptions/schema.sql',
     'store/mcp/url/mod.rs', 'store/mcp/url/state/mod.rs', 'store/mcp/url/state/inspection.rs', 'store/mcp/url/state/errors.rs', 'store/mcp/url/state/registration.rs', 'store/mcp/url/state/consent.rs', 'store/mcp/url/schema.sql',
-    'storage/mod.rs', 'storage/memory.rs',
+    'storage/mod.rs', 'storage/memory.rs', 'storage/filesystem.rs',
   ]),
   Buffer.from('rusqlite=0.43.0;features=bundled,cache,fallible_uint'),
   Buffer.from('postgres=0.19.14;tokio-postgres=0.7.18;postgres-native-tls=0.5.3;native-tls=0.2.18'),

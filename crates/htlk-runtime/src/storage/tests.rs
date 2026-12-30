@@ -1,5 +1,32 @@
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_provider_reopens_and_cleans_abandoned_writes() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = std::env::temp_dir().join(format!("htlk-blobs-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let files = Arc::new(FileBlobs::open(&root).await.unwrap());
+    assert_eq!(files.durability(), Durability::Durable);
+    conformance(files.clone()).await;
+    let name = "X".repeat(128);
+    let blobs = Blobs::new(&name, files, 10).unwrap();
+    let digest = blobs.put(b"restart".to_vec()).await.unwrap();
+    drop(blobs);
+    let pending = root.join(".htlk-pending");
+    fs::write(&pending, b"partial").unwrap();
+    let reopened = Arc::new(FileBlobs::open(&root).await.unwrap());
+    assert!(!pending.exists());
+    let blobs = Blobs::new(&name, reopened.clone(), 10).unwrap();
+    assert_eq!(blobs.get(digest, None).await.unwrap(), b"restart");
+    let link = root.join("n61");
+    symlink(&root, &link).unwrap();
+    assert!(FileBlobs::open(link).await.is_err());
+    let invalid = Blobs::new("a", reopened, 10).unwrap();
+    assert_eq!(invalid.put(vec![1]).await, Err(BlobError::Invalid));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn ephemeral_provider() {
     let provider = Arc::new(MemoryBlobs::default());

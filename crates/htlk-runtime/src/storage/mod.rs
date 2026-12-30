@@ -4,6 +4,10 @@ use htlk_executable::digest::{Digest, hash_bytes};
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[cfg(unix)]
+mod filesystem;
+#[cfg(unix)]
+pub use filesystem::FileBlobs;
 mod memory;
 pub use memory::MemoryBlobs;
 #[cfg(test)]
