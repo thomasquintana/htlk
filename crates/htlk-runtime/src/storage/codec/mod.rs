@@ -2,8 +2,12 @@
 use crate::{identity::RunId, store::StoreError};
 use htlk_executable::{cbor::Value, digest::Digest};
 
+mod index;
 mod journal;
+mod manifest;
+pub use index::{Index, IndexKey};
 pub use journal::{Batch, Segment};
+pub use manifest::Manifest;
 
 type Result<T> = std::result::Result<T, StoreError>;
 const INVALID: StoreError = StoreError::Corrupt;
@@ -103,4 +107,26 @@ fn optional<'a, T>(
 
 fn reference(digest: Option<Digest>) -> Value {
     digest.map_or(Value::Null, |d| text(&d.to_string()))
+}
+
+fn status(value: &Value) -> Result<crate::records::RunStatus> {
+    use crate::records::RunStatus;
+    match string(value)? {
+        "running" => Ok(RunStatus::Running),
+        "succeeded" => Ok(RunStatus::Succeeded),
+        "failed" => Ok(RunStatus::Failed),
+        "cancelled" => Ok(RunStatus::Cancelled),
+        _ => Err(INVALID),
+    }
+}
+
+impl From<super::BlobError> for StoreError {
+    fn from(error: super::BlobError) -> Self {
+        match error {
+            super::BlobError::Invalid | super::BlobError::Limit => Self::Invalid,
+            super::BlobError::Missing => Self::Missing,
+            super::BlobError::Corrupt => Self::Corrupt,
+            super::BlobError::Unavailable => Self::Closed,
+        }
+    }
 }

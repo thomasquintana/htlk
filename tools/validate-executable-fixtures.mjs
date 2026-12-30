@@ -165,6 +165,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'store/mcp/url/mod.rs', 'store/mcp/url/state/mod.rs', 'store/mcp/url/state/inspection.rs', 'store/mcp/url/state/errors.rs', 'store/mcp/url/state/registration.rs', 'store/mcp/url/state/consent.rs', 'store/mcp/url/schema.sql',
     'storage/mod.rs', 'storage/memory.rs', 'storage/filesystem.rs', 'storage/provider.rs',
     'storage/codec/mod.rs', 'storage/codec/journal.rs',
+    'storage/codec/manifest.rs', 'storage/codec/index.rs',
   ]),
   Buffer.from('aws-sdk-s3=1.168.0'),
   Buffer.from('rusqlite=0.43.0;features=bundled,cache,fallible_uint'),
