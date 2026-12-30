@@ -1,0 +1,24 @@
+segment = ["htlk.journal", "0.1", namespace: tstr, run: tstr,
+           first: positive, last: positive, previous: digest / null, [+ batch]]
+batch = [id: tstr, first: positive, last: positive, [+ entry]]
+entry = [sequence: positive, kind, "0.1", actor: tstr, timestamp: millis,
+         causation: tstr, command: tstr / null, payload: bstr]
+kind = "run_created" / "run_initialized" / "ownership_acquired" /
+       "ownership_renewed" / "ownership_parked" / "records_committed" /
+       "terminal_receipt" / "artifact_expired"
+positive = 1..9223372036854775807
+millis = 0..9223372036854775807
+digest = tstr .regexp "sha256:[0-9a-f]{64}"
+creation = [fingerprint: digest, root: digest]
+initialization = [body, [principal: tstr, method: tstr, fingerprint: digest,
+                         key: tstr, request: digest, expiry: millis]]
+lease = [owner: tstr, fence: positive, time: millis]
+decision = [owner: tstr, fence: positive, body]
+body = [[* write], status: terminal / null, root: creation / null, expected: digest / null]
+terminal = "succeeded" / "failed" / "cancelled"
+write = [family, id: tstr, previous: positive / null, final: bool, payload: value]
+family = "scope" / "invocation" / "guard" / "binding" / "manifest" /
+         "attempt" / "response" / "wait" / "reply" / "approval" /
+         "reservation" / "usage" / "artifact" / "cancellation" / "extension" /
+         "loop" / "timer" / "observation" / "tombstone"
+value = null / bool / int / float / tstr / bstr / [* value] / {* tstr => value}
