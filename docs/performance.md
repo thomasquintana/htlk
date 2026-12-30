@@ -160,6 +160,54 @@ prepares. Setup and output/replay verification sit outside the measured workload
 The runner leaves its generated `htlk_perf_cap_*` schemas in the disposable
 databases; remove those databases when finished.
 
+## Execution storage baseline: `8f3c445`
+
+Release build on Apple M4 Max, Rust 1.98.0, local SQLite files and PostgreSQL
+18.7 in Docker on loopback. Run the setup above with statement profiling enabled,
+then use a new output directory:
+
+```console
+python3 tools/performance.py --suite baseline --cases serial,chain_8,artifact_16k --runs 12 --trials 3 --output target/storage-baseline --postgres-container htlk-perf --postgres-statements
+```
+
+Each cell is the median of three trials. Each trial measures 12 arrivals after
+8 SQLite or 4 PostgreSQL warm-ups. `serial` uses one outstanding request;
+the other cases allow 16 on SQLite and 2 on PostgreSQL. Compare changes within
+each configuration. The p95 is the maximum of 12 observations, not a tail SLO.
+
+| Backend / case | Runs/s | p95 ms | Write calls/run | Write calls/node | Median journal entries/run | Stored checkpoint bytes/run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SQLite serial | 82.45 | 12.76 | 10.05 | 10.05 | 10 | 8,024 |
+| SQLite chain_8 | 63.59 | 188.70 | 38.05 | 4.76 | 38 | 32,757 |
+| SQLite artifact_16k | 261.09 | 45.94 | 10.05 | 10.05 | 10 | 7,858 |
+| PostgreSQL serial | 6.14 | 178.23 | 10.06 | 10.06 | 10 | 8,024 |
+| PostgreSQL chain_8 | 1.29 | 3,130.84 | 38.06 | 4.76 | 38 | 32,912 |
+| PostgreSQL artifact_16k | 6.58 | 365.91 | 10.06 | 10.06 | 10 | 8,013 |
+
+| PostgreSQL case | Statement calls/run | Statement calls/node | Journal payload bytes/run | Value blob bytes/run |
+| --- | ---: | ---: | ---: | ---: |
+| serial | 782.94 | 782.94 | 10,252 | 17 |
+| chain_8 | 2,414.19 | 301.77 | 41,605 | 17 |
+| artifact_16k | 786.88 | 786.88 | 10,252 | 16,387 |
+
+Divide `write_operations`, `checkpoint_stored_bytes` and PostgreSQL
+`postgres_statements.total_calls` by all runs including warm-up, then divide
+calls by 8 for the chain's per-node figure. Write calls count row-changing
+operations on execution handles, not SQL statements. Statement totals include
+the observer, setup, verification and profiling queries. Neither normalized
+measure isolates a node or counts network round trips. For byte counts, use
+the trial's `postgres_schema` as the search path before removing the container:
+
+```sql
+SELECT (SELECT count(*) FROM runs) AS runs,
+       (SELECT sum(octet_length(payload)) FROM journal) AS journal_bytes,
+       (SELECT sum(octet_length(value_bytes)) FROM value_blobs) AS value_bytes;
+```
+
+These are logical payload sizes, excluding indexes and WAL. The chain forwards
+the same input; immutable value bytes are shared across producers. Increasing
+the payload changes value storage without duplicating it inside every event.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.
