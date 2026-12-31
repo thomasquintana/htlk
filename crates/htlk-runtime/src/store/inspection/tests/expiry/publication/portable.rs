@@ -64,7 +64,12 @@ async fn pinned_metadata_never_fetches_values_and_hot_hits_recheck_current_right
         checkpoint: None,
         index,
     };
-    check(&blobs, &head, &artifact).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        check(&blobs, &head, &artifact),
+    )
+    .await
+    .unwrap();
 }
 
 async fn check(blobs: &Blobs, head: &Manifest, artifact: &PreparedArtifact) {
@@ -79,6 +84,12 @@ async fn check(blobs: &Blobs, head: &Manifest, artifact: &PreparedArtifact) {
     let cached = resolver(8192);
     let uncached = resolver(0);
     let policy = Access(Cell::new(Some(StoreError::Fenced)));
+    for bound in [0, Limits::default().max_document_bytes + 1] {
+        assert_eq!(
+            cached.value(head, id, bound, &policy).await,
+            Err(StoreError::Invalid)
+        );
+    }
     let meta = cached.metadata(head, id, &policy).await.unwrap();
     assert_eq!(meta.artifact_id(), id);
     let size = artifact.bytes().len();
