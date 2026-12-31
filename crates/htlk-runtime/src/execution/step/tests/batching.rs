@@ -2,6 +2,140 @@ use super::super::schedule::Tick;
 use super::*;
 
 #[actix::test]
+async fn cold_inputs_and_existing_guards_stop_a_private_slice_before_another_commit() {
+    let (runtime, context, lease, _) = waiting_run().await;
+    let records = |family| crate::execution::control::all(&runtime, &lease, family);
+    let guard = records(RecordFamily::Guard).await.unwrap().remove(0).key;
+    let artifact = records(RecordFamily::Artifact).await.unwrap()[0]
+        .key
+        .id
+        .parse()
+        .unwrap();
+    let before = runtime.store.run_header(lease.run_id()).await.unwrap();
+    let write = || insert(RecordFamily::Usage, "test", Value::Integer(1), false);
+    for input in [false, true] {
+        let draft = PureDraft {
+            max_bytes: 65536,
+            guards: [guard.id.clone()].into(),
+            ..Default::default()
+        };
+        PURE_DRAFT
+            .scope(draft.into(), async {
+                let reader = runtime.artifact_reader();
+                assert!(selected(&reader, &context, artifact).is_none());
+                assert_eq!(
+                    scheduling_record(&runtime, &lease, &guard)
+                        .await
+                        .unwrap()
+                        .key,
+                    guard
+                );
+                commit(&runtime, &lease, "first".into(), vec![write()], None)
+                    .await
+                    .unwrap();
+                if input {
+                    let resolver = crate::execution::artifacts::WorkerArtifactResolver::new(
+                        reader,
+                        context.clone(),
+                    );
+                    assert!(resolver.read_on_worker(artifact).is_err());
+                } else {
+                    assert!(matches!(
+                        scheduling_record(&runtime, &lease, &guard).await,
+                        Err(StoreError::Conflict)
+                    ));
+                }
+                assert!(matches!(
+                    commit(&runtime, &lease, "second".into(), vec![], None).await,
+                    Err(RuntimeError::Storage(StoreError::Conflict))
+                ));
+                assert_eq!(PURE_DRAFT.with(|d| d.borrow().steps.len()), 1);
+            })
+            .await;
+        assert_eq!(
+            runtime.store.run_header(lease.run_id()).await.unwrap(),
+            before
+        );
+    }
+}
+
+#[actix::test]
+async fn expired_scope_and_unaffordable_guard_index_leave_the_run_unchanged() {
+    let (mut runtime, _, lease, _) = waiting_run().await;
+    let scope = root_state(&runtime, &lease).await;
+    let before = runtime.store.run_header(lease.run_id()).await.unwrap();
+    let deadline = number(&scope.record.payload, "deadline_ms").unwrap();
+    let reducer = Tick {
+        runtime: &runtime,
+        lease: &lease,
+        now: deadline,
+        sequence: before.sequence,
+        pure_batch_steps: 8,
+    };
+    assert!(matches!(
+        reducer.batch_local(&scope, 0).await,
+        Err(RuntimeError::Storage(StoreError::Deadline(
+            FailureCode::Timeout
+        )))
+    ));
+    let guards = runtime
+        .store
+        .guard_keys(lease.run_id(), 65536)
+        .await
+        .unwrap()
+        .unwrap();
+    let size = guards.iter().map(|g| g.len() + 96).sum::<usize>();
+    assert!(size > 0);
+    Arc::get_mut(&mut runtime).unwrap().options.max_draft_bytes = 4 * size - 1;
+    let reducer = Tick {
+        runtime: &runtime,
+        lease: &lease,
+        now: deadline,
+        sequence: before.sequence,
+        pure_batch_steps: 8,
+    };
+    assert_eq!(reducer.batch_local(&scope, 0).await.unwrap(), None);
+    assert_eq!(
+        runtime.store.run_header(lease.run_id()).await.unwrap(),
+        before
+    );
+}
+
+#[actix::test]
+async fn private_finality_and_revision_conflicts_discard_the_proposal() {
+    let (runtime, _, lease) = start_scope(chain(), 65536).await;
+    let before = runtime.store.run_header(lease.run_id()).await.unwrap();
+    for (closed, expected) in [(false, None), (false, Some(2)), (true, Some(1))] {
+        let draft = PureDraft {
+            max_bytes: 65536,
+            ..Default::default()
+        };
+        PURE_DRAFT
+            .scope(draft.into(), async {
+                let mut write = insert(RecordFamily::Usage, "account", Value::Integer(1), closed);
+                commit(&runtime, &lease, "one".into(), vec![write.clone()], None)
+                    .await
+                    .unwrap();
+                write.expected_revision = expected;
+                write.payload = Value::Integer(2);
+                assert!(matches!(
+                    commit(&runtime, &lease, "two".into(), vec![write.clone()], None).await,
+                    Err(RuntimeError::Storage(StoreError::Conflict))
+                ));
+                let private = scheduling_record(&runtime, &lease, &write.key)
+                    .await
+                    .unwrap();
+                assert_eq!((private.payload, private.revision), (Value::Integer(1), 1));
+            })
+            .await;
+    }
+    assert_eq!(
+        runtime.store.run_header(lease.run_id()).await.unwrap(),
+        before
+    );
+}
+
+#[actix::test]
 async fn stopped_workers_and_metered_grants_cannot_publish_a_speculative_slice() {
     let (runtime, _, lease) = start_scope(chain(), 65536).await;
     tick(runtime.clone(), lease.clone(), 1).await.unwrap();

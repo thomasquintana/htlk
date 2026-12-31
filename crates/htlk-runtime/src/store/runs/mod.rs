@@ -404,4 +404,62 @@ mod tests {
             );
         });
     }
+
+    #[tokio::test]
+    async fn exported_initialization_preserves_host_retry_identity_after_checkpoint_restore() {
+        use crate::storage::{
+            Blobs, MemoryBlobs,
+            codec::{Checkpoint, Dependencies, export_journal},
+        };
+        let (store, prepared, request) = setup().await;
+        let fp = prepared.fingerprint;
+        let run = store
+            .initialize_run(
+                prepared,
+                request.owned(),
+                AdmissionTime::Relative(1000),
+                100,
+            )
+            .await
+            .unwrap();
+        let lease = store
+            .acquire(&run, "worker".into(), 1010, 2000)
+            .await
+            .unwrap();
+        store.renew(&lease, 1020, 3000).await.unwrap();
+        let header = store.run_header(&run).await.unwrap();
+        store
+            .park_run(&lease, 1030, header.sequence, 1500, false)
+            .await
+            .unwrap();
+        let pin = store.open_inspection_snapshot(&run, None).await.unwrap();
+        let blobs = Blobs::new("archive", Arc::new(MemoryBlobs::default()), 65536).unwrap();
+        let manifest = export_journal(&store, &pin, &blobs).await.unwrap();
+        let codec =
+            Checkpoint::new(&manifest.stream, &blobs, &store.config().limits, 1, 32).unwrap();
+        let state = codec.replay(&manifest, 8).await.unwrap();
+        let mut deps = Dependencies::default();
+        deps.origins.insert(
+            fp,
+            blobs
+                .put(store.graph_bytes(fp).await.unwrap())
+                .await
+                .unwrap(),
+        );
+        let root = codec.write(&state, manifest.segment, &deps).await.unwrap();
+        let recovered = codec.restore(root).await.unwrap().state;
+        assert_eq!(recovered.header(), pin.header());
+        assert_eq!(recovered.eligible_at_ms(), 1500);
+        let receipt = recovered.start_receipt().unwrap();
+        assert_eq!(receipt.principal, request.principal);
+        assert_eq!(receipt.fingerprint, fp);
+        assert_eq!(receipt.idempotency_key, request.key);
+        assert_eq!(receipt.request_digest, request.digest);
+        for t in [1099, 1100] {
+            assert_eq!(
+                store.host_receipt(&request, t).await.unwrap().is_some(),
+                t < receipt.expires_at_ms
+            );
+        }
+    }
 }

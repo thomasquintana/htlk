@@ -8,6 +8,55 @@ use htlk_executable::digest::hash_bytes;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn coincident_identifiers_are_disjoint_across_record_versions_and_index_domains() {
+    let limits = Limits::default();
+    let stream = Stream {
+        namespace: "ns".into(),
+        run: RunId::new("r".into(), &limits).unwrap(),
+    };
+    let store = Blobs::new("ns", Arc::new(MemoryBlobs::default()), 4096).unwrap();
+    let index = Index::new(&stream, &store, &limits, 2, 16).unwrap();
+    let key = RecordKey {
+        family: RecordFamily::Scope,
+        id: "1".into(),
+    };
+    let keys = || {
+        [
+            IndexKey::Record(&key, 1),
+            IndexKey::Record(&key, 2),
+            IndexKey::Artifact("1"),
+            IndexKey::Evidence("late", "1"),
+            IndexKey::Evidence("mcp", "1"),
+            IndexKey::Origin(hash_bytes(b"1")),
+            IndexKey::Checkpoint(1),
+            IndexKey::Journal(1),
+        ]
+    };
+    let mut root = None;
+    for (n, k) in keys().into_iter().enumerate() {
+        root = Some(
+            index
+                .insert(root, k, hash_bytes(&n.to_be_bytes()))
+                .await
+                .unwrap(),
+        );
+    }
+    let root = root.unwrap();
+    for (n, k) in keys().into_iter().enumerate() {
+        assert_eq!(
+            index.get(root, k).await.unwrap(),
+            Some(hash_bytes(&n.to_be_bytes()))
+        );
+    }
+    assert!(index.get(root, IndexKey::Record(&key, 0)).await.is_err());
+    assert!(index.get(root, IndexKey::Checkpoint(-1)).await.is_err());
+    assert_eq!(
+        index.get(root, IndexKey::Record(&key, 3)).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
 async fn immutable_splits_preserve_old_roots_and_skip_unselected_pages() {
     let limits = Limits::default();
     let stream = Stream {

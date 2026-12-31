@@ -310,3 +310,35 @@ impl PortableStore {
         super::RunId::new(run.clone(), &self.limits).map_err(|_| StoreError::Corrupt)
     }
 }
+
+#[test]
+fn only_the_exact_completed_port_authorizes_a_producer_slot() {
+    let text = |s: &str| Value::Text(s.into());
+    let map = |fields: Vec<(&str, Value)>| {
+        Value::Map(
+            cbor::Map::try_from_entries(fields.into_iter().map(|(k, v)| (k.to_owned(), v)))
+                .unwrap(),
+        )
+    };
+    let output = |state: &str| map(vec![("state", text(state)), ("artifact_id", text("a"))]);
+    let success = |value| {
+        map(vec![
+            ("status", text("succeeded")),
+            ("outputs", map(vec![("answer", value)])),
+        ])
+    };
+    let valid = success(output("value"));
+    assert!(verify_output(&valid, "answer", "a").is_ok());
+    assert!(verify_output(&valid, "wrong", "a").is_err());
+    assert!(verify_output(&valid, "answer", "b").is_err());
+    for malformed in [
+        Value::Null,
+        map(vec![]),
+        map(vec![("status", text("succeeded"))]),
+        success(Value::Null),
+        success(map(vec![])),
+        success(output("absent")),
+    ] {
+        assert!(verify_output(&malformed, "answer", "a").is_err());
+    }
+}

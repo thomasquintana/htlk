@@ -118,23 +118,30 @@ impl Directory {
     }
 
     fn trim(&mut self, incoming: usize) -> io::Result<()> {
-        while let Some(entry) = self.entries.front() {
+        for _ in 0..self.entries.len() {
+            let entry = &self.entries[0];
             if entry.touched.elapsed() < self.idle && self.used <= self.capacity - incoming {
                 break;
             }
-            self.remove(entry.id)?;
+            self.remove_at(0)?;
         }
         Ok(())
     }
 
     fn remove(&mut self, id: Digest) -> io::Result<()> {
         if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
-            match fs::remove_file(self.path(id)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {},
-            }
-            self.used -= self.entries.remove(pos).unwrap().len.max(1);
+            self.remove_at(pos)?;
         }
+        Ok(())
+    }
+
+    fn remove_at(&mut self, pos: usize) -> io::Result<()> {
+        let id = self.entries[pos].id;
+        match fs::remove_file(self.path(id)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {},
+        }
+        self.used -= self.entries.remove(pos).unwrap().len.max(1);
         Ok(())
     }
 
@@ -208,10 +215,35 @@ fn read(path: &Path, len: usize) -> io::Result<Vec<u8>> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn symlinked_marker_cannot_authorize_cache_cleanup() {
+    let root = std::env::temp_dir().join(format!("htlk-marker-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let data = root.join(format!("htlk-{}.cache", "0".repeat(64)));
+    fs::write(&data, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&data, root.join(".htlk-cache")).unwrap();
+    assert!(
+        DiskCache::open(&root, 32, Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&data).unwrap(), b"untouched");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn cache_rejects_damage_and_respects_capacity_idle_and_exclusive_ownership() {
     let root = std::env::temp_dir().join(format!("htlk-cache-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let idle = Duration::from_secs(60);
+    assert!(matches!(
+        DiskCache::open(&root, 0, idle).await,
+        Err(BlobError::Invalid)
+    ));
+    assert!(matches!(
+        DiskCache::open(&root, 4, Duration::ZERO).await,
+        Err(BlobError::Invalid)
+    ));
     let cache = DiskCache::open(&root, 4, idle).await.unwrap();
     assert!(DiskCache::open(&root, 4, idle).await.is_err());
     let id = hash_bytes(b"123");
@@ -221,6 +253,9 @@ async fn cache_rejects_damage_and_respects_capacity_idle_and_exclusive_ownership
     cache.put(other, Arc::from(&b"45"[..])).await;
     assert!(cache.get(id).await.is_none());
     let path = cache.0.lock().unwrap().path(other);
+    fs::write(&path, b"456").unwrap();
+    assert!(cache.get(other).await.is_none());
+    cache.put(other, Arc::from(&b"45"[..])).await;
     fs::write(&path, b"67").unwrap();
     assert!(cache.get(other).await.is_none());
     assert!(!path.exists());
@@ -233,5 +268,36 @@ async fn cache_rejects_damage_and_respects_capacity_idle_and_exclusive_ownership
     assert!(!path.exists());
     reopened.invalidate(id).await;
     drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn lost_files_release_capacity_and_exact_size_entries_can_be_invalidated() {
+    let root = std::env::temp_dir().join(format!("htlk-loss-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let idle = Duration::from_secs(60);
+    let cache = DiskCache::open(&root, 4, idle).await.unwrap();
+    let exact = hash_bytes(b"1234");
+    let too_big = hash_bytes(b"12345");
+    cache.put(too_big, Arc::from(&b"12345"[..])).await;
+    assert!(cache.get(too_big).await.is_none());
+    for _ in 0..2 {
+        cache.put(exact, Arc::from(&b"1234"[..])).await;
+    }
+    assert_eq!(cache.get(exact).await.unwrap(), b"1234");
+    let path = cache.0.lock().unwrap().path(exact);
+    fs::remove_file(&path).unwrap();
+    assert!(cache.get(exact).await.is_none());
+    assert_eq!(cache.0.lock().unwrap().used, 0);
+    cache.put(exact, Arc::from(&b"1234"[..])).await;
+    cache.invalidate(exact).await;
+    assert!(!path.exists());
+    assert_eq!(cache.0.lock().unwrap().used, 0);
+    assert!(
+        DiskCache::open(root.join(".htlk-cache"), 4, idle)
+            .await
+            .is_err()
+    );
+    drop(cache);
     fs::remove_dir_all(root).unwrap();
 }
