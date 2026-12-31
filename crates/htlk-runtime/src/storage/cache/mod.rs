@@ -2,7 +2,9 @@
 //! must be checked by each request, even when the selected entity is resident.
 use super::BlobError;
 mod disk;
+mod downloads;
 pub use disk::DiskCache;
+pub use downloads::Downloads;
 use htlk_executable::{
     cbor::{self, Limits, Value},
     digest::{Digest, hash_bytes},
