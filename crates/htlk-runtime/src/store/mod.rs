@@ -477,7 +477,11 @@ fn header_columns(r: &rusqlite::Row<'_>) -> rusqlite::Result<HeaderColumns> {
     ))
 }
 
-fn check_authority(header: &RunHeader, lease: &RunLease, now: i64) -> Result<(), StoreError> {
+pub(crate) fn check_authority(
+    header: &RunHeader,
+    lease: &RunLease,
+    now: i64,
+) -> Result<(), StoreError> {
     if header.fence != lease.fence
         || header.owner.as_deref() != Some(&lease.owner)
         || header.expires_at_ms.is_none_or(|expiry| now >= expiry)

@@ -93,8 +93,7 @@ fn echo() -> Scope {
     Scope::new(fields, &limits).unwrap()
 }
 
-#[actix::test]
-async fn logged_scope_stops_at_cold_input_and_replays_every_decision_after_terminal_flush() {
+async fn logged() -> (Directory, PortableStore) {
     let dir =
         Directory(std::env::temp_dir().join(format!("htlk-echo-{}", getrandom::u64().unwrap())));
     std::fs::create_dir_all(dir.0.join("objects")).unwrap();
@@ -105,6 +104,97 @@ async fn logged_scope_stops_at_cold_input_and_replays_every_decision_after_termi
     let limits = Limits::default();
     let blobs = Blobs::new("restart", provider, limits.max_document_bytes).unwrap();
     let storage = PortableStore::new(authority, blobs, limits).unwrap();
+    (dir, storage)
+}
+
+#[actix::test]
+async fn supervised_start_delivers_one_confirmed_fence_and_only_for_store_wide_execution() {
+    use crate::execution::{ExecutionConfig, ExecutionEngine, ExecutionScope};
+    for scope in [ExecutionScope::Attached, ExecutionScope::All] {
+        let (dir, storage) = logged().await;
+        let limits = Limits::default();
+        let (registry, bytes) = test_graph(&limits, echo(), vec![], 65536);
+        let store =
+            SqliteStore::portable(storage.clone(), Default::default(), Default::default()).unwrap();
+        let runtime = Arc::new(
+            Runtime::new(
+                store,
+                Arc::new(registry),
+                Arc::new(Policy),
+                Default::default(),
+            )
+            .unwrap()
+            .with_clock(Arc::new(Clock(1000))),
+        );
+        let config = ExecutionConfig {
+            scope,
+            pure_batch_steps: 8,
+            max_runs: 2,
+            ..Default::default()
+        };
+        let engine = ExecutionEngine::launch(runtime.clone(), config).unwrap();
+        let context = HostContext::new("alice".into(), &limits).unwrap();
+        let graph = runtime.register_graph(&context, &bytes, &[]).await.unwrap();
+        let input = BTreeMap::from([(
+            "request".parse().unwrap(),
+            InputValue::Inline(Value::Integer(73)),
+        )]);
+        let start = || runtime.start_run(&context, graph.fingerprint, &input, "once", None);
+        let (first, retry) = tokio::join!(start(), start());
+        let first = first.unwrap().run_id;
+        assert_eq!(retry.unwrap().run_id, first);
+        let head = storage.at_position(&first, 1).await.unwrap().head;
+        let initial = storage.open_at(first.clone(), head, 1).await.unwrap();
+        let header = initial.state().header();
+        let supervised = scope == ExecutionScope::All;
+        assert_eq!(
+            header.sequence,
+            if supervised {
+                3
+            } else {
+                2
+            }
+        );
+        assert_eq!(header.fence, i64::from(supervised));
+        assert_eq!(header.owner.is_some(), supervised);
+        drop(initial);
+        if supervised {
+            check_supervised_completion(&storage, first.clone()).await;
+        } else {
+            assert_eq!(storage.authority().watermark().await.unwrap().1, 1);
+        }
+        engine.shutdown_and_confirm().await;
+        drop(runtime);
+        drop(storage);
+        let reopened = open(&dir.0, false).await;
+        if supervised {
+            check_supervised_completion(&reopened, first).await;
+        } else {
+            assert_eq!(reopened.open(first, 1).await.unwrap().manifest().through, 2);
+        }
+    }
+}
+
+async fn check_supervised_completion(storage: &PortableStore, run: crate::identity::RunId) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while storage.authority().watermark().await.unwrap().1 < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(storage.authority().watermark().await.unwrap().1, 2);
+    let view = storage.open(run, 1).await.unwrap();
+    assert_eq!(view.manifest().through, 10);
+    assert_eq!(view.manifest().status, RunStatus::Succeeded);
+    assert_eq!(view.state().header().fence, 1);
+    assert_eq!(view.manifest().generation, 2);
+    check_boundary(storage, &view).await;
+}
+
+#[actix::test]
+async fn logged_scope_stops_at_cold_input_and_replays_every_decision_after_terminal_flush() {
+    let (dir, storage) = logged().await;
     let (rt, _, lease) = STORAGE
         .scope(
             storage.clone(),

@@ -1,5 +1,6 @@
 //! Discover only selected work, page attached IDs and schedule the next poll.
 use super::*;
+use crate::store::runs::InitialLease;
 #[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
@@ -7,6 +8,66 @@ struct Discovery {
     runs: Vec<RunId>,
     ready: Vec<(RunId, String, i64)>,
     next: Option<Instant>,
+}
+
+struct ReserveStart {
+    run: RunId,
+    owner: String,
+    now: i64,
+}
+
+impl Message for ReserveStart {
+    type Result = Option<InitialLease>;
+}
+
+pub(crate) async fn reserve_start(
+    runtime: &Runtime,
+    run: &RunId,
+    now: i64,
+) -> Option<InitialLease> {
+    if !runtime.store.joint_publication() {
+        return None;
+    }
+    let supervisor = runtime.execution.lock().ok()?.as_ref()?.upgrade()?;
+    let owner = runtime.store.reserve_run_id().await.ok()?.to_string();
+    supervisor
+        .send(ReserveStart {
+            run: run.clone(),
+            owner,
+            now,
+        })
+        .await
+        .ok()?
+}
+
+impl Handler<ReserveStart> for Supervisor {
+    type Result = MessageResult<ReserveStart>;
+
+    fn handle(&mut self, request: ReserveStart, ctx: &mut Context<Self>) -> Self::Result {
+        let ReserveStart { run, owner, now } = request;
+        if self.config.scope != ExecutionScope::All
+            || self.config.pure_batch_steps == 1
+            || self.active.contains_key(&run)
+            || self.active.len() >= self.config.max_runs
+        {
+            return MessageResult(None);
+        }
+        // Count a pending start against the same ceiling as discovery. Until
+        // confirmation the actor cannot renew, check deadlines or run work.
+        let (accepted, admission) = tokio::sync::oneshot::channel();
+        self.start_one(ctx, run, owner.clone(), now, Some(admission));
+        MessageResult(Some(InitialLease {
+            owner,
+            duration: self.config.lease_ms,
+            input_budget: self
+                .runtime
+                .options
+                .max_draft_bytes
+                .min(self.runtime.config.limits.max_document_bytes)
+                / 2,
+            accepted,
+        }))
+    }
 }
 
 async fn discover(
@@ -111,30 +172,42 @@ impl Supervisor {
             if self.active.contains_key(&run) || self.active.len() >= self.config.max_runs {
                 continue;
             }
-            let address = Coordinator {
-                _lifetime: self.lifetime.clone(),
-                stop: Arc::new(crate::mcp::McpCancellation::linked(&self.stop)),
-                runtime: self.runtime.clone(),
-                config: self.config.clone(),
-                options: self.options.clone(),
-                run: run.clone(),
-                owner,
-                state: CoordinationState::Acquiring,
-                busy: false,
-                renewing: false,
-                workers: self.workers.clone(),
-                parent: ctx.address().downgrade(),
-                initial_time: now,
-                renew_after: now.saturating_add(self.config.lease_ms / 3),
-                checking: false,
-                deadlines: None,
-                deadline_wake: None,
-                deadline_hint: None,
-                working: Some(working::WorkingSet::new(self.options.working)),
-            }
-            .start();
-            self.active.insert(run, address);
+            self.start_one(ctx, run, owner, now, None);
         }
+    }
+
+    fn start_one(
+        &mut self,
+        ctx: &mut Context<Self>,
+        run: RunId,
+        owner: String,
+        now: i64,
+        admission: Option<Admission>,
+    ) {
+        let address = Coordinator {
+            _lifetime: self.lifetime.clone(),
+            stop: Arc::new(crate::mcp::McpCancellation::linked(&self.stop)),
+            runtime: self.runtime.clone(),
+            config: self.config.clone(),
+            options: self.options.clone(),
+            run: run.clone(),
+            owner,
+            admission,
+            state: CoordinationState::Acquiring,
+            busy: false,
+            renewing: false,
+            workers: self.workers.clone(),
+            parent: ctx.address().downgrade(),
+            initial_time: now,
+            renew_after: now.saturating_add(self.config.lease_ms / 3),
+            checking: false,
+            deadlines: None,
+            deadline_wake: None,
+            deadline_hint: None,
+            working: Some(working::WorkingSet::new(self.options.working)),
+        }
+        .start();
+        self.active.insert(run, address);
     }
 
     fn schedule(&mut self, ctx: &mut Context<Self>, mut delay: Duration) {

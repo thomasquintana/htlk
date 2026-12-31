@@ -11,6 +11,7 @@ impl Publication {
         store: &Store,
         handle: &Handle,
         time: AdmissionTime,
+        slot: Option<InitialLease>,
     ) -> Result<RunId, StoreError> {
         let (observed, deadline) = match time {
             AdmissionTime::Relative(now) => (now, None),
@@ -31,29 +32,39 @@ impl Publication {
         {
             return Ok(old);
         }
-        self.admit_portable(store, handle, now, deadline).await
+        if deadline.is_some_and(|d| d <= now) {
+            return Err(StoreError::Deadline(FailureCode::Timeout));
+        }
+        self.admit_portable(store, handle, now, deadline, slot)
+            .await
     }
 
     async fn admit_portable(
-        &self,
+        self,
         store: &Store,
         handle: &Handle,
         now: i64,
         deadline: Option<i64>,
+        slot: Option<InitialLease>,
     ) -> Result<RunId, StoreError> {
-        if deadline.is_some_and(|d| d <= now) {
-            return Err(StoreError::Deadline(FailureCode::Timeout));
-        }
-        let batch = self.creation(now, deadline)?;
+        let mut batch = self.creation(now, deadline)?;
         self.staged(store, now).await?;
         let run = self.prepared.run_id.clone();
         let window = PublicationWindow {
             deadline_ms: deadline,
             processing: None,
         };
-        match handle.storage.create(run.clone(), batch, window).await {
+        let claim = slot
+            .filter(|s| !s.accepted.is_closed())
+            .map(|slot| slot.claim(store, &run, now, &mut batch))
+            .transpose()?;
+        match handle.storage.admit(run.clone(), batch, window).await {
             Ok((view, _)) => {
                 handle.remember(Arc::new(view));
+                if let Some((slot, lease)) = claim {
+                    let inputs = self.initial_inputs(now, slot.input_budget);
+                    let _ = slot.accepted.send((lease, inputs));
+                }
                 Ok(run)
             },
             Err(StoreError::Conflict) => handle
@@ -66,6 +77,34 @@ impl Publication {
             },
             Err(error) => Err(error),
         }
+    }
+
+    // Only inline inputs belong to this proposal. Never resolve an alias
+    // merely to prime the worker, or make admission depend on cache space.
+    fn initial_inputs(self, now: i64, budget: usize) -> InitialInputs {
+        let mut inputs = InitialInputs::default();
+        for artifact in self.prepared.artifacts {
+            let Ok(metadata) = artifact.metadata_at(now) else {
+                continue;
+            };
+            let Ok(value) = metadata.to_value(&self.limits) else {
+                continue;
+            };
+            let Ok(encoded) = cbor::encode(&value, &self.limits) else {
+                continue;
+            };
+            let cost = encoded
+                .len()
+                .saturating_add(artifact.bytes().len())
+                .saturating_add(256);
+            if cost <= budget.saturating_sub(inputs.bytes) {
+                inputs.bytes += cost;
+                inputs
+                    .values
+                    .insert(metadata.artifact_id(), (metadata, artifact.into_bytes()));
+            }
+        }
+        inputs
     }
 
     async fn staged(&self, store: &Store, now: i64) -> Result<(), StoreError> {
@@ -146,5 +185,32 @@ impl Publication {
                 ),
             ],
         })
+    }
+}
+
+impl InitialLease {
+    fn claim(
+        self,
+        store: &Store,
+        run: &RunId,
+        now: i64,
+        batch: &mut Batch,
+    ) -> Result<(Self, RunLease), StoreError> {
+        let until = now.saturating_add(self.duration);
+        check_lease_times(now, until)?;
+        store.check_text(&self.owner)?;
+        let lease = RunLease {
+            run_id: run.clone(),
+            owner: self.owner.clone(),
+            fence: 1,
+        };
+        batch.entries.push(crate::store::portable::lease::ownership(
+            2,
+            &lease,
+            JournalEvent::OwnershipAcquired,
+            now,
+            until,
+        )?);
+        Ok((self, lease))
     }
 }

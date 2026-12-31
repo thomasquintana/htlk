@@ -16,6 +16,7 @@ async fn coordinator() -> Coordinator {
         config,
         run: lease.run_id().clone(),
         owner: "owner".into(),
+        admission: None,
         state: CoordinationState::Recovering(lease),
         busy: false,
         renewing: false,

@@ -443,6 +443,48 @@ for the chain and 338 ms for the artifact workload **per trial**, outside
 the completion interval. These short trials do not establish sustained
 throughput once the bounded redo buffer fills.
 
+### Combined local publications: `e72f079`
+
+**Keep SQL execution available.** Serial throughput rose 91% and p95 fell
+50% from `5039754`, but all nine local workloads still missed both SQLite
+targets. Shared execution beat PostgreSQL on both measures in all nine cases.
+Those conclusions hold against both the original and newly paired SQL runs.
+
+The same 60-trial comparison used one clean release binary and the same
+host, backends, workloads and eight-step limit. Cells show **runs/s / p95 ms**.
+The first three rows report medians of three trials per metric. The remaining
+rows each have one four-arrival trial, so p95 is the slowest arrival.
+
+| Workload | SQLite | Combined local | PostgreSQL | S3 + PostgreSQL |
+| --- | ---: | ---: | ---: | ---: |
+| serial | 80.78 / 13.2 | 61.03 / 22.0 | 7.75 / 143.3 | 11.54 / 99.8 |
+| chain_8 | 117.14 / 102.4 | 24.97 / 480.6 | 3.75 / 555.4 | 10.21 / 237.5 |
+| artifact_16k | 269.71 / 44.5 | 110.27 / 108.8 | 8.02 / 272.7 | 17.77 / 122.5 |
+| guards_8 | 69.11 / 57.9 | 15.41 / 259.5 | 2.49 / 813.1 | 6.61 / 335.4 |
+| wide_8 | 71.59 / 55.9 | 17.42 / 229.6 | 1.87 / 1,077.2 | 4.69 / 439.2 |
+| loop_3 | 59.02 / 67.8 | 7.05 / 567.7 | 1.77 / 1,147.8 | 4.30 / 492.8 |
+| wait | 124.14 / 32.2 | 20.11 / 198.9 | 4.72 / 512.5 | 8.63 / 232.7 |
+| http_0ms | 86.63 / 46.2 | 15.37 / 260.2 | 3.59 / 1,114.4 | 8.56 / 467.1 |
+| mixed_reads | 174.35 / 22.9 | 91.53 / 43.7 | 7.25 / 551.4 | 17.55 / 227.9 |
+
+For eligible starts, the first publication now includes the lease. The first
+draft can reuse confirmed inline bytes after authorization, avoiding a write
+before a cold read. The raw rows confirmed ten logical decisions in **two**
+local publications for serial and artifact, down from four. The 38-decision
+chain still required five execution batches after admission, down from seven
+total publications to six. Shared publication counts stayed at 8, 11 and 8
+for serial, chain and artifact. Each local group still waits for a full
+device flush before acknowledgment.
+
+Serial p95 ranged from 22.0 to 22.7 ms across trials. The chain improved
+only 3.5% in throughput. It still created about 170 immutable objects per
+run, including indexes and inventories, and median growth rose from 244 to
+255 KiB per run. The median **final background drain per trial** was 219 ms
+for serial, 987 ms for the chain and 248 ms for artifact. Drain is measured
+separately from completion latency. The chain's drain was almost unchanged
+from `5039754`; reducing publication count alone did little to reduce the
+remaining object writes.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.

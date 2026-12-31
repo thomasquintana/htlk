@@ -223,15 +223,19 @@ impl Runtime {
             },
             None => AdmissionTime::Relative(self.clock.now_ms()?.max(now)),
         };
-        let run_id = self
-            .store
-            .initialize_run(
-                prepared,
-                request,
-                time,
-                self.config.idempotency_retention_ms as i64,
-            )
-            .await?;
+        let retention = self.config.idempotency_retention_ms as i64;
+        let run_id = if prepared.failure.is_none()
+            && not_after_ms.is_none()
+            && let Some(slot) = crate::execution::reserve_start(self, &prepared.run_id, now).await
+        {
+            self.store
+                .initialize_scheduled(prepared, request, time, retention, Some(slot))
+                .await?
+        } else {
+            self.store
+                .initialize_run(prepared, request, time, retention)
+                .await?
+        };
         crate::execution::hint(self);
         Ok(RunStarted { run_id })
     }

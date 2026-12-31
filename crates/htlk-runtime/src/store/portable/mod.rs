@@ -2,7 +2,7 @@
 //! thread or administrative connection.
 use super::{Connection, Store, StoreConfig, StoreError, StoreOptions, validate_config};
 use crate::storage::PortableStore;
-mod lease;
+pub(super) mod lease;
 mod resident;
 use std::sync::{
     Arc,

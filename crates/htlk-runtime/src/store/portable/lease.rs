@@ -58,7 +58,13 @@ impl Handle {
             owner,
             fence: h.fence.checked_add(1).ok_or(StoreError::Invalid)?,
         };
-        let entry = ownership(&view, &lease, JournalEvent::OwnershipAcquired, now, expiry)?;
+        let entry = ownership(
+            view.manifest().through,
+            &lease,
+            JournalEvent::OwnershipAcquired,
+            now,
+            expiry,
+        )?;
         self.publish(view, vec![entry], Default::default(), barrier)
             .await?;
         Ok(lease)
@@ -97,14 +103,14 @@ impl Handle {
         now: i64,
         until: i64,
     ) -> Result<i64, StoreError> {
-        let entry = ownership(&view, lease, event, now, until)?;
+        let entry = ownership(view.manifest().through, lease, event, now, until)?;
         self.append(view, vec![entry], PublicationWindow::default())
             .await
     }
 }
 
-fn ownership(
-    view: &RunView,
+pub(in crate::store) fn ownership(
+    through: i64,
     lease: &RunLease,
     event: JournalEvent,
     now: i64,
@@ -112,11 +118,7 @@ fn ownership(
 ) -> Result<JournalEntry, StoreError> {
     Ok(JournalEntry {
         run_id: lease.run_id.clone(),
-        sequence: view
-            .manifest()
-            .through
-            .checked_add(1)
-            .ok_or(StoreError::Invalid)?,
+        sequence: through.checked_add(1).ok_or(StoreError::Invalid)?,
         event,
         record_version: "0.1",
         actor: lease.owner.clone(),
@@ -158,7 +160,13 @@ impl Store {
         if h.status.is_terminal() || h.sequence != sequence {
             return Err(StoreError::Conflict);
         }
-        let entry = ownership(&view, lease, JournalEvent::OwnershipParked, now, i64::MAX)?;
+        let entry = ownership(
+            view.manifest().through,
+            lease,
+            JournalEvent::OwnershipParked,
+            now,
+            i64::MAX,
+        )?;
         let accepted = p
             .publish(view, vec![entry], Default::default(), Barrier::Suspend)
             .await?;

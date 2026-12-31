@@ -17,6 +17,12 @@ User-visible changes and compatibility boundaries are recorded here, following
   import into an indexed, read-only history and independently verify replay
   against the original projections without granting execution authority.
 
+- Commit initial ownership with successful relative-time run admission when a
+  batched local supervisor has capacity. The first lease becomes usable only
+  after both decisions are durable.
+- Reuse accepted inline inputs in the first local calculation batch, subject
+  to the draft memory limit and fresh authorization at each selected read.
+
 - Group materialization directory syncs per shard while retaining exact
   collision verification before retiring any local redo data.
 

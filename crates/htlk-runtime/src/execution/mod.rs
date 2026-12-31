@@ -7,6 +7,7 @@ mod composite;
 mod control;
 mod coordinator;
 mod discovery;
+pub(crate) use discovery::reserve_start;
 mod extension;
 pub use extension::{CloseWait, ExtensionReceipt, ExtensionRequest};
 mod host;
@@ -428,6 +429,8 @@ impl Handler<Stop> for Supervisor {
     }
 }
 
+type Admission = tokio::sync::oneshot::Receiver<(RunLease, crate::store::runs::InitialInputs)>;
+
 struct Coordinator {
     stop: Arc<crate::mcp::McpCancellation>,
     runtime: Arc<Runtime>,
@@ -435,6 +438,7 @@ struct Coordinator {
     options: ExecutionOptions,
     run: RunId,
     owner: String,
+    admission: Option<Admission>,
     state: CoordinationState,
     busy: bool,
     renewing: bool,

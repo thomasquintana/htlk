@@ -149,6 +149,36 @@ async fn attachment_pages_keep_the_earliest_eligibility_until_the_last_page() {
 }
 
 #[actix::test]
+async fn pending_admission_uses_one_slot_without_starting_discovery_or_dispatch() {
+    let (mut actor, run) = supervisor().await;
+    actor.config.scope = ExecutionScope::All;
+    actor.config.max_runs = 1;
+    let mut ctx = Context::new();
+    let request = |id| ReserveStart {
+        run: id,
+        owner: "start".into(),
+        now: 1000,
+    };
+    assert!(actor.handle(request(run.clone()), &mut ctx).0.is_none());
+    actor.config.pure_batch_steps = 8;
+    let slot = actor.handle(request(run.clone()), &mut ctx).0.unwrap();
+    let next = RunId::new("other".into(), &actor.runtime.config.limits).unwrap();
+    assert!(actor.handle(request(next), &mut ctx).0.is_none());
+    assert_eq!(actor.active.len(), 1);
+    let before = actor.runtime.store.run_header(&run).await.unwrap();
+    drop(slot);
+    let pending = &actor.active[&run];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pending.connected() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(actor.runtime.store.run_header(&run).await.unwrap(), before);
+}
+
+#[actix::test]
 async fn duplicate_and_over_capacity_discovery_cannot_replace_an_active_coordinator() {
     let (mut actor, run) = supervisor().await;
     let mut ctx = Context::new();

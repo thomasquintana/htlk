@@ -94,7 +94,7 @@ bytes to individual files. Close all handles, including blob handles, and
 back up the entire root, including hidden files. Use `open_local` on
 subsequent starts to recover unfinished copies. A failed open is not
 permission to create a replacement. This path runs with `default-features = false`.
-Check the [measured storage costs](performance.md#paired-local-log-5039754)
+Check the [measured storage costs](performance.md#combined-local-publications-e72f079)
 before sizing a deployment.
 
 For multiple hosts, select the `postgres` feature and supply a dedicated
@@ -125,6 +125,12 @@ skip, and pure `eval` decisions within a scope into bounded commits. The default
 is 1. Each logical decision remains in the journal; inspection pins represent
 the final state of each physical commit. Consumers that need to pin individual
 intermediate `eval` states should leave batching disabled.
+
+With batching enabled on a paired local partition, a store-wide engine with
+a free slot can commit the first lease with `start_run`. In that case the
+first inspection pin includes the lease. The first batch can reuse inline
+inputs within its memory budget and checks authorization when each input
+is selected. An attached-only engine still requires explicit attachment.
 
 ### Relational compatibility
 

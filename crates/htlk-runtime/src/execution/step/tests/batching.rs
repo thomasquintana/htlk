@@ -1,6 +1,56 @@
 use super::super::schedule::Tick;
 use super::*;
 
+struct DenyReads;
+
+impl RuntimePolicy for DenyReads {
+    fn authorize(&self, _: &HostContext, action: Authorization<'_>) -> Result<(), RuntimeFailure> {
+        assert!(matches!(action, Authorization::ReadArtifact { .. }));
+        Err(RuntimeFailure::new(FailureCode::Policy))
+    }
+
+    fn input_labels(
+        &self,
+        _: &HostContext,
+        _: htlk_executable::digest::Digest,
+        _: &Identifier,
+        _: Option<&Value>,
+    ) -> Result<SecurityLabels, RuntimeFailure> {
+        unreachable!()
+    }
+}
+
+#[actix::test]
+async fn inline_handoff_checks_current_grant_before_decoding_bytes() {
+    let (mut runtime, context, lease) = start_scope(review_scope(&Limits::default()), 65536).await;
+    let record = crate::execution::control::all(&runtime, &lease, RecordFamily::Artifact)
+        .await
+        .unwrap()
+        .remove(0);
+    let id = record.key.id.parse().unwrap();
+    let metadata = runtime.store.artifact_metadata(id).await.unwrap();
+    let reader = runtime.artifact_reader();
+    Arc::get_mut(&mut runtime).unwrap().policy = Arc::new(DenyReads);
+    let denied = runtime.artifact_reader();
+    let draft = PureDraft {
+        inputs: [(id, (metadata, vec![0xff]))].into(),
+        ..Default::default()
+    };
+    PURE_DRAFT
+        .scope(draft.into(), async {
+            let error = |reader| {
+                selected(reader, &context, id)
+                    .unwrap()
+                    .err()
+                    .unwrap()
+                    .code()
+            };
+            assert_eq!(error(&denied), FailureCode::Policy);
+            assert_ne!(error(&reader), FailureCode::Policy);
+        })
+        .await;
+}
+
 #[actix::test]
 async fn cold_inputs_and_existing_guards_stop_a_private_slice_before_another_commit() {
     let (runtime, context, lease, _) = waiting_run().await;
