@@ -157,9 +157,103 @@ fn manifest_matches_exact_replay_boundary() {
     let data = manifest.encode(&limits).unwrap();
     assert_eq!(Manifest::decode(&stream, &data, &limits).unwrap(), manifest);
     manifest.verify(replay.header(), segment).unwrap();
+    terminal_states(&manifest, &replay);
+    let other = Manifest {
+        fingerprint: hash_bytes(b"other"),
+        ..manifest.clone()
+    };
+    assert!(other.verify(replay.header(), segment).is_err());
+    for change in [
+        |m: &mut Manifest| m.through = 0,
+        |m: &mut Manifest| m.timestamp_ms = -1,
+        |m: &mut Manifest| m.stream.namespace = "../other".into(),
+    ] {
+        let mut bad = manifest.clone();
+        change(&mut bad);
+        assert!(bad.encode(&limits).is_err());
+    }
     assert!(manifest.verify(replay.header(), root).is_err());
     manifest.through = 2;
     assert!(manifest.verify(replay.header(), segment).is_err());
     manifest.generation = 2;
     assert!(manifest.encode(&limits).is_err());
+}
+
+fn terminal_states(manifest: &Manifest, replay: &crate::store::ReplayState) {
+    let limits = Limits::default();
+    for status in [
+        crate::records::RunStatus::Succeeded,
+        crate::records::RunStatus::Failed,
+        crate::records::RunStatus::Cancelled,
+    ] {
+        let end = Manifest {
+            status,
+            ..manifest.clone()
+        };
+        assert_eq!(
+            Manifest::decode(&manifest.stream, &end.encode(&limits).unwrap(), &limits).unwrap(),
+            end
+        );
+        assert!(end.verify(replay.header(), manifest.segment).is_err());
+    }
+}
+
+#[test]
+fn unknown_index_domains_cannot_alias_known_key_shapes() {
+    let graph = reference(Some(hash_bytes(b"graph")));
+    for key in [
+        vec![text("future"), text("id")],
+        vec![text("future"), graph],
+        vec![text("future"), text("domain"), text("id")],
+        vec![text("future"), text("observation"), text("id"), Integer(1)],
+    ] {
+        assert!(validate(&key).is_err());
+    }
+}
+
+#[tokio::test]
+async fn child_maximum_lower_separator_depth_and_slot_uniqueness_are_independent() {
+    let limits = Limits::default();
+    let stream = Stream {
+        namespace: "test".into(),
+        run: RunId::new("r".into(), &limits).unwrap(),
+    };
+    let blobs = Blobs::new("test", Arc::new(MemoryBlobs::default()), 4096).unwrap();
+    let index = Index::new(&stream, &blobs, &limits, 3, 3).unwrap();
+    let slot = |n| {
+        (
+            IndexKey::Journal(n).encode(&limits).unwrap(),
+            hash_bytes(&n.to_be_bytes()),
+        )
+    };
+    let leaf = index.write(0, &[slot(2), slot(3)]).await.unwrap().1;
+    let get = async |level, low, high| {
+        let root = index
+            .write(level, &[slot(low), (slot(high).0, leaf)])
+            .await
+            .unwrap()
+            .1;
+        index.get(root, IndexKey::Journal(3)).await
+    };
+    assert_eq!(get(1, 1, 3).await.unwrap(), Some(slot(3).1));
+    for (level, low, high) in [(2, 1, 3), (1, 2, 3), (1, 1, 4)] {
+        assert_eq!(get(level, low, high).await, Err(StoreError::Corrupt));
+    }
+    let duplicate = index.write(0, &[slot(2), slot(2)]).await.unwrap().1;
+    assert_eq!(
+        index.get(duplicate, IndexKey::Journal(2)).await,
+        Err(StoreError::Corrupt)
+    );
+    let shallow = Index::new(&stream, &blobs, &limits, 2, 1).unwrap();
+    let branch = index.write(1, &[(slot(3).0, leaf)]).await.unwrap().1;
+    assert_eq!(
+        shallow.get(branch, IndexKey::Journal(2)).await,
+        Err(StoreError::Corrupt)
+    );
+    assert_eq!(
+        shallow
+            .insert(Some(leaf), IndexKey::Journal(4), slot(4).1)
+            .await,
+        Err(StoreError::Corrupt)
+    );
 }
