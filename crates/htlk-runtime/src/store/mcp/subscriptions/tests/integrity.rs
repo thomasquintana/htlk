@@ -1,6 +1,37 @@
 use super::*;
 
 #[tokio::test]
+async fn pending_subscription_requires_an_unsettled_operation_bound_to_this_session() {
+    for (index, damage) in [
+        (3, Value::Text(Digest::from_bytes([42; 32]).to_string())),
+        (6, Value::Text("acknowledged".into())),
+    ] {
+        let f = Fixture::portable().await;
+        let operation = f.start(URI).await;
+        let id = operation.id().to_string();
+        let handle = f.store.partition().unwrap().unwrap();
+        Ledger::edit(handle, &f.owner, 10, |mut tx| async {
+            let Value::Array(mut fields) = tx.get("subscription-op", &id).await?.unwrap() else {
+                panic!("missing operation");
+            };
+            fields[index] = damage.clone();
+            tx.set("subscription-op", &id, Value::Array(fields)).await?;
+            Ok((tx, ()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.read().await.err(), Some(StoreError::Corrupt));
+        assert_eq!(
+            f.store
+                .settle_mcp_subscription(&f.owner, &operation, Acknowledged, 10)
+                .await
+                .err(),
+            Some(StoreError::Corrupt)
+        );
+    }
+}
+
+#[tokio::test]
 async fn restoration_rejects_older_or_foreign_epochs_and_replayed_ack_cannot_clear_a_later_intent()
 {
     let mut f = Fixture::portable().await;

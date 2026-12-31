@@ -396,6 +396,38 @@ async fn run_protection_includes_linked_ingress_before_dispatch_without_reading_
 }
 
 #[actix::test]
+async fn callback_protection_does_not_cross_invocation_or_attempt_filters() {
+    let r = Run::portable(|_| {}).await;
+    let record = r.sample().await.unwrap();
+    let limits = Limits::default();
+    let other = InvocationId::new(
+        seed("callbacks").root_scope,
+        &"other".parse().unwrap(),
+        &limits,
+    )
+    .unwrap();
+    let invocation = r.origin.invocation_id;
+    let attempt = r.origin.attempt_id;
+    let later = AttemptId::new(invocation, 2, &limits).unwrap();
+    let query = |i, a| r.db.run_client_metadata(&r.origin.run_id, i, a);
+    assert_eq!(
+        query(Some(invocation), Some(attempt)).await.unwrap(),
+        (vec![record.id], record.labels)
+    );
+    for (i, a) in [
+        (Some(other), None),
+        (None, Some(later)),
+        (Some(other), Some(attempt)),
+        (Some(invocation), Some(later)),
+    ] {
+        assert_eq!(
+            query(i, a).await.unwrap(),
+            (vec![], SecurityLabels::default())
+        );
+    }
+}
+
+#[actix::test]
 async fn nested_portable_history_checks_orphans_and_authorizes_without_opening_wire_values() {
     let r = Run::portable(|_| {}).await;
     let (parent, child) = nested(&r).await;
