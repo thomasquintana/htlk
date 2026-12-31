@@ -11,6 +11,8 @@ use std::{
     path::Path,
 };
 
+#[cfg(unix)]
+mod import;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -28,7 +30,7 @@ fn main() -> std::process::ExitCode {
         Err(_) => {
             // Driver errors can contain credentials or protected record data.
             eprintln!(
-                "Offline archive failed; discard incomplete output. Usage: export --quiescent sqlite|postgres PATH_OR_SCHEMA NEW_FILE"
+                "Offline archive failed; discard incomplete output. See docs/execution-storage.md for export, import and verification."
             );
             std::process::ExitCode::FAILURE
         },
@@ -36,6 +38,20 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(args: &[String]) -> Result<Digest> {
+    #[cfg(unix)]
+    match args {
+        [op, pin, input, root] if op == "import" => {
+            return actix::System::new().block_on(import::create(
+                pin.parse()?,
+                Path::new(input),
+                Path::new(root),
+            ));
+        },
+        [op, pin, root] if op == "verify" => {
+            return actix::System::new().block_on(import::verify(pin.parse()?, Path::new(root)));
+        },
+        _ => {},
+    }
     let [operation, flag, backend, input, output] = args else {
         return Err("arguments".into());
     };

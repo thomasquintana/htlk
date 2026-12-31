@@ -89,3 +89,50 @@ stores, fingerprints, deadlines, usage, uncertainty and protection. If an exact
 implementation is unavailable, historical inspection may still be possible
 but execution must fail closed. Do not switch writers while a conversion is
 unverified.
+
+### Archive a stopped SQL partition
+
+Stop admission, schedulers, delivery workers and callback receivers. Drain work
+with the original runtime or keep its authority offline for later reconciliation.
+Take a consistent backup, including SQLite WAL state or PostgreSQL sequences.
+Keep both the original and the compatible runtime. Run the following commands
+on an isolated, restored copy in a private directory. `--quiescent` records
+the operator's prerequisite; a read transaction cannot stop other writers.
+
+```sh
+cargo build --locked -p htlk-runtime --example legacy_archive --features sqlite,postgres
+tool=target/debug/examples/legacy_archive
+cut=$("$tool" export --quiescent sqlite backup.db cut.cbor)
+```
+
+For PostgreSQL, supply the read-only connection in `HTLK_ARCHIVE_POSTGRES_URL`
+and use `postgres schema_name` instead of `sqlite backup.db`. The exporter
+requires SQLite application `HTLK` version 20 or the exact PostgreSQL layout 7.
+It streams one row at a time, including MCP and inspection tables. Each frame
+is a four-byte big-endian length and a deterministic CBOR array, limited to
+16 MiB including the row's wrapper. Preserve the printed digest independently
+of the file. The archive contains protected data, including historical replies.
+
+On Unix, import to a **new** directory and independently verify the result:
+
+```sh
+pin=$("$tool" import "$cut" cut.cbor history)
+"$tool" verify "$pin" history
+```
+
+Check each exit status. Keep the root digest in trusted storage. On failure,
+discard only the incomplete destination and investigate the source, limits
+and supplied pins. Never pass the destination to an execution or collection
+service. The archive contains the unchanged `evidence` file, immutable objects
+and `root.cbor`. Its index uses stream `archive-index` in namespace `archive`,
+with evidence keys `run` and `value` and executable origin keys. Each run
+manifest selects a journal index preserving the original transaction boundaries.
+Verification reads each segment back, replays it without dispatch, and compares
+headers, fences, eligibility, records, revisions and command receipts. It checks
+executable fingerprints and retained artifact values. Evidence outside replay
+is byte-preserved, not reissued as live claims or permissions.
+
+Start **new** work on a fresh partition with newly admitted executables and
+distinct routing. Keep old request keys, pending calls and retries routed to
+their original authority. The archive grants no lease and does not make an
+uncertain operation safe to retry.

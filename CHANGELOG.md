@@ -9,7 +9,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 ### Changed
 
 - Export quiescent SQLite 20 and PostgreSQL 7 backups to a bounded, framed
-  CBOR archive, including protected evidence outside the run journal.
+  CBOR archive, including protected evidence outside the run journal. On Unix,
+  import into an indexed, read-only history and independently verify replay
+  against the original projections without granting execution authority.
 
 - Report a retryable fence if a run advances while portable inspection is
   checking the protection labels of linked callbacks.

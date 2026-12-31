@@ -80,6 +80,21 @@ fn check_archive(source: source::Source, backend: &str, root: &Path) {
     }
     assert_eq!(labels.iter().filter(|v| **v == text("outbox")).count(), 3);
     assert!(labels.contains(&text("runtime_identity")));
+    #[cfg(unix)]
+    actix::System::new().block_on(async {
+        let dest = root.join("converted");
+        let pin = import::create(digest, &path, &dest).await.unwrap();
+        assert!(import::create(digest, &path, &dest).await.is_err());
+        assert_eq!(fs::read(dest.join("evidence")).unwrap(), bytes);
+        assert_eq!(import::verify(pin, &dest).await.unwrap(), pin);
+        assert!(import::verify(digest, &dest).await.is_err());
+        fs::write(dest.join("evidence"), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(import::verify(pin, &dest).await.is_err());
+        fs::write(dest.join("evidence"), &bytes).unwrap();
+        fs::remove_dir_all(dest.join("objects")).unwrap();
+        fs::create_dir(dest.join("objects")).unwrap();
+        assert!(import::verify(pin, &dest).await.is_err());
+    });
     assert!(
         labels.ends_with(
             &[
@@ -88,6 +103,46 @@ fn check_archive(source: source::Source, backend: &str, root: &Path) {
             .map(text)
         )
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_correct_file_digest_cannot_authorize_divergent_projections() {
+    let root = fresh();
+    let file = root.join("source");
+    actix::System::new().block_on(async {
+        populate(Store::open(&file, StoreConfig::default()).await.unwrap()).await;
+        let db = rusqlite::Connection::open(&file).unwrap();
+        for (n, sql) in [
+            "UPDATE record_heads SET revision=revision+1",
+            "UPDATE commands SET request_digest='wrong'",
+            "UPDATE runs SET fence=fence+1",
+            "DELETE FROM journal WHERE sequence=2",
+            "DELETE FROM inspection_headers WHERE sequence=3",
+            "UPDATE checkpoint_payloads SET payload=x'00'",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let backup = root.join(format!("copy{n}"));
+            db.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+                .unwrap();
+            let altered = rusqlite::Connection::open(&backup).unwrap();
+            altered.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            assert!(altered.execute(sql, []).unwrap() > 0);
+            drop(altered);
+            let input = root.join(format!("input{n}"));
+            let dest = root.join(format!("import{n}"));
+            if let Ok(source) = source::Source::open("sqlite", backup.to_str().unwrap()) {
+                let pin = export(source, "sqlite", &input).unwrap();
+                assert!(import::create(pin, &input, &dest).await.is_err(), "{sql}");
+                assert!(!dest.join("root.cbor").exists());
+            } else {
+                assert_eq!(n, 3);
+            }
+        }
+    });
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
