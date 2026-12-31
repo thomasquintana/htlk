@@ -14,7 +14,10 @@ async fn header_reads_skip_journal_but_never_substitute_a_warm_revision_or_fence
     assert_eq!(old.owner, None);
     store.blobs.remove(m.segment).await.unwrap();
     assert_eq!(
-        store.current_header(run).await.unwrap(),
+        store
+            .header_at(run, store.current(run).await.unwrap())
+            .await
+            .unwrap(),
         *view.state().header()
     );
     assert_eq!(store.inspect_boundary(first).await.unwrap().0, old);

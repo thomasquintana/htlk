@@ -3,8 +3,8 @@
 use super::Handle;
 use crate::{
     identity::RunId,
-    storage::{Barrier, PublicationWindow, RunView, codec::Batch},
-    store::{JournalEntry, RecordFamily, StoreError, StoredRecord},
+    storage::{Barrier, PublicationWindow, RunView, authority::Head, codec::Batch},
+    store::{JournalEntry, RecordFamily, RunHeader, StoreError, StoredRecord},
 };
 use htlk_executable::digest::Digest;
 use std::{collections::BTreeSet, sync::Arc};
@@ -43,16 +43,27 @@ impl Handle {
         Ok(())
     }
 
-    pub async fn view(&self, run: &RunId) -> Result<Arc<RunView>, StoreError> {
-        let head = self.storage.current(run).await?;
-        if let Some(hit) = self
+    fn cached(&self, run: &RunId, head: Head) -> Result<Option<Arc<RunView>>, StoreError> {
+        Ok(self
             .resident
             .lock()
             .map_err(|_| StoreError::Closed)?
             .iter()
             .find(|v| v.manifest().stream.run == *run && v.head() == head)
-            .cloned()
-        {
+            .cloned())
+    }
+
+    pub(in crate::store) async fn header(&self, run: &RunId) -> Result<RunHeader, StoreError> {
+        let head = self.storage.current(run).await?;
+        if let Some(hit) = self.cached(run, head)? {
+            return Ok(hit.state().header().clone());
+        }
+        self.storage.header_at(run, head).await
+    }
+
+    pub async fn view(&self, run: &RunId) -> Result<Arc<RunView>, StoreError> {
+        let head = self.storage.current(run).await?;
+        if let Some(hit) = self.cached(run, head)? {
             return Ok(hit);
         }
         let view = Arc::new(self.storage.open_at(run.clone(), head, 65536).await?);
@@ -60,7 +71,7 @@ impl Handle {
         Ok(view)
     }
 
-    fn remember(&self, view: Arc<RunView>) {
+    pub(in crate::store) fn remember(&self, view: Arc<RunView>) {
         if let Ok(mut cache) = self.resident.lock() {
             cache.retain(|old| old.manifest().stream.run != view.manifest().stream.run);
             // Each replay state has its own codec ceiling, including receipts.

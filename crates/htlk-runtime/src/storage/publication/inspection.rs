@@ -135,9 +135,8 @@ impl PortableStore {
         Ok(running.then_some(id))
     }
 
-    pub(crate) async fn current_header(&self, run: &RunId) -> Result<RunHeader> {
+    pub(crate) async fn header_at(&self, run: &RunId, head: Head) -> Result<RunHeader> {
         let key = self.run_key(&self.stream(run.clone()))?;
-        let head = self.authority.head(key).await?.ok_or(StoreError::Missing)?;
         let (header, _) = self.read_revision(key, head).await?;
         require(header.run_id == *run)?;
         Ok(header)

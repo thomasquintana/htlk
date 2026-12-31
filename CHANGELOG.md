@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Reuse a newly admitted portable run for lease and header reads while its
+  committed head still matches the execution authority.
+
 - Verify existing portable dependencies directly when a recent publication
   already stored the same content in this collection generation.
 

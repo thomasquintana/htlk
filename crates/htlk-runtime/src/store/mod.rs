@@ -334,7 +334,7 @@ impl Store {
     /// Returns unknown run, corrupt record or database failure.
     pub async fn run_header(&self, run: &RunId) -> Result<RunHeader, StoreError> {
         if let Some(p) = self.partition()? {
-            return p.storage.current_header(run).await;
+            return p.header(run).await;
         }
         let run = run.clone();
         self.connection
