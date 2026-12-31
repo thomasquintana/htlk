@@ -23,6 +23,44 @@ fn run() -> RunId {
     RunId::new("run".into(), &Limits::default()).unwrap()
 }
 
+#[tokio::test]
+async fn registration_retains_detached_sources_across_replay_and_rejected_replacement() {
+    let limits = Limits::default();
+    let store = PortableStore::ephemeral("sources", Arc::new(Fixed), limits.clone()).unwrap();
+    let graph = b"original".to_vec();
+    let fp = hash_bytes(&graph);
+    let sources = [text("one"), text("two")];
+    let [a, b] = sources
+        .each_ref()
+        .map(|s| htlk_executable::cbor::encode(s, &limits).unwrap());
+    store
+        .register(fp, Some(graph.clone()), a.clone())
+        .await
+        .unwrap();
+    store.register(fp, None, b.clone()).await.unwrap();
+    let accepted = store.authority.watermark().await.unwrap();
+    store.register(fp, None, a.clone()).await.unwrap();
+    assert!(store.register(fp, Some(vec![0]), b.clone()).await.is_err());
+    assert_eq!(store.authority.watermark().await.unwrap(), accepted);
+    assert_eq!(store.graph_bytes(fp).await.unwrap(), graph);
+    let mut expected = [
+        (hash_bytes(&a), sources[0].clone()),
+        (hash_bytes(&b), sources[1].clone()),
+    ];
+    expected.sort_by_key(|(id, _)| *id);
+    let first = store.provenance(fp, None, 1).await.unwrap();
+    assert_eq!(first, expected[..1]);
+    let second = store.provenance(fp, Some(first[0].0), 1).await.unwrap();
+    assert_eq!(second, expected[1..]);
+    assert!(
+        store
+            .provenance(fp, Some(second[0].0), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn entry(sequence: i64, event: JournalEvent, payload: Value) -> JournalEntry {
     JournalEntry {
         sequence,
