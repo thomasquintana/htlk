@@ -236,6 +236,29 @@ impl<'a> Index<'a> {
         key: IndexKey<'_>,
         target: Digest,
     ) -> Result<Digest> {
+        self.bind(root, key, target, false).await
+    }
+
+    /// Replace only the current projection in a new root. The old root and
+    /// every journal/record binding remain immutable.
+    pub(crate) async fn project(
+        &self,
+        root: Option<Digest>,
+        domain: &str,
+        id: &str,
+        target: Digest,
+    ) -> Result<Digest> {
+        self.bind(root, IndexKey::Evidence(domain, id), target, true)
+            .await
+    }
+
+    async fn bind(
+        &self,
+        root: Option<Digest>,
+        key: IndexKey<'_>,
+        target: Digest,
+        replace: bool,
+    ) -> Result<Digest> {
         let key = key.encode(self.limits)?;
         let Some(root) = root else {
             return Ok(self.write(0, &[(key, target)]).await?.1);
@@ -243,10 +266,66 @@ impl<'a> Index<'a> {
         let (mut page, path) = self.path(root, &key).await?;
         match page.slots.binary_search_by(|(k, _)| k.cmp(&key)) {
             Ok(i) if page.slots[i].1 == target => return Ok(root),
+            Ok(i) if replace => page.slots[i].1 = target,
             Ok(_) => return Err(StoreError::Conflict),
             Err(i) => page.slots.insert(i, (key, target)),
         }
         self.rewrite(page, path).await
+    }
+
+    /// Inclusive range of fixed-width evidence IDs, in canonical key order.
+    pub(crate) async fn evidence(
+        &self,
+        root: Digest,
+        domain: &str,
+        first: &str,
+        last: &str,
+        count: usize,
+    ) -> Result<Vec<(String, Digest)>> {
+        let (mut lower, upper) = self.evidence_bounds(domain, first, last, count)?;
+        let mut result = Vec::new();
+        while lower <= upper {
+            let (page, _) = self.path(root, &lower).await?;
+            let mut next = page.slots.last().ok_or(INVALID)?.0.clone();
+            if next < lower {
+                break;
+            }
+            let slots = page
+                .slots
+                .into_iter()
+                .filter(|(key, _)| key >= &lower && key <= &upper)
+                .take(count - result.len());
+            for (key, target) in slots {
+                result.push((self.evidence_id(domain, &key)?, target));
+            }
+            if result.len() == count {
+                break;
+            }
+            next.push(0);
+            lower = next;
+        }
+        Ok(result)
+    }
+
+    fn evidence_bounds(
+        &self,
+        domain: &str,
+        first: &str,
+        last: &str,
+        count: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        require(first.len() == last.len() && first <= last && count > 0)?;
+        Ok((
+            IndexKey::Evidence(domain, first).encode(self.limits)?,
+            IndexKey::Evidence(domain, last).encode(self.limits)?,
+        ))
+    }
+
+    fn evidence_id(&self, domain: &str, key: &[u8]) -> Result<String> {
+        let decoded = cbor::decode(key, self.limits)?;
+        let [_, kind, id] = fields(&decoded)?;
+        require(kind == &text(domain))?;
+        Ok(super::string(id)?.to_owned())
     }
 
     async fn rewrite(&self, mut page: Page, mut path: Vec<(Page, usize)>) -> Result<Digest> {

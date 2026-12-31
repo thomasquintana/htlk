@@ -35,11 +35,21 @@ impl PortableStore {
         ]);
         let object = self.blobs.put(cbor::encode(&fact, &self.limits)?).await?;
         let identity = format!("{attempt}:{body}");
+        self.bind_late(key, index, &identity, object).await
+    }
+
+    async fn bind_late(
+        &self,
+        key: Key,
+        index: Index<'_>,
+        identity: &str,
+        object: Digest,
+    ) -> Result<()> {
         for _ in 0..16 {
             let expected = self.authority.head(key).await?;
             let root = expected.map(|h| h.object);
             let next = index
-                .insert(root, IndexKey::Evidence("late", &identity), object)
+                .insert(root, IndexKey::Evidence("late", identity), object)
                 .await?;
             if Some(next) == root {
                 return Ok(());
@@ -94,13 +104,12 @@ mod tests {
         store.close().await.unwrap();
         let recovered = storage.open(run.clone(), 2).await.unwrap();
         assert_eq!(recovered.state().records().count(), 0);
-        let root = storage
+        let head = storage
             .authority
             .head(storage.late_key(run).unwrap())
             .await
-            .unwrap()
-            .unwrap()
-            .object;
+            .unwrap();
+        let root = head.unwrap().object;
         let index = Index::new(stream, &storage.blobs, limits, 64, 32).unwrap();
         for n in [1, 2] {
             let bytes = cbor::encode(&Value::Integer(n), limits).unwrap();

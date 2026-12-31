@@ -53,12 +53,27 @@ fn validate_heads(
         if view.heads.get(key) != change.expected.as_ref() {
             return Err(StoreError::Conflict);
         }
-        if matches!(change.ownership,Ownership::Park(_,wake) if wake<proposal.observed_ms) {
-            return Err(StoreError::Fenced);
+        if let Ownership::Verify(lease) = change.ownership {
+            let current = change.expected.ok_or(StoreError::Missing)?;
+            if key.domain != Domain::Run || change.object != current.object {
+                return Err(StoreError::Invalid);
+            }
+            held(&current, lease, time_ms)?;
+        } else {
+            validate_wake(change, proposal.observed_ms)?;
+            heads.insert(*key, next(change, time_ms)?);
         }
-        heads.insert(*key, next(change, time_ms)?);
     }
-    Ok(heads)
+    (!heads.is_empty())
+        .then_some(heads)
+        .ok_or(StoreError::Invalid)
+}
+
+fn validate_wake(change: &Change, observed: i64) -> Result<()> {
+    if matches!(change.ownership,Ownership::Park(_,wake) if wake<observed) {
+        return Err(StoreError::Fenced);
+    }
+    Ok(())
 }
 
 fn increment(n: i64) -> Result<i64> {

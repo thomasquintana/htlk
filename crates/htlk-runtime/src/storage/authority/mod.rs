@@ -113,6 +113,9 @@ pub enum Ownership {
     },
     /// Require the live lease.
     Held(Lease),
+    /// Check an exact run head and live lease as a read-only participant of
+    /// another publication. This never issues a run inspection position.
+    Verify(Lease),
     /// Extend an unexpired lease.
     Renew(Lease, i64),
     /// Release and set a trusted wake time.

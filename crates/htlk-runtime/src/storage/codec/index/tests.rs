@@ -8,6 +8,65 @@ use htlk_executable::digest::hash_bytes;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn replacing_an_owner_projection_preserves_older_pins_and_bounded_continuations() {
+    let limits = Limits::default();
+    let stream = Stream {
+        namespace: "ns".into(),
+        run: RunId::new("owner".into(), &limits).unwrap(),
+    };
+    let store = Blobs::new("ns", Arc::new(MemoryBlobs::default()), 4096).unwrap();
+    let index = Index::new(&stream, &store, &limits, 3, 16).unwrap();
+    let mut root = None;
+    for id in ["01", "02", "03", "05", "07", "09", "10", "11", "12", "13"] {
+        root = Some(
+            index
+                .project(root, "owner", id, hash_bytes(id.as_bytes()))
+                .await
+                .unwrap(),
+        );
+    }
+    let original = root.unwrap();
+    let current = index
+        .project(root, "owner", "07", hash_bytes(b"changed"))
+        .await
+        .unwrap();
+    let page = index
+        .evidence(current, "owner", "04", "10", 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        page,
+        vec![
+            ("05".into(), hash_bytes(b"05")),
+            ("07".into(), hash_bytes(b"changed")),
+            ("09".into(), hash_bytes(b"09"))
+        ]
+    );
+    assert_eq!(
+        index
+            .evidence(original, "owner", "07", "07", 3)
+            .await
+            .unwrap(),
+        vec![("07".into(), hash_bytes(b"07"))]
+    );
+    assert!(
+        index
+            .evidence(current, "owner", "14", "99", 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        index
+            .evidence(current, "owner", "01", "13", 11)
+            .await
+            .unwrap()
+            .len(),
+        10
+    );
+}
+
+#[tokio::test]
 async fn coincident_identifiers_are_disjoint_across_record_versions_and_index_domains() {
     let limits = Limits::default();
     let stream = Stream {

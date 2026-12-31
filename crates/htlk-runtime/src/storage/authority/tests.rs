@@ -152,6 +152,56 @@ fn publication(n: u8, expected: Option<Head>, ownership: Ownership) -> Publicati
 }
 
 #[tokio::test]
+async fn session_facts_require_a_current_lease_without_advancing_run_visibility() {
+    let clock = Arc::new(Time::default());
+    let authority = ExecutionAuthority::ephemeral("ns", clock.clone()).unwrap();
+    authority
+        .publish(publication(
+            1,
+            None,
+            Ownership::Acquire {
+                owner: id(7),
+                until_ms: 10,
+            },
+        ))
+        .await
+        .unwrap();
+    let original = authority.head(run()).await.unwrap();
+    let verify = Ownership::Verify(Lease { owner: id(7), fence: 1 });
+    let mut change = publication(2, original, verify);
+    change.changes.get_mut(&run()).unwrap().object = id(1);
+    assert_eq!(
+        authority.publish(change.clone()).await,
+        Err(StoreError::Invalid)
+    );
+    let key = Key {
+        domain: Domain::Owner,
+        id: id(5),
+    };
+    change.changes.insert(
+        key,
+        Change {
+            expected: None,
+            ownership: Ownership::Unowned,
+            object: id(3),
+        },
+    );
+    let mut invalid = change.clone();
+    invalid.changes.get_mut(&run()).unwrap().object = id(4);
+    assert_eq!(authority.publish(invalid).await, Err(StoreError::Invalid));
+    let receipt = authority.publish(change.clone()).await.unwrap();
+    assert_eq!((receipt.serial, receipt.position), (2, 1));
+    assert_eq!(authority.head(run()).await.unwrap(), original);
+    let session = authority.head(key).await.unwrap();
+    change.changes.get_mut(&key).unwrap().expected = session;
+    change.request.id = id(6);
+    clock.0.store(10, Ordering::SeqCst);
+    assert_eq!(authority.publish(change).await, Err(StoreError::Fenced));
+    assert_eq!(authority.head(key).await.unwrap(), session);
+    assert_eq!(authority.watermark().await.unwrap(), (2, 1));
+}
+
+#[tokio::test]
 async fn rejected_proposals_never_consume_serials_or_leave_receipts() {
     let clock = Arc::new(Time::default());
     let authority = ExecutionAuthority::ephemeral("ns", clock.clone()).unwrap();
