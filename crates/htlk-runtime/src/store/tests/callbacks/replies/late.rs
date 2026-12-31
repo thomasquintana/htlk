@@ -47,7 +47,11 @@ async fn late_reply_requires_exact_rpc_identity_shape_and_original_byte_capacity
 
 #[actix::test]
 async fn rejected_retention_limits_cannot_occupy_the_only_evidence_slot() {
-    let r = Run::new(|_| {}).await;
+    capacity(Run::new(|_| {}).await).await;
+    capacity(Run::portable(|_| {}).await).await;
+}
+
+async fn capacity(r: Run) {
     let id = r.started().await;
     let retain = |usage, maximum| {
         r.db.retain_mcp_late_reply(&r.owner, id, evidence(usage), maximum)
@@ -71,7 +75,11 @@ async fn rejected_retention_limits_cannot_occupy_the_only_evidence_slot() {
 
 #[actix::test]
 async fn late_pages_resume_at_the_last_returned_digest_without_releasing_work() {
-    let mut r = Run::new(|_| {}).await;
+    pages(Run::new(|_| {}).await).await;
+    pages(Run::bounded().await).await;
+}
+
+async fn pages(mut r: Run) {
     r.db.config.max_page_size = 16;
     let id = r.started().await;
     r.db.cancel_mcp_work(&r.owner, id, 7).await.unwrap();
@@ -107,6 +115,42 @@ async fn late_pages_resume_at_the_last_returned_digest_without_releasing_work() 
             .is_empty()
     );
     r.check_charges(2).await;
+}
+
+#[actix::test]
+async fn settlement_requires_confirmed_delivery_and_inherits_later_protection() {
+    let mut r = Run::portable(|_| {}).await;
+    r.db.config.max_page_size = 2;
+    let id = r.started().await;
+    let settle = |key| r.db.settle_mcp_work(&r.owner, id, key, 8);
+    let retain = |item| r.db.retain_mcp_late_reply(&r.owner, id, item, 2);
+    let key = retain(evidence(1)).await.unwrap();
+    assert_eq!(settle(key).await.unwrap_err(), StoreError::Invalid);
+    r.reply(id, "service", ERROR, Uncertain, None)
+        .await
+        .unwrap();
+    let unknown = retain(McpLateEvidence {
+        work_delivery: Uncertain,
+        reply: ERROR.into(),
+        ..evidence(2)
+    })
+    .await
+    .unwrap();
+    assert_eq!(settle(unknown).await.unwrap_err(), StoreError::Invalid);
+    r.check_charges(2).await;
+    settle(key).await.unwrap();
+    let labels = SecurityLabels::new(vec!["protected".into()], &Limits::default()).unwrap();
+    assert_eq!(
+        retain(McpLateEvidence { labels, ..evidence(1) })
+            .await
+            .unwrap(),
+        key
+    );
+    let (record, proof) = r.db.mcp_work_outcome(&r.owner, id).await.unwrap();
+    assert_eq!(proof.unwrap().digest, key);
+    assert!(record.labels.as_slice().iter().any(|s| s == "protected"));
+    assert_eq!(record.reply.as_deref(), Some(ERROR));
+    r.check_charges(1).await;
 }
 
 #[actix::test]

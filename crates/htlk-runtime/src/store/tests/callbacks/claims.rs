@@ -74,7 +74,11 @@ async fn stale_or_uncharged_intents_cannot_acquire_host_or_native_claims() {
 
 #[actix::test]
 async fn one_reservation_supports_one_host_claim_and_one_matching_native_intent() {
-    let r = Run::new(|_| {}).await;
+    claims(Run::new(|_| {}).await).await;
+    claims(Run::portable(|_| {}).await).await;
+}
+
+async fn claims(r: Run) {
     let id = r.sample().await.unwrap().id;
     let host = || {
         r.db.claim_mcp_host_operation(&r.owner, id, SecurityLabels::default(), descriptor(), 6)

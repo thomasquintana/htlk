@@ -7,7 +7,11 @@ const OK: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
 
 #[actix::test]
 async fn owner_call_and_concurrency_limits_diverge_only_after_explicit_completion() {
-    let r = Run::new(|_| {}).await;
+    quotas(Run::new(|_| {}).await).await;
+    quotas(Run::portable(|_| {}).await).await;
+}
+
+async fn quotas(r: Run) {
     let first = r.sample().await.unwrap().id;
     let second =
         r.db.receive_run_mcp_interaction(
@@ -56,7 +60,11 @@ async fn owner_call_and_concurrency_limits_diverge_only_after_explicit_completio
 
 #[actix::test]
 async fn pending_work_can_record_a_rejection_but_not_a_cancellation_or_success() {
-    let mut r = Run::new(|_| {}).await;
+    reject(Run::new(|_| {}).await).await;
+    reject(Run::portable(|_| {}).await).await;
+}
+
+async fn reject(mut r: Run) {
     let pending = r.sample().await.unwrap();
     let id = pending.id;
     r.db.config.limits.max_document_bytes = 8192;
@@ -187,7 +195,11 @@ impl Run {
 
 #[actix::test]
 async fn service_receipts_bind_original_bytes_and_delivery_even_across_new_keys() {
-    let r = Run::new(|_| {}).await;
+    receipts(Run::new(|_| {}).await).await;
+    receipts(Run::portable(|_| {}).await).await;
+}
+
+async fn receipts(r: Run) {
     let id = r.started().await;
     let saved = r.reply(id, "one", ERROR, Uncertain, None).await.unwrap();
     assert!(saved.outstanding);
@@ -207,7 +219,11 @@ async fn service_receipts_bind_original_bytes_and_delivery_even_across_new_keys(
 
 #[actix::test]
 async fn cancelling_and_acknowledging_a_reply_cannot_release_uncertain_work() {
-    let r = Run::new(|_| {}).await;
+    cancel(Run::new(|_| {}).await).await;
+    cancel(Run::portable(|_| {}).await).await;
+}
+
+async fn cancel(r: Run) {
     let id = r.started().await;
     let send = |accepted| r.db.record_mcp_delivery(&r.owner, id, accepted, 7);
     assert_eq!(send(false).await, Err(StoreError::Invalid));

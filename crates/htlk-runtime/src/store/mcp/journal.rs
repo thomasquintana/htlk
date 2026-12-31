@@ -19,7 +19,7 @@ impl SqliteStore {
         if let Some(p) = self.partition()? {
             return ledger::Ledger::read(p, owner)
                 .await?
-                .events(after, page_size)
+                .events(after, page_size, self.config.limits.max_document_bytes)
                 .await;
         }
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
