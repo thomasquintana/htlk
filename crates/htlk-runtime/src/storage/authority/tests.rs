@@ -78,12 +78,14 @@ async fn reopening_recovers_only_the_durable_prefix_and_rejects_damage() {
     let original = ExecutionAuthority::create_local(&root, "ns", clock.clone())
         .await
         .unwrap();
+    assert_eq!(original.watermark().await.unwrap(), (0, 0));
     assert!(
         ExecutionAuthority::open_local(&root, "ns", clock.clone())
             .await
             .is_err()
     );
     conformance(&original, &clock).await;
+    assert_eq!(original.coordinates().await.unwrap(), (3, 3, 30));
     original.offset(id(8), Some(0)).await.unwrap();
     let committed = original.head(run()).await.unwrap();
     drop(original);

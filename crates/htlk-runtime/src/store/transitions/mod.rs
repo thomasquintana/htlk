@@ -15,6 +15,11 @@ macro_rules! families {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub enum RecordFamily { $(#[doc = $wire] $name),+ }
         impl RecordFamily {
+            pub(in crate::store) fn successor(self)->Option<Self>{
+                const ORDER:&[RecordFamily]=&[$(RecordFamily::$name),+];
+                ORDER.get(self as usize + 1).copied()
+            }
+
             /// Stable private database family spelling.
             pub const fn as_str(self) -> &'static str { match self { $(Self::$name => $wire),+ } }
             pub(crate) fn parse(value: &str) -> Result<Self, StoreError> {
