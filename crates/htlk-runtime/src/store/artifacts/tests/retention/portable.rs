@@ -1,6 +1,59 @@
 use super::*;
+use crate::storage::{cache::ArtifactAccess, codec::Manifest};
 use RetentionDisposition::{Expired, Protected};
 use std::sync::atomic::{AtomicI64, Ordering};
+
+struct Allow;
+
+impl ArtifactAccess for Allow {
+    fn discover(&self, _: &Manifest, _: ArtifactId) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn metadata(&self, _: &Manifest, _: &ArtifactMetadata) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn content(&self, _: &Manifest, _: &ArtifactMetadata) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn current_expiry_overrides_permissive_grants_and_evicts_warm_copies() {
+    use crate::storage::cache::DiskCache;
+    let (store, clock) = partition();
+    clock.set(1);
+    let (artifact, lease) = publish_input(&store, "cached").await;
+    let storage = &store.partition().unwrap().unwrap().storage;
+    let pinned = storage.open(lease.run_id().clone(), 16).await.unwrap();
+    let pin = pinned.manifest();
+    let path = std::env::temp_dir().join(format!("htlk-expired-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let disk = DiskCache::open(&path, 65536, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let resolver = storage.resolver(Some(disk.clone()), 2, 65536).unwrap();
+    let meta = artifact.metadata();
+    let id = meta.artifact_id();
+    let read = || resolver.value(pin, id, 4096, &Allow);
+    let value = read().await.unwrap();
+    assert!(Arc::ptr_eq(&value, &read().await.unwrap()));
+    finish(&store, &lease).await;
+    assert_eq!(
+        store.expire_artifact(meta, "owner", 1, 0).await.unwrap(),
+        Expired { at_ms: 1 }
+    );
+    collect_pages(&store).await;
+    assert!(disk.get(meta.storage_reference()).await.is_some());
+    assert_eq!(read().await, Err(StoreError::Expired));
+    assert!(disk.get(meta.storage_reference()).await.is_none());
+    assert_eq!(resolver.metadata(pin, id, &Allow).await.unwrap(), *meta);
+    assert_eq!(read().await, Err(StoreError::Expired));
+    drop(resolver);
+    drop(disk);
+    std::fs::remove_dir_all(path).unwrap();
+}
 
 #[derive(Default)]
 struct Clock(AtomicI64);
@@ -132,7 +185,7 @@ async fn expiry_honors_nested_consumers_and_retains_only_metadata_for_old_snapsh
     };
     link.payload = Value::Array(vec![Value::Text(id.to_string())]);
     store
-        .commit(&consumer, transition("link", vec![link]))
+        .commit(&consumer, transition("link", vec![link.clone()]))
         .await
         .unwrap();
     time.set(6);
@@ -163,6 +216,11 @@ async fn expiry_honors_nested_consumers_and_retains_only_metadata_for_old_snapsh
         .unwrap();
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].event, JournalEvent::ArtifactExpired);
+    let (_, [], late) = setup_in(store.clone(), "late").await;
+    assert_eq!(
+        store.commit(&late, transition("after", vec![link])).await,
+        Err(StoreError::Expired)
+    );
 }
 
 #[tokio::test]

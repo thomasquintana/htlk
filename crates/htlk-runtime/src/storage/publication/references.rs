@@ -62,15 +62,41 @@ impl Prepared {
     async fn check_manifests(&mut self, store: &PortableStore, entry: &JournalEntry) -> Result<()> {
         for write in validation::writes(entry)? {
             let (key, _, payload) = validation::record(write)?;
+            if key.family == RecordFamily::Observation {
+                self.protect_observation(store, payload).await?;
+            }
             if matches!(key.family, RecordFamily::Scope | RecordFamily::Invocation)
                 && let Value::Map(fields) = payload
             {
-                self.validate_outputs(store, &key, fields)?;
-                for id in referenced(fields) {
-                    let _: crate::identity::ArtifactId =
-                        id.parse().map_err(|_| StoreError::Corrupt)?;
-                    self.protect(store, id, false).await?;
-                }
+                self.protect_manifest(store, &key, fields).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn protect_manifest(
+        &mut self,
+        store: &PortableStore,
+        key: &RecordKey,
+        fields: &cbor::Map,
+    ) -> Result<()> {
+        self.validate_outputs(store, key, fields)?;
+        for id in referenced(fields) {
+            let _: crate::identity::ArtifactId = id.parse().map_err(|_| StoreError::Corrupt)?;
+            self.protect(store, id, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn protect_observation(&mut self, store: &PortableStore, payload: &Value) -> Result<()> {
+        // Observations also name invocations, attempts and other non-artifact
+        // digests. Only existing producer references take part in the CAS.
+        let mut ids = std::collections::BTreeSet::new();
+        observed_ids(payload, &mut ids)?;
+        for id in ids {
+            match self.protect(store, id, false).await {
+                Err(StoreError::Missing) => continue,
+                result => result?,
             }
         }
         Ok(())
@@ -231,6 +257,27 @@ impl Prepared {
             },
         }
     }
+}
+
+fn observed_ids<'a>(value: &'a Value, ids: &mut std::collections::BTreeSet<&'a str>) -> Result<()> {
+    match value {
+        Value::Text(s) if s.parse::<Digest>().is_ok() => {
+            ids.insert(s);
+            require(ids.len() <= 4096)?;
+        },
+        Value::Array(a) => {
+            for item in a {
+                observed_ids(item, ids)?
+            }
+        },
+        Value::Map(m) => {
+            for (_, item) in m.iter() {
+                observed_ids(item, ids)?
+            }
+        },
+        _ => {},
+    }
+    Ok(())
 }
 
 pub(super) fn referenced(fields: &cbor::Map) -> impl Iterator<Item = &str> {

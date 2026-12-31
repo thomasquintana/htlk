@@ -1,9 +1,12 @@
 //! Selected reads from an authority-pinned manifest.
-use super::{Downloads, EntityCache};
+use super::{DiskCache, Downloads, EntityCache};
 use crate::{
     artifact::ArtifactMetadata,
     identity::{ArtifactId, ValueDigest},
-    storage::codec::{Index, IndexKey, Manifest},
+    storage::{
+        PortableStore,
+        codec::{Index, IndexKey, Manifest},
+    },
     store::StoreError,
 };
 use htlk_executable::{
@@ -31,6 +34,26 @@ pub trait ArtifactAccess {
 pub struct Resolver {
     downloads: Downloads,
     entities: EntityCache,
+    partition: Option<PortableStore>,
+}
+
+impl PortableStore {
+    /// Bind a cache to this authority so every content selection also checks
+    /// live expiry, including hits from old manifests and other processes.
+    ///
+    /// # Errors
+    /// Rejects a zero transfer concurrency limit.
+    pub fn resolver(
+        &self,
+        disk: Option<DiskCache>,
+        concurrency: usize,
+        capacity: usize,
+    ) -> Result<Resolver, StoreError> {
+        let downloads = Downloads::new(self.blobs().clone(), disk, concurrency)?;
+        let mut resolver = Resolver::new(downloads, self.limits().clone(), capacity);
+        resolver.partition = Some(self.clone());
+        Ok(resolver)
+    }
 }
 
 impl Resolver {
@@ -39,6 +62,7 @@ impl Resolver {
         Self {
             downloads,
             entities: EntityCache::new(limits, capacity),
+            partition: None,
         }
     }
 
@@ -86,9 +110,7 @@ impl Resolver {
         }
         let meta = self.metadata(pin, id, access).await?;
         access.content(pin, &meta)?;
-        let value = self
-            .entity(meta.storage_reference(), Some(max_bytes))
-            .await?;
+        let value = self.select(&meta, max_bytes).await?;
         let typed = ValueDigest::new(meta.value_type(), &value, &self.entities.limits)
             .map_err(|_| StoreError::Corrupt)?;
         if typed != meta.content_digest() {
@@ -97,6 +119,25 @@ impl Resolver {
         authorize_metadata(access, pin, &meta)?;
         access.content(pin, &meta)?;
         Ok(value)
+    }
+
+    async fn select(&self, meta: &ArtifactMetadata, max: usize) -> Result<Arc<Value>, StoreError> {
+        self.live(meta).await?;
+        let result = self.entity(meta.storage_reference(), Some(max)).await;
+        self.live(meta).await?;
+        result
+    }
+
+    async fn live(&self, meta: &ArtifactMetadata) -> Result<(), StoreError> {
+        if let Some(store) = &self.partition
+            && let Err(error) = store.artifact_reference(meta.artifact_id()).await
+        {
+            if error == StoreError::Expired {
+                self.invalidate(meta.storage_reference()).await;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn entity(&self, id: Digest, bound: Option<usize>) -> Result<Arc<Value>, StoreError> {

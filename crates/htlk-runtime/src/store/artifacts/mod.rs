@@ -107,13 +107,16 @@ impl SqliteStore {
                 return Err(StoreError::Corrupt);
             }
             let blobs = p.storage.blobs();
-            let size = blobs.length(reference).await?;
-            if size > max_bytes {
-                return Ok(None);
+            let result = async {
+                let size = blobs.length(reference).await?;
+                if size > max_bytes {
+                    return Ok(None);
+                }
+                Ok(Some(blobs.get(reference, Some(size)).await?))
             }
-            let bytes = blobs.get(reference, Some(size)).await?;
+            .await;
             p.storage.artifact_reference(id).await?;
-            return Ok(Some(bytes));
+            return result;
         }
         self.sql_bytes(id, reference, max_bytes, limits).await
     }

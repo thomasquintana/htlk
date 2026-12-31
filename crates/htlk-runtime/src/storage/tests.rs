@@ -48,7 +48,7 @@ async fn conditional_s3_provider() {
 }
 
 #[cfg(feature = "s3")]
-fn s3(port: u16) -> Arc<dyn BlobProvider> {
+pub(super) fn s3(port: u16) -> Arc<dyn BlobProvider> {
     use aws_sdk_s3::{
         Client, Config,
         config::{Credentials, Region},

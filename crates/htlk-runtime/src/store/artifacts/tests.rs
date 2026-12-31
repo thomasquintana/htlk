@@ -529,10 +529,7 @@ async fn expired_output() -> (SqliteStore, PreparedArtifact, PreparedArtifact, R
 
 #[tokio::test]
 async fn portable_acceptance_rechecks_real_producer_slots_lineage_and_tombstones() {
-    use crate::storage::{
-        PortableStore,
-        codec::{Batch, Index, IndexKey},
-    };
+    use crate::storage::{PortableStore, codec::Batch};
     let (store, input, output, lease) = expired_output().await;
     let run = lease.run_id();
     let limits = Limits::default();
@@ -566,12 +563,40 @@ async fn portable_acceptance_rechecks_real_producer_slots_lineage_and_tombstones
     omit_producer(&mut bad.entries[0].payload);
     assert!(view.append(bad, Default::default()).await.is_err());
     let mut view = partition.open(run.clone(), 3).await.unwrap();
-    for i in 3..entries.len() {
+    let last = entries.len() - 1;
+    for i in 3..last {
         view = view.append(batch(i), Default::default()).await.unwrap().0;
     }
+    assert!(matches!(
+        view.append(batch(last), Default::default()).await,
+        Err(StoreError::Invalid)
+    ));
+    let service =
+        Store::portable(partition.clone(), Default::default(), Default::default()).unwrap();
+    service
+        .expire_artifact(output.metadata(), "owner", 5, 0)
+        .await
+        .unwrap();
+    let view = partition.open(run.clone(), entries.len()).await.unwrap();
+    for entry in entries {
+        let page = service.journal(run, entry.sequence - 1, 1).await.unwrap();
+        assert_eq!(page, [entry]);
+    }
+    compare_retained(&store, &partition, &view, [&input, &output]).await;
+}
+
+async fn compare_retained(
+    store: &Store,
+    partition: &crate::storage::PortableStore,
+    view: &crate::storage::RunView,
+    artifacts: [&PreparedArtifact; 2],
+) {
+    use crate::storage::codec::{Index, IndexKey};
+    let limits = Limits::default();
     let head = view.manifest();
+    let run = &head.stream.run;
     let index = Index::new(&head.stream, partition.blobs(), &limits, 64, 32).unwrap();
-    for artifact in [&input, &output] {
+    for artifact in artifacts {
         let key = write(artifact).key;
         let address = index
             .get(head.index, IndexKey::Artifact(&key.id))

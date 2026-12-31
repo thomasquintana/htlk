@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Check live retention on partition-bound cache hits and after transfers.
+  Reject new observation references racing with logical expiry.
+
 - Collect abandoned portable uploads, expired values and redundant checkpoints
   under an exclusive deletion reservation. Preserve shared objects and support
   explicit reconciliation after interrupted removal.
