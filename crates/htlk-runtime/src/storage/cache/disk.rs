@@ -215,6 +215,23 @@ fn read(path: &Path, len: usize) -> io::Result<Vec<u8>> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn symlinked_marker_cannot_authorize_cache_cleanup() {
+    let root = std::env::temp_dir().join(format!("htlk-marker-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let data = root.join(format!("htlk-{}.cache", "0".repeat(64)));
+    fs::write(&data, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&data, root.join(".htlk-cache")).unwrap();
+    assert!(
+        DiskCache::open(&root, 32, Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&data).unwrap(), b"untouched");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn cache_rejects_damage_and_respects_capacity_idle_and_exclusive_ownership() {
     let root = std::env::temp_dir().join(format!("htlk-cache-{}", std::process::id()));
     fs::create_dir(&root).unwrap();

@@ -64,12 +64,9 @@ async fn pinned_metadata_never_fetches_values_and_hot_hits_recheck_current_right
         checkpoint: None,
         index,
     };
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        check(&blobs, &head, &artifact),
-    )
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), check(&blobs, &head, &artifact))
+        .await
+        .unwrap();
 }
 
 async fn check(blobs: &Blobs, head: &Manifest, artifact: &PreparedArtifact) {
