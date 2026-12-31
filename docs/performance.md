@@ -292,6 +292,48 @@ All 60 trials completed verification. These short measurements include
 observer contention and some concurrent development activity on the host.
 Repeat with an isolated load generator before sizing a deployment.
 
+### Resource costs and offline checks
+
+These are medians from the same primary trials. Normalize whole-process
+counts, bytes and CPU by all starts including warm-up. RSS is the process
+peak in MiB. Independent medians can differ slightly from sums of rounded
+components. Reads include the observer and verification; traffic here is
+not a count of requests during a pure evaluation.
+
+| Backend / workload | GET / HEAD / PUT | Received / sent KiB | Growth KiB | Journal / checkpoint KiB | CPU ms | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Filesystem serial | 203 / 6 / 77 | 457 / 89 | 89 | 14.8 / 8.2 | 107 | 28.1 |
+| Filesystem chain_8 | 418 / 9 / 213 | 1,140 / 321 | 321 | 54.7 / 31.7 | 201 | 32.3 |
+| Filesystem artifact_16k | 231 / 6 / 77 | 643 / 121 | 105 | 14.8 / 8.2 | 89 | 28.9 |
+| S3 serial | 199 / 6 / 77 | 456 / 89 | 89 | 14.8 / 8.2 | 92 | 35.8 |
+| S3 chain_8 | 314 / 9 / 213 | 779 / 321 | 321 | 54.7 / 31.7 | 113 | 37.8 |
+| S3 artifact_16k | 186 / 6 / 77 | 568 / 121 | 105 | 14.8 / 8.2 | 52 | 35.3 |
+
+For comparison, chain CPU and peak RSS were 32 ms and 34.7 MiB with SQLite,
+65 ms and 29.2 MiB with PostgreSQL. The portable chain created about 203
+objects/run, including historical indexes and inventories. Fewer physical
+publications do not imply fewer object operations.
+
+Four additional trials used `--backend portable --cases chain_8,artifact_16k
+--runs 6 --trials 1 --pure-batch-steps 8 --storage-samples 6`. Each terminal
+re-export matched its committed digest. Times below are medians in ms, except
+the last column, which shows the initial backlog in publications and the
+total drain time in ms. The sink stored only its contiguous cursor.
+
+| Backend / workload | Re-export | Decode | Checked reopen | Journal replay | Cold / warm / disabled | Backlog / drain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Filesystem chain_8 | 10.30 | 0.22 | 0.70 | 2.67 | 0.25 / 0.13 / 0.22 | 155 / 1,521 |
+| Filesystem artifact_16k | 10.24 | 0.16 | 0.54 | 1.46 | 0.27 / 0.10 / 0.23 | 113 / 961 |
+| S3 chain_8 | 7.56 | 1.43 | 7.22 | 31.86 | 4.13 / 2.41 / 4.23 | 111 / 285 |
+| S3 artifact_16k | 7.50 | 1.42 | 5.29 | 17.96 | 3.77 / 1.91 / 3.73 | 81 / 203 |
+
+Every warm read saved two GETs: four became two on the chain and three
+became one on the artifact workload. Selection and live retention checks
+still apply. Opening the same early chain pin before and after history grew
+took 0.18 and 0.17 ms locally, 4.06 and 4.16 ms on the shared partition
+(eight samples per point). These small samples check the read paths, not
+long-term storage growth or a latency guarantee.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.
