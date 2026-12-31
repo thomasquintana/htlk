@@ -347,6 +347,28 @@ async fn nested_callback_requires_a_claim_and_recovers_with_its_reservation() {
 }
 
 #[actix::test]
+async fn run_protection_includes_linked_ingress_before_dispatch_without_reading_wire_bytes() {
+    let r = Run::portable(|_| {}).await;
+    let run = &r.origin.run_id;
+    let mut request = r.request(1, "sampling/createMessage");
+    request.labels = SecurityLabels::new(vec!["callback".into()], &Limits::default()).unwrap();
+    assert_eq!(
+        r.db.record_protection(run).await.unwrap().as_slice(),
+        &["ancestor"]
+    );
+    let record =
+        r.db.receive_run_mcp_interaction(&r.owner, Some(r.origin.clone()), request)
+            .await
+            .unwrap();
+    let storage = &r.db.partition().unwrap().unwrap().storage;
+    storage.blobs().remove(record.raw_digest).await.unwrap();
+    assert_eq!(
+        r.db.record_protection(run).await.unwrap().as_slice(),
+        &["ancestor", "callback"]
+    );
+}
+
+#[actix::test]
 async fn nested_portable_history_checks_orphans_and_authorizes_without_opening_wire_values() {
     let r = Run::portable(|_| {}).await;
     let (parent, child) = nested(&r).await;

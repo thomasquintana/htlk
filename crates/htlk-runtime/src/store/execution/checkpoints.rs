@@ -99,12 +99,15 @@ impl SqliteStore {
     ) -> Result<SecurityLabels, StoreError> {
         if let Some(p) = self.partition()? {
             let view = p.view(run).await?;
-            return view
-                .state()
-                .records()
-                .try_fold(SecurityLabels::default(), |labels, r| {
-                    protection(&r.payload, labels, &self.config.limits)
-                });
+            let (_, linked) = self.run_client_metadata(run, None, None).await?;
+            // A coupled callback publication must not pair old run labels
+            // with an owner projection from a different execution prefix.
+            if p.storage.current(run).await? != view.head() {
+                return Err(StoreError::Conflict);
+            }
+            return view.state().records().try_fold(linked, |labels, r| {
+                protection(&r.payload, labels, &self.config.limits)
+            });
         }
         self.sql_protection(run.clone()).await
     }
