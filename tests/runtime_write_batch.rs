@@ -9,6 +9,7 @@ use htlk::runtime::{
     Runtime, RuntimeConfig,
     execution::{ExecutionConfig, ExecutionEngine},
     records::RunStatus,
+    storage::PortableStore,
     store::{JournalEvent, StoreConfig},
 };
 use htlk_executable::cbor::Value;
@@ -41,6 +42,11 @@ async fn sibling_guard_and_skip_batches_keep_order_and_never_dispatch() {
 }
 
 async fn compare_batches(source: &str) {
+    let relational = exercise(source, false).await;
+    assert_eq!(exercise(source, true).await, relational);
+}
+
+async fn exercise(source: &str, portable: bool) -> Vec<String> {
     let (compiler, registry) = support::native_compiler_with_timeouts(60_000, 5_000);
     let registry = Arc::new(registry);
     let graph = compiler
@@ -48,7 +54,19 @@ async fn compare_batches(source: &str) {
         .unwrap();
     let mut baseline = None;
     for steps in [1, 8] {
-        let store = TestStore::in_memory(StoreConfig::default()).await.unwrap();
+        let config = StoreConfig::default();
+        let storage = portable.then(|| {
+            PortableStore::ephemeral(
+                "batch",
+                Arc::new(htlk::runtime::clock::SystemClock),
+                config.limits.clone(),
+            )
+            .unwrap()
+        });
+        let store = match &storage {
+            Some(partition) => TestStore::portable(partition.clone(), config).unwrap(),
+            None => TestStore::in_memory(config).await.unwrap(),
+        };
         let runtime = Arc::new(
             Runtime::new(
                 store.clone(),
@@ -69,7 +87,7 @@ async fn compare_batches(source: &str) {
             .unwrap()
             .run_id;
         let start = store.inspection_position().await.unwrap();
-        let before = store.write_metrics().operations;
+        let before = writes(&store, storage.as_ref(), &run).await;
         let engine = ExecutionEngine::launch(
             runtime.clone(),
             ExecutionConfig {
@@ -96,7 +114,12 @@ async fn compare_batches(source: &str) {
         );
         e2e::assert_replay(&store, &run).await;
         let end = store.inspection_position().await.unwrap();
-        let journal = store.journal(&run, 0, 100).await.unwrap();
+        let pin = store
+            .open_inspection_snapshot(&run, Some(&end))
+            .await
+            .unwrap();
+        let journal = store.inspection_journal(&pin, 0, 100).await.unwrap();
+        assert_eq!(journal.len() as i64, view.header.sequence);
         let events = journal
             .iter()
             .filter(|entry| entry.event == JournalEvent::RecordsCommitted)
@@ -112,7 +135,7 @@ async fn compare_batches(source: &str) {
             })
             .collect::<Vec<_>>();
         let positions = end.number() - start.number();
-        let writes = store.write_metrics().operations - before;
+        let writes = writes(&store, storage.as_ref(), &run).await - before;
         if let Some((ref expected, old_positions, old_writes)) = baseline {
             assert_eq!(&events, expected);
             assert!(positions < old_positions && writes < old_writes);
@@ -139,5 +162,26 @@ async fn compare_batches(source: &str) {
             }
             baseline = Some((events, positions, writes));
         }
+    }
+    baseline.unwrap().0
+}
+
+async fn writes(
+    store: &TestStore,
+    storage: Option<&PortableStore>,
+    run: &htlk::runtime::identity::RunId,
+) -> u64 {
+    if let Some(storage) = storage {
+        assert_eq!(store.write_metrics().operations, 0);
+        storage
+            .open(run.clone(), 100)
+            .await
+            .unwrap()
+            .manifest()
+            .generation
+            .try_into()
+            .unwrap()
+    } else {
+        store.write_metrics().operations
     }
 }
