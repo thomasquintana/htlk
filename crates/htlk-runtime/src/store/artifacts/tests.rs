@@ -483,6 +483,125 @@ fn failed_invocation_cannot_publish_outputs_and_success_publishes_metadata_toget
     });
 }
 
+async fn expired_output() -> (SqliteStore, PreparedArtifact, PreparedArtifact, RunLease) {
+    let (store, input, lease) = setup().await;
+    let run = lease.run_id();
+    let limits = Limits::default();
+    let invocation = InvocationId::new(
+        ScopeInstanceId::root(run, &limits).unwrap(),
+        &"work".parse().unwrap(),
+        &limits,
+    )
+    .unwrap();
+    let output = node_output(&input, invocation, "value");
+    let node = RecordWrite {
+        key: RecordKey {
+            family: RecordFamily::Invocation,
+            id: invocation.to_string(),
+        },
+        expected_revision: None,
+        final_record: true,
+        payload: success_payload(&output),
+    };
+    store.stage_artifact(&input).await.unwrap();
+    store
+        .commit(&lease, transition("input", vec![write(&input)]))
+        .await
+        .unwrap();
+    store.stage_artifact(&output).await.unwrap();
+    publish(&store, &lease, &node, &output).await;
+    let mut end = transition("end", vec![]);
+    end.next_status = Some(RunStatus::Succeeded);
+    store.commit(&lease, end).await.unwrap();
+    store
+        .expire_artifact(output.metadata(), "owner", 5, 0)
+        .await
+        .unwrap();
+    (store, input, output, lease)
+}
+
+#[tokio::test]
+async fn portable_acceptance_rechecks_real_producer_slots_lineage_and_tombstones() {
+    use crate::storage::{
+        PortableStore,
+        codec::{Batch, Index, IndexKey},
+    };
+    let (store, input, output, lease) = expired_output().await;
+    let run = lease.run_id();
+    let limits = Limits::default();
+    struct Clock;
+    impl crate::clock::CoordinatorClock for Clock {
+        fn now_ms(&self) -> Result<i64, RuntimeFailure> {
+            Ok(5)
+        }
+    }
+    let partition = PortableStore::ephemeral("ns", Arc::new(Clock), limits.clone()).unwrap();
+    let entries = store.journal(run, 0, 10).await.unwrap();
+    assert_eq!(entries.last().unwrap().event, JournalEvent::ArtifactExpired);
+    let batch = |i: usize| Batch {
+        id: i.to_string(),
+        entries: vec![entries[i].clone()],
+    };
+    let (view, _) = partition
+        .create(run.clone(), batch(0), Default::default())
+        .await
+        .unwrap();
+    let (view, _) = view.append(batch(1), Default::default()).await.unwrap();
+    assert!(matches!(
+        view.append(batch(2), Default::default()).await,
+        Err(StoreError::Missing)
+    ));
+    let raw = partition.blobs().put(input.bytes().to_vec()).await.unwrap();
+    assert_eq!(raw, output.metadata().storage_reference());
+    let view = partition.open(run.clone(), 2).await.unwrap();
+    let (view, _) = view.append(batch(2), Default::default()).await.unwrap();
+    let mut bad = batch(3);
+    omit_producer(&mut bad.entries[0].payload);
+    assert!(view.append(bad, Default::default()).await.is_err());
+    let mut view = partition.open(run.clone(), 3).await.unwrap();
+    for i in 3..entries.len() {
+        view = view.append(batch(i), Default::default()).await.unwrap().0;
+    }
+    let head = view.manifest();
+    let index = Index::new(&head.stream, partition.blobs(), &limits, 64, 32).unwrap();
+    for artifact in [&input, &output] {
+        let key = write(artifact).key;
+        let address = index
+            .get(head.index, IndexKey::Artifact(&key.id))
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = partition.blobs().get(address, None).await.unwrap();
+        assert_eq!(
+            cbor::decode(&bytes, &limits).unwrap(),
+            store.record(run, &key).await.unwrap().payload
+        );
+    }
+    assert_eq!(view.state().header(), &store.run_header(run).await.unwrap());
+    assert_eq!(
+        view.state()
+            .records()
+            .filter(|r| r.key.family == RecordFamily::Tombstone)
+            .count(),
+        1
+    );
+}
+
+fn omit_producer(payload: &mut Value) {
+    let Value::Array(parts) = payload else {
+        unreachable!()
+    };
+    let Value::Array(body) = &mut parts[2] else {
+        unreachable!()
+    };
+    let Value::Array(writes) = &mut body[0] else {
+        unreachable!()
+    };
+    writes
+        .retain(|w| matches!(w,Value::Array(fields) if fields[0]==Value::Text("artifact".into())));
+    assert_eq!(writes.len(), 1);
+}
+
 #[test]
 fn producer_slot_cannot_be_reused_for_different_content() {
     actix::System::new().block_on(async {

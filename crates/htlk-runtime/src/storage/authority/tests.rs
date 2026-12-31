@@ -152,6 +152,126 @@ fn publication(n: u8, expected: Option<Head>, ownership: Ownership) -> Publicati
 }
 
 #[tokio::test]
+async fn rejected_proposals_never_consume_serials_or_leave_receipts() {
+    let clock = Arc::new(Time::default());
+    let authority = ExecutionAuthority::ephemeral("ns", clock.clone()).unwrap();
+    let initial = publication(1, None, Ownership::Unowned);
+    let mut empty = initial.clone();
+    empty.changes.clear();
+    assert_eq!(authority.publish(empty).await, Err(StoreError::Invalid));
+    let mut excessive = initial.clone();
+    for n in 0..4096i64 {
+        let key = Key::new(Domain::Reference, &Value::Integer(n), &Limits::default()).unwrap();
+        excessive.changes.insert(key, initial.changes[&run()]);
+    }
+    assert_eq!(authority.publish(excessive).await, Err(StoreError::Invalid));
+    for observed in [-1, 1] {
+        let mut invalid = initial.clone();
+        invalid.observed_ms = observed;
+        assert_eq!(authority.publish(invalid).await, Err(StoreError::Invalid));
+    }
+    let mut expired = initial.clone();
+    expired.processing = Some(Instant::now());
+    assert_eq!(authority.publish(expired).await, Err(StoreError::Fenced));
+    clock.0.store(-1, Ordering::SeqCst);
+    assert_eq!(
+        authority.publish(initial.clone()).await,
+        Err(StoreError::Invalid)
+    );
+    clock.0.store(1, Ordering::SeqCst);
+    assert_eq!(authority.reconcile(initial.request).await.unwrap(), None);
+    assert_eq!(
+        authority
+            .publish(publication(1, None, Ownership::TerminalEvidence))
+            .await,
+        Err(StoreError::Fenced)
+    );
+    let receipt = authority.publish(initial).await.unwrap();
+    assert_eq!((receipt.serial, receipt.position), (1, 1));
+    reject_invalid_coordinates(&authority).await;
+    let current = authority.head(run()).await.unwrap();
+    let acquired = Ownership::Acquire {
+        owner: id(8),
+        until_ms: 8,
+    };
+    authority
+        .publish(publication(2, current, acquired))
+        .await
+        .unwrap();
+    let current = authority.head(run()).await.unwrap();
+    let lease = Lease { owner: id(8), fence: 1 };
+    for denied in [
+        acquired,
+        Ownership::Renew(lease, 7),
+        Ownership::Unowned,
+        Ownership::Held(Lease { owner: id(9), ..lease }),
+    ] {
+        assert_eq!(
+            authority.publish(publication(3, current, denied)).await,
+            Err(StoreError::Fenced)
+        );
+    }
+    assert_eq!(authority.watermark().await.unwrap(), (2, 2));
+}
+
+async fn reject_invalid_coordinates(authority: &ExecutionAuthority) {
+    for serial in [0, -1] {
+        assert_eq!(
+            authority.notification(serial).await,
+            Err(StoreError::Invalid)
+        );
+    }
+    for offset in [-1, i64::MAX] {
+        assert_eq!(
+            authority.offset(id(9), Some(offset)).await,
+            Err(StoreError::Invalid)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_local_staging_does_not_advance_the_pointer() {
+    use std::fs;
+    let clock = Arc::new(Time::default());
+    let root = std::env::temp_dir().join(format!("htlk-staging-{}", std::process::id()));
+    assert!(
+        ExecutionAuthority::create_local(&root, "../", clock.clone())
+            .await
+            .is_err()
+    );
+    let authority = ExecutionAuthority::create_local(&root, "ns", clock.clone())
+        .await
+        .unwrap();
+    let before = fs::read(root.join("HEAD")).unwrap();
+    fs::create_dir(root.join(".pending")).unwrap();
+    let request = publication(1, None, Ownership::Unowned);
+    assert!(authority.publish(request.clone()).await.is_err());
+    assert_eq!(fs::read(root.join("HEAD")).unwrap(), before);
+    assert_eq!(authority.head(run()).await.unwrap(), None);
+    fs::remove_dir(root.join(".pending")).unwrap();
+    assert_eq!(authority.publish(request).await.unwrap().position, 1);
+    drop(authority);
+    let path = root.join("0000000000000000001.cbor");
+    let saved = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(root.join("HEAD"), &path).unwrap();
+    assert!(
+        ExecutionAuthority::open_local(&root, "ns", clock.clone())
+            .await
+            .is_err()
+    );
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, saved).unwrap();
+    assert!(
+        ExecutionAuthority::open_local(&root, "ns", clock)
+            .await
+            .is_ok()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn time_fences_and_original_receipts_survive_successors() {
     let clock = Arc::new(Time::default());
     assert!(ExecutionAuthority::ephemeral("../", clock.clone()).is_err());
