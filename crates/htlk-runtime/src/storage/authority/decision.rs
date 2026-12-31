@@ -30,6 +30,9 @@ pub(super) fn prepare(
         if view.heads.get(key) != change.expected.as_ref() {
             return Err(StoreError::Conflict);
         }
+        if matches!(change.ownership,Ownership::Park(_,wake) if wake<proposal.observed_ms) {
+            return Err(StoreError::Fenced);
+        }
         heads.insert(*key, next(change, time_ms)?);
     }
     let serial = increment(view.clock.serial)?;
@@ -110,19 +113,20 @@ fn acquire(head: &mut Head, owner: super::Digest, until: i64, now: i64) -> Resul
 fn update_lease(head: &mut Head, ownership: Ownership, now: i64) -> Result<()> {
     match ownership {
         Ownership::Wake { owner, until_ms } if head.owner.is_none() && head.eligible_ms > 0 => {
-            acquire(head, owner, until_ms, now)?
+            acquire(head, owner, until_ms, now)
         },
-        Ownership::Held(lease) => held(head, lease, now)?,
+        Ownership::Held(lease) => held(head, lease, now),
         Ownership::Park(lease, wake) => {
             held(head, lease, now)?;
             head.owner = None;
             head.eligible_ms = wake;
+            Ok(())
         },
         Ownership::Renew(lease, expiry) if expiry >= head.eligible_ms => {
             held(head, lease, now)?;
             head.eligible_ms = expiry;
+            Ok(())
         },
-        _ => return Err(StoreError::Fenced),
+        _ => Err(StoreError::Fenced),
     }
-    Ok(())
 }
