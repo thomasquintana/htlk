@@ -14,11 +14,7 @@ impl Checkpoint<'_> {
     /// Rejects broken ancestry, a checkpoint inside a batch, invalid decisions,
     /// excessive segment count, missing dependencies or a mismatched final head.
     pub async fn replay(&self, manifest: &Manifest, max_segments: usize) -> Result<ReplayState> {
-        require(self.stream == &manifest.stream)?;
-        let base = match manifest.checkpoint {
-            Some(id) => Some(self.restore(id).await?),
-            None => None,
-        };
+        let base = self.base(manifest).await?;
         let stop = base.as_ref().map(|s| s.segment);
         let chain = self.ancestry(manifest.segment, stop, max_segments).await?;
         let mut state = base.map(|s| s.state);
@@ -29,6 +25,14 @@ impl Checkpoint<'_> {
         let state = state.ok_or(INVALID)?;
         manifest.verify(state.header(), manifest.segment)?;
         Ok(state)
+    }
+
+    async fn base(&self, manifest: &Manifest) -> Result<Option<super::Snapshot>> {
+        require(self.stream == &manifest.stream)?;
+        match manifest.checkpoint {
+            Some(id) => self.restore(id).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn segment(&self, id: Digest) -> Result<Segment> {

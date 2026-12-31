@@ -110,7 +110,7 @@ impl<'a> Index<'a> {
         fanout: usize,
         depth: i64,
     ) -> Result<Self> {
-        require(stream.namespace == &*blobs.namespace)?;
+        require(stream.namespace == *blobs.namespace)?;
         require(fanout >= 2 && (1..=64).contains(&depth))?;
         Ok(Self {
             stream,

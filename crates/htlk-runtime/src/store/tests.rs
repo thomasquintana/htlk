@@ -4,6 +4,7 @@ mod checkpoints;
 mod delivery;
 mod ownership;
 mod partitions;
+mod portable;
 mod provenance;
 mod publication;
 mod remote;

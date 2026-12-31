@@ -64,7 +64,7 @@ impl<'a> Checkpoint<'a> {
         page_items: usize,
         max_pages: i64,
     ) -> Result<Self> {
-        require(stream.namespace == &*blobs.namespace && page_items > 0 && max_pages > 0)?;
+        require(stream.namespace == *blobs.namespace && page_items > 0 && max_pages > 0)?;
         Ok(Self {
             stream,
             blobs,
@@ -110,14 +110,13 @@ impl<'a> Checkpoint<'a> {
         for item in items::encode(state, dependencies, self.limits) {
             let item = item?;
             let len = cbor::encode(&item, self.limits)?.len();
-            if page.len() == self.page_items
-                || size.saturating_add(len).saturating_add(overhead) > budget
+            if !page.is_empty()
+                && (page.len() == self.page_items
+                    || size.saturating_add(len).saturating_add(overhead) > budget)
             {
-                if !page.is_empty() {
-                    self.flush(through, &mut chain, std::mem::take(&mut page))
-                        .await?;
-                    size = 0;
-                }
+                self.flush(through, &mut chain, std::mem::take(&mut page))
+                    .await?;
+                size = 0;
             }
             size = size.saturating_add(len);
             page.push(item);
