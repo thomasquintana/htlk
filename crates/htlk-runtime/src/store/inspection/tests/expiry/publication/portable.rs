@@ -44,9 +44,7 @@ async fn pinned_metadata_never_fetches_values_and_hot_hits_recheck_current_right
         run,
     };
     let id = artifact.metadata().artifact_id();
-    let encoded =
-        htlk_executable::cbor::encode(&artifact.metadata().to_value(limits).unwrap(), limits)
-            .unwrap();
+    let encoded = cbor::encode(&artifact.metadata().to_value(limits).unwrap(), limits).unwrap();
     let metadata = blobs.put(encoded).await.unwrap();
     let index = Index::new(&stream, &blobs, limits, 16, 8)
         .unwrap()
