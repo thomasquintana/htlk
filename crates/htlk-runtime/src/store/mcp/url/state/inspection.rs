@@ -191,7 +191,7 @@ fn original(callback: &Row<'_>, limits: &Limits) -> Result<JsonDocument, StoreEr
     Ok(original)
 }
 
-fn check_params<'a>(
+pub(in super::super) fn check_params<'a>(
     original: &'a JsonDocument,
     request: &McpUrlRequest,
     limits: &Limits,
@@ -220,7 +220,15 @@ fn resolve(
     if Some(hash_bytes(&reply).to_string()) != callback.get::<_, Option<String>>(2)? {
         return Err(StoreError::Corrupt);
     }
-    let reply = JsonDocument::new(&reply, limits).map_err(|_| StoreError::Corrupt)?;
+    consent_reply(&reply, original, limits)
+}
+
+pub(in super::super) fn consent_reply(
+    reply: &[u8],
+    original: &Map,
+    limits: &Limits,
+) -> Result<McpUrlConsent, StoreError> {
+    let reply = JsonDocument::new(reply, limits).map_err(|_| StoreError::Corrupt)?;
     let Value::Map(fields) = reply.value() else {
         return Err(StoreError::Corrupt);
     };

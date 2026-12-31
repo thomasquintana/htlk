@@ -6,7 +6,9 @@ use crate::mcp::client::{
     McpUrlConsent, McpUrlRequest, McpUrlRequiredError,
 };
 use crate::store::db as state_db;
+mod durable;
 mod state;
+use ledger::Ledger;
 #[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
@@ -89,7 +91,22 @@ impl SqliteStore {
         maximum: usize,
     ) -> Result<Vec<(Digest, Digest, Digest)>, StoreError> {
         let count = self.page_size(maximum)?;
-        let key = owner.key().to_string();
+        if let Some(p) = self.partition()? {
+            return Ledger::read(p, owner)
+                .await?
+                .url_addresses(after, maximum)
+                .await;
+        }
+        self.sql_url_addresses(owner.key().to_string(), after, count)
+            .await
+    }
+
+    async fn sql_url_addresses(
+        &self,
+        key: String,
+        after: Option<Digest>,
+        count: i64,
+    ) -> Result<Vec<(Digest, Digest, Digest)>, StoreError> {
         self.connection.call(move |db| -> Result<_, StoreError> {
             let mut statement = db.prepare("SELECT url_id,server_digest,session_id FROM mcp_url_interactions WHERE owner_key=?1 AND url_id>?2 ORDER BY url_id LIMIT ?3")?;
             let mut rows = statement.query(params![key, after.map_or_else(String::new, |id| id.to_string()), count])?;
@@ -116,6 +133,23 @@ impl SqliteStore {
         maximum_records: usize,
     ) -> Result<Digest, StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.track_url(&source, maximum_records)
+            })
+            .await;
+        }
+        self.sql_track_url(owner, source, now_ms, maximum_records)
+            .await
+    }
+
+    async fn sql_track_url(
+        &self,
+        owner: &McpOwner,
+        source: McpUrlCallback,
+        now_ms: i64,
+        maximum_records: usize,
+    ) -> Result<Digest, StoreError> {
         let McpUrlCallback {
             server,
             session,
@@ -178,7 +212,6 @@ impl SqliteStore {
         let required = McpUrlRequiredError::parse(&error, maximum_records, &limits)
             .map_err(StoreError::invalid)?
             .ok_or(StoreError::Invalid)?;
-        let owner = owner.clone();
         let input = Required {
             request_id,
             required,
@@ -187,6 +220,25 @@ impl SqliteStore {
             deadline_ms,
             maximum_records,
         };
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.require_urls(server, session, &input)
+            })
+            .await;
+        }
+        self.sql_required(owner.clone(), server, session, now_ms, input)
+            .await
+    }
+
+    async fn sql_required(
+        &self,
+        owner: McpOwner,
+        server: Digest,
+        session: Digest,
+        now_ms: i64,
+        input: Required,
+    ) -> Result<Vec<Digest>, StoreError> {
+        let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -224,6 +276,24 @@ impl SqliteStore {
     ) -> Result<McpUrlCompletion, StoreError> {
         timestamp(now_ms)?;
         self.check_text(elicitation_id)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.complete_url(server, session, elicitation_id)
+            })
+            .await;
+        }
+        self.sql_complete_url(owner, server, session, elicitation_id, now_ms)
+            .await
+    }
+
+    async fn sql_complete_url(
+        &self,
+        owner: &McpOwner,
+        server: Digest,
+        session: Digest,
+        elicitation_id: &str,
+        now_ms: i64,
+    ) -> Result<McpUrlCompletion, StoreError> {
         let (owner, elicitation_id, limits) = (
             owner.clone(),
             elicitation_id.to_string(),
@@ -263,6 +333,12 @@ impl SqliteStore {
         session: Digest,
         id: Digest,
     ) -> Result<McpStoredUrlInteraction, StoreError> {
+        if let Some(p) = self.partition()? {
+            return Ledger::read(p, owner)
+                .await?
+                .inspect_url(server, session, id)
+                .await;
+        }
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| {
@@ -297,6 +373,26 @@ impl SqliteStore {
         submission: McpUrlSubmission<'_>,
         now_ms: i64,
     ) -> Result<Digest, StoreError> {
+        check_submission(
+            self,
+            submission.responder,
+            submission.idempotency_key,
+            &submission.result,
+            now_ms,
+        )?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| tx.consent_url(address, &submission)).await;
+        }
+        self.sql_consent(owner, address, submission, now_ms).await
+    }
+
+    async fn sql_consent(
+        &self,
+        owner: &McpOwner,
+        address: McpUrlAddress,
+        submission: McpUrlSubmission<'_>,
+        now_ms: i64,
+    ) -> Result<Digest, StoreError> {
         let McpUrlAddress {
             server,
             session,
@@ -309,7 +405,6 @@ impl SqliteStore {
             result,
             labels,
         } = submission;
-        check_submission(self, responder, idempotency_key, &result, now_ms)?;
         let (owner, responder, key, limits) = (
             owner.clone(),
             responder.clone(),
@@ -352,6 +447,12 @@ impl SqliteStore {
         session: Digest,
         request_id: McpRequestId,
     ) -> Result<McpStoredUrlRequiredError, StoreError> {
+        if let Some(p) = self.partition()? {
+            return Ledger::read(p, owner)
+                .await?
+                .required_error(server, session, &request_id)
+                .await;
+        }
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| {
@@ -402,6 +503,15 @@ fn callback_request(
     limits: &Limits,
 ) -> Result<(McpStoredInteraction, McpUrlRequest), StoreError> {
     let record = interaction(tx, owner, callback, limits)?.ok_or(StoreError::Missing)?;
+    parse_callback(owner, session, record, limits)
+}
+
+fn parse_callback(
+    owner: &McpOwner,
+    session: Digest,
+    record: McpStoredInteraction,
+    limits: &Limits,
+) -> Result<(McpStoredInteraction, McpUrlRequest), StoreError> {
     if record.session != session || record.generation != owner.generation() {
         return Err(StoreError::Fenced);
     }

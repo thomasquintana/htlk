@@ -33,7 +33,11 @@ async fn url_inspection_checks_both_request_identities_and_requires_complete_con
 
 #[actix::test]
 async fn reusing_an_elicitation_id_cannot_retarget_the_url_or_extend_its_deadline() {
-    let f = Fixture::new().await;
+    retarget(Fixture::new().await).await;
+    retarget(Fixture::portable().await).await;
+}
+
+async fn retarget(f: Fixture) {
     let id = f.require(50).await.unwrap();
     let changed = PARAMS.replace("/visit", "/elsewhere");
     let read = || {

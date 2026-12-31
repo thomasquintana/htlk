@@ -42,7 +42,11 @@ impl Fixture {
 
 #[actix::test]
 async fn denied_url_pages_advance_by_scanned_identity_but_other_errors_are_not_filtered() {
-    let f = Fixture::new().await;
+    pages(Fixture::new().await).await;
+    pages(Fixture::portable().await).await;
+}
+
+async fn pages(f: Fixture) {
     let mut ids = [
         f.require(50).await.unwrap(),
         f.require_for(2, &PARAMS.replace("visit", "other"), 50)

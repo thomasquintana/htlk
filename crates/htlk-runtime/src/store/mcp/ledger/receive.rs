@@ -10,7 +10,7 @@ impl Ledger<'_> {
         Ok(session)
     }
 
-    pub(super) fn until(&mut self, deadline: i64) -> Result<()> {
+    pub(in crate::store::mcp) fn until(&mut self, deadline: i64) -> Result<()> {
         if self.now >= deadline {
             return Err(StoreError::Deadline(FailureCode::Timeout));
         }
@@ -33,13 +33,17 @@ impl Ledger<'_> {
         Ok(McpOwnerUsage { calls_spent, outstanding })
     }
 
-    async fn increment(&mut self, maximum: usize) -> Result<()> {
-        let value = self.get("totals", "interactions").await?;
+    pub(in crate::store::mcp) async fn increment(
+        &mut self,
+        kind: &str,
+        maximum: usize,
+    ) -> Result<()> {
+        let value = self.get("totals", kind).await?;
         let n = optional(value.as_ref().unwrap_or(&Null), number)?.unwrap_or(0);
         if n >= maximum as i64 {
             return Err(StoreError::Invalid);
         }
-        self.set("totals", "interactions", Integer(n + 1)).await
+        self.set("totals", kind, Integer(n + 1)).await
     }
 
     pub(in crate::store::mcp) async fn receive(
@@ -101,7 +105,7 @@ impl Ledger<'_> {
 
     async fn insert(&mut self, r: &McpStoredInteraction, maximum: usize) -> Result<()> {
         self.until(r.deadline_ms)?;
-        self.increment(maximum).await?;
+        self.increment("interactions", maximum).await?;
         self.store.blobs().put(r.request.clone()).await?;
         self.save(r).await?;
         self.event(

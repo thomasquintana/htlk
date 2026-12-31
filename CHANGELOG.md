@@ -24,6 +24,8 @@ User-visible changes and compatibility boundaries are recorded here, following
 - Include run-linked callback labels in run-wide authorization before dispatch.
 - Preserve subscription intent and uncertain operations across portable restarts.
   Reconnecting requires an explicit, fenced restoration of the selected resource.
+- Persist protected URL elicitation requests, original errors, consent receipts
+  and completion notifications independently on portable storage.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.

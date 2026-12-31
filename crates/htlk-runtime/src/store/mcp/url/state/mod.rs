@@ -50,11 +50,15 @@ fn digest(
     )?))
 }
 
-fn url_id(scope: Scope<'_>, id: &str, limits: &Limits) -> Result<Digest, StoreError> {
+pub(super) fn url_id(scope: Scope<'_>, id: &str, limits: &Limits) -> Result<Digest, StoreError> {
     digest("interaction", scope, Value::Text(id.into()), limits)
 }
 
-fn error_id(scope: Scope<'_>, id: &McpRequestId, limits: &Limits) -> Result<Digest, StoreError> {
+pub(super) fn error_id(
+    scope: Scope<'_>,
+    id: &McpRequestId,
+    limits: &Limits,
+) -> Result<Digest, StoreError> {
     digest("required-error", scope, id.to_value(), limits)
 }
 
@@ -69,7 +73,7 @@ fn protection(labels: &SecurityLabels, limits: &Limits) -> Result<Vec<u8>, Store
     Ok(bytes)
 }
 
-fn labels(bytes: &[u8], limits: &Limits) -> Result<SecurityLabels, StoreError> {
+pub(super) fn labels(bytes: &[u8], limits: &Limits) -> Result<SecurityLabels, StoreError> {
     if bytes.len() > limits.max_document_bytes / 8 {
         return Err(StoreError::Corrupt);
     }
@@ -77,7 +81,7 @@ fn labels(bytes: &[u8], limits: &Limits) -> Result<SecurityLabels, StoreError> {
         .map_err(|_| StoreError::Corrupt)
 }
 
-fn bounded(bytes: &[u8], limits: &Limits) -> Result<(), StoreError> {
+pub(super) fn bounded(bytes: &[u8], limits: &Limits) -> Result<(), StoreError> {
     if bytes.len() > limits.max_document_bytes / 8 {
         return Err(StoreError::Invalid);
     }
@@ -135,7 +139,7 @@ pub(super) fn complete(
 }
 
 mod errors;
-mod inspection;
+pub(super) mod inspection;
 pub(super) use errors::original_error;
 pub(super) use inspection::inspect;
 

@@ -3,7 +3,7 @@
 use super::*;
 
 impl Ledger<'_> {
-    pub(super) fn admit(
+    pub(in crate::store::mcp) fn admit(
         &self,
         session: &McpStoredSession,
         input: run::Admission<'_>,

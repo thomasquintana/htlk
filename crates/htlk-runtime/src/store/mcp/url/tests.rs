@@ -80,18 +80,53 @@ struct Fixture {
     store: SqliteStore,
     owner: McpOwner,
     session: Digest,
+    clock: Arc<Time>,
+}
+
+#[derive(Default)]
+struct Time(std::sync::atomic::AtomicI64);
+
+impl crate::clock::CoordinatorClock for Time {
+    fn now_ms(&self) -> Result<i64, RuntimeFailure> {
+        Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
 }
 
 impl Fixture {
     async fn new() -> Self {
         let store = SqliteStore::in_memory(Default::default()).await.unwrap();
+        Self::bind(store, Arc::default()).await
+    }
+
+    async fn portable() -> Self {
+        let clock = Arc::new(Time::default());
+        clock.0.store(10, std::sync::atomic::Ordering::SeqCst);
+        let storage =
+            crate::storage::PortableStore::ephemeral("url", clock.clone(), Default::default())
+                .unwrap();
+        let store = Store::portable(storage, Default::default(), Default::default()).unwrap();
+        Self::bind(store, clock).await
+    }
+
+    fn advance(&self, now: i64) {
+        self.clock
+            .0
+            .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn bind(store: Store, clock: Arc<Time>) -> Self {
         let actor = HostContext::new("alice".into(), &Limits::default()).unwrap();
         let owner = store
             .acquire_mcp_owner(&actor, "url", 1, 1000)
             .await
             .unwrap();
         let session = store.open_mcp_epoch(&owner, SERVER, 2).await.unwrap().id;
-        Self { store, owner, session }
+        Self {
+            store,
+            owner,
+            session,
+            clock,
+        }
     }
 
     async fn require(&self, deadline_ms: i64) -> Result<Digest, StoreError> {
@@ -132,6 +167,7 @@ impl Fixture {
         action: &str,
         now: i64,
     ) -> Result<Digest, StoreError> {
+        self.advance(now);
         let result = JsonDocument::new(
             format!(r#"{{"action":"{action}"}}"#).as_bytes(),
             &Limits::default(),
@@ -164,7 +200,11 @@ impl Fixture {
 
 #[actix::test]
 async fn only_the_exact_saved_consent_can_be_retrieved_after_the_epoch_closes() {
-    let f = Fixture::new().await;
+    receipts(Fixture::new().await).await;
+    receipts(Fixture::portable().await).await;
+}
+
+async fn receipts(f: Fixture) {
     let id = f.require(50).await.unwrap();
     let digest = f.inspect(id).await.request.params().digest();
     assert_eq!(
@@ -177,6 +217,7 @@ async fn only_the_exact_saved_consent_can_be_retrieved_after_the_epoch_closes() 
     );
     assert_eq!(f.inspect(id).await.consent, McpUrlConsent::Pending);
     let saved = f.submit(id, digest, "key", "accept", 49).await.unwrap();
+    f.advance(50);
     f.store
         .close_mcp_epoch(&f.owner, f.session, 50)
         .await
@@ -198,10 +239,15 @@ async fn only_the_exact_saved_consent_can_be_retrieved_after_the_epoch_closes() 
 
 #[actix::test]
 async fn deadline_prevents_both_new_requirements_and_new_consent() {
-    let f = Fixture::new().await;
+    deadlines(Fixture::new().await).await;
+    deadlines(Fixture::portable().await).await;
+}
+
+async fn deadlines(f: Fixture) {
     let expired = Err(StoreError::Deadline(FailureCode::Timeout));
     assert_eq!(f.require(10).await, Err(StoreError::Invalid));
     // Advance durable owner time past the submitting worker's observation.
+    f.advance(15);
     f.store.open_mcp_epoch(&f.owner, SERVER, 15).await.unwrap();
     assert_eq!(f.require(15).await, expired);
     let id = f.require(20).await.unwrap();
@@ -212,7 +258,11 @@ async fn deadline_prevents_both_new_requirements_and_new_consent() {
 
 #[actix::test]
 async fn a_callback_is_bound_to_the_original_method_and_live_session() {
-    let f = Fixture::new().await;
+    callbacks(Fixture::new().await).await;
+    callbacks(Fixture::portable().await).await;
+}
+
+async fn callbacks(f: Fixture) {
     let other = f
         .store
         .open_mcp_epoch(&f.owner, SERVER, 3)
@@ -275,6 +325,42 @@ async fn a_callback_is_bound_to_the_original_method_and_live_session() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn concurrent_completion_cannot_supply_consent_or_rewrite_an_error() {
+    let f = Fixture::portable().await;
+    let id = f.require(30).await.unwrap();
+    let read = || {
+        f.store
+            .mcp_url_required_error(&f.owner, SERVER, f.session, McpRequestId::Integer(1))
+    };
+    let original = read().await.unwrap();
+    f.advance(31);
+    let complete = |key| {
+        f.store
+            .complete_mcp_url_interaction(&f.owner, SERVER, f.session, key, 31)
+    };
+    assert!(matches!(complete("unknown").await.unwrap(), Ignored));
+    let (a, b) = tokio::join!(complete("visit"), complete("visit"));
+    use McpUrlCompletion::{Ignored, Recorded};
+    assert!(
+        matches!((a.unwrap(),b.unwrap()),(Recorded{interaction_id},Ignored)|(Ignored,Recorded{interaction_id}) if interaction_id==id)
+    );
+    let saved = f.inspect(id).await;
+    assert_eq!(saved.completed_ms, Some(31));
+    assert_eq!(saved.consent, McpUrlConsent::Pending);
+    let current = read().await.unwrap();
+    assert_eq!(current.error.as_bytes(), original.error.as_bytes());
+    assert_eq!(current.interactions, [id]);
+    let journal = f.store.mcp_journal(&f.owner, 0, 32).await.unwrap();
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|e| e.kind == "url_interaction_completed")
+            .count(),
+        1
+    );
 }
 
 #[actix::test]

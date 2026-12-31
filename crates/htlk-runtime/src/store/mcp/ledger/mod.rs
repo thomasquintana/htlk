@@ -18,6 +18,7 @@ mod events;
 mod graph;
 pub(super) mod history;
 mod interaction;
+pub(super) use interaction::{origin, origin_value};
 mod late;
 mod receive;
 mod response;
@@ -50,7 +51,7 @@ pub(super) struct Ledger<'a> {
     root: Option<Digest>,
     original: Option<Digest>,
     generation: i64,
-    now: i64,
+    pub(super) now: i64,
     changes: BTreeMap<Key, Change>,
     ownership: Ownership,
     deadline: Option<i64>,
@@ -72,7 +73,11 @@ impl<'a> Ledger<'a> {
         now: i64,
         prepare: impl Fn(Self) -> F,
     ) -> Result<T> {
-        transact(|| async { prepare(Self::live(p, owner, now).await?).await }).await
+        // Keep the provider and publication futures off the session driver's stack.
+        Box::pin(transact(|| async {
+            prepare(Self::live(p, owner, now).await?).await
+        }))
+        .await
     }
 
     pub(super) async fn evidence(

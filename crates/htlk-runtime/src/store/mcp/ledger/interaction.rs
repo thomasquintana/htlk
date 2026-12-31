@@ -11,7 +11,7 @@ fn spelling(state: McpWorkState) -> &'static str {
     }
 }
 
-fn origin_value(origin: &McpOperationOrigin) -> Value {
+pub(in crate::store::mcp) fn origin_value(origin: &McpOperationOrigin) -> Value {
     Array(vec![
         text(origin.run_id.as_str()),
         text(&origin.invocation_id.to_string()),
@@ -19,7 +19,7 @@ fn origin_value(origin: &McpOperationOrigin) -> Value {
     ])
 }
 
-fn origin(owner: &McpOwner, value: &Value) -> Result<McpOperationOrigin> {
+pub(in crate::store::mcp) fn origin(owner: &McpOwner, value: &Value) -> Result<McpOperationOrigin> {
     let McpOwnerScope::Run(run) = owner.scope() else {
         return Err(StoreError::Corrupt);
     };
@@ -138,7 +138,7 @@ impl Ledger<'_> {
         Ok(())
     }
 
-    async fn wire_bytes(&self, id: Digest) -> Result<Vec<u8>> {
+    pub(in crate::store::mcp) async fn wire_bytes(&self, id: Digest) -> Result<Vec<u8>> {
         let bytes = self.store.blobs().get(id, None).await?;
         require(bytes.len() <= self.store.limits().max_document_bytes / 8)?;
         Ok(bytes)
