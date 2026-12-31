@@ -49,37 +49,16 @@ async fn replacing_an_owner_projection_preserves_older_pins_and_bounded_continua
             .unwrap(),
         vec![("07".into(), hash_bytes(b"07"))]
     );
-    assert!(
-        index
-            .evidence(current, "owner", "14", "99", 3)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let scan = |start, end, n| index.evidence(current, "owner", start, end, n);
+    assert!(scan("14", "99", 3).await.unwrap().is_empty());
+    assert!(scan("04", "04", 1).await.unwrap().is_empty());
+    assert_eq!(scan("01", "13", 11).await.unwrap().len(), 10);
     assert_eq!(
-        index
-            .evidence(current, "owner", "01", "13", 11)
-            .await
-            .unwrap()
-            .len(),
-        10
-    );
-    assert_eq!(
-        index
-            .evidence(current, "owner", "12", "99", 4)
-            .await
-            .unwrap(),
+        scan("12", "99", 4).await.unwrap(),
         [
             ("12".into(), hash_bytes(b"12")),
             ("13".into(), hash_bytes(b"13"))
         ]
-    );
-    assert!(
-        index
-            .evidence(current, "owner", "04", "04", 1)
-            .await
-            .unwrap()
-            .is_empty()
     );
 }
 
