@@ -189,6 +189,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'storage/catalog/postgres.rs', 'storage/catalog/schema.sql',
     'storage/authority/mod.rs', 'storage/authority/decision.rs',
     'storage/authority/outbox.rs',
+    'storage/authority/history.rs',
     'storage/authority/format.rs', 'storage/authority/local.rs',
     'storage/authority/postgres.rs', 'storage/authority/schema.sql',
     'storage/publication/mod.rs', 'storage/publication/checkpoint.rs', 'storage/publication/checkpoint/restore.rs',

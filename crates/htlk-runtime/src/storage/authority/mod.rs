@@ -14,6 +14,8 @@ use std::{
 
 mod decision;
 mod format;
+mod history;
+pub use history::{Boundary, History};
 mod outbox;
 pub use outbox::Notification;
 #[cfg(unix)]
@@ -179,6 +181,7 @@ struct Clock {
 
 #[derive(Default)]
 struct View {
+    history: history::Timeline,
     memory_log: Vec<Commit>,
     offsets: BTreeMap<Digest, i64>,
     clock: Clock,
@@ -214,12 +217,15 @@ impl View {
             position: receipt.position,
             time_ms: receipt.time_ms,
         };
+        self.history.record(&commit);
         self.heads.extend(commit.heads);
         self.receipts.insert(receipt.request.id, receipt);
     }
 }
 
 trait Backend: Send + Sync + Feed {
+    fn history(&self, query: History, position: i64) -> Result<Vec<Boundary>>;
+
     fn page(&self, domain: Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>>;
 
     fn head(&self, key: Key) -> Result<Option<Head>>;
@@ -346,6 +352,14 @@ impl ExecutionAuthority {
 }
 
 impl Backend for Mutex<View> {
+    fn history(&self, query: History, position: i64) -> Result<Vec<Boundary>> {
+        Ok(self
+            .lock()
+            .map_err(|_| StoreError::Closed)?
+            .history
+            .select(query, position))
+    }
+
     fn page(&self, domain: Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>> {
         Ok(self
             .lock()

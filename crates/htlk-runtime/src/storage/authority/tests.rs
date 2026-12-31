@@ -473,6 +473,50 @@ async fn feed(a: &ExecutionAuthority, b: &ExecutionAuthority) {
     assert_eq!(b.offset(id(13), None).await.unwrap(), 0);
     assert_eq!(a.offset(id(12), Some(0)).await, Err(StoreError::Conflict));
     assert_eq!(b.watermark().await.unwrap(), (serial + 2, position + 1));
+    check_history(b, position, [other, third]).await;
+}
+
+async fn check_history(a: &ExecutionAuthority, prior: i64, new: [Key; 2]) {
+    let pin = prior + 1;
+    let original = a.history(History::Run(run()), 1).await.unwrap();
+    assert_eq!(original[0].head.object, id(1));
+    let first = original[0].ordinal;
+    assert_eq!(
+        a.history(History::Created(0), prior).await.unwrap(),
+        original
+    );
+    assert!(
+        a.history(History::Run(new[0]), prior)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let added = a.history(History::Created(first), pin).await.unwrap();
+    assert_eq!(added.iter().map(|row| row.key).collect::<Vec<_>>(), new);
+    assert!(added.iter().all(|row| row.position == pin));
+    let changes = a.history(History::Changed(first), pin).await.unwrap();
+    assert_eq!(changes[0].head.object, id(2));
+    assert_eq!(&changes[changes.len() - 2..], added);
+    assert_eq!(
+        a.history(History::Changed(added[0].ordinal), pin)
+            .await
+            .unwrap(),
+        &added[1..]
+    );
+    for (query, at) in [
+        (History::Changed(-1), pin),
+        (History::Created(0), pin + 1),
+        (History::Run(run()), -1),
+        (
+            History::Run(Key {
+                domain: Domain::Binding,
+                id: id(9),
+            }),
+            pin,
+        ),
+    ] {
+        assert_eq!(a.history(query, at).await, Err(StoreError::Invalid));
+    }
 }
 
 async fn conformance(authority: &ExecutionAuthority, clock: &Time) {

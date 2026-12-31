@@ -241,6 +241,12 @@ impl Local {
 }
 
 impl Backend for Local {
+    fn history(&self, query: super::History, position: i64) -> Result<Vec<super::Boundary>> {
+        let guard = self.lock()?;
+        let view = &guard.as_ref().ok_or(StoreError::Closed)?.view;
+        Ok(view.history.select(query, position))
+    }
+
     fn page(&self, domain: super::Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>> {
         Ok(self
             .lock()?

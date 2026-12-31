@@ -21,6 +21,10 @@ impl Feed for LostReply {
 }
 
 impl Backend for LostReply {
+    fn history(&self, query: History, position: i64) -> Result<Vec<Boundary>> {
+        self.view.history(query, position)
+    }
+
     fn page(&self, domain: Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>> {
         self.view.page(domain, after)
     }

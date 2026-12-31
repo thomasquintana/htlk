@@ -1,8 +1,8 @@
 //! Partition-local control transactions. The namespace row serializes acceptance
 //! only; no object I/O or application callback is performed under its lock.
 use super::{
-    Backend, Clock, Commit, ExecutionAuthority, Head, Key, Publication, Receipt, Result,
-    StoreError, View, format, prepare,
+    Backend, Boundary, Clock, Commit, ExecutionAuthority, Head, History, Key, Publication, Receipt,
+    Result, StoreError, View, format, prepare,
 };
 use crate::{
     clock::CoordinatorClock,
@@ -171,7 +171,9 @@ async fn write(tx: &Transaction<'_>, ns: &str, commit: &Commit) -> Result<()> {
     let mut keys = Vec::new();
     let mut heads = Vec::new();
     let mut times = Vec::new();
+    let mut created = Vec::new();
     for (key, head) in &commit.heads {
+        created.push(head.generation == 1);
         keys.push(identity(*key));
         heads.push(cbor::encode(
             &format::encode_head(*head),
@@ -179,9 +181,16 @@ async fn write(tx: &Transaction<'_>, ns: &str, commit: &Commit) -> Result<()> {
         )?);
         times.push(head.eligible_ms);
     }
-    tx.execute("INSERT INTO htlk_authority_heads SELECT $1,* FROM unnest($2::text[],$3::bytea[],$4::bigint[])
+    tx.execute("WITH changes AS (
+            SELECT * FROM unnest($2::text[],$3::bytea[],$4::bigint[],$5::boolean[])
+            WITH ORDINALITY AS c(identity,head,eligible_ms,created,n)
+        ), history AS (
+            INSERT INTO htlk_authority_history(namespace,position,identity,head,created)
+            SELECT $1,$6,identity,head,created FROM changes WHERE identity LIKE 'run:%' ORDER BY n
+        )
+        INSERT INTO htlk_authority_heads SELECT $1,identity,head,eligible_ms FROM changes
         ON CONFLICT(namespace,identity) DO UPDATE SET head=excluded.head,eligible_ms=excluded.eligible_ms",
-        &[&ns,&keys,&heads,&times]).await.map_err(database)?;
+        &[&ns,&keys,&heads,&times,&created,&commit.receipt.position]).await.map_err(database)?;
     let r = commit.receipt;
     let control = format::encode(ns, None, commit)?;
     tx.execute(
@@ -277,6 +286,51 @@ async fn offset(
 }
 
 impl Backend for Shared {
+    fn history(&self, query: History, position: i64) -> Result<Vec<Boundary>> {
+        let client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        let select = "SELECT identity,head,ordinal,position FROM htlk_authority_history
+            WHERE namespace=$1 AND ";
+        let rows = Handle::current()
+            .block_on(async {
+                match query {
+                    History::Run(key) => {
+                        let sql = format!("{select}position<=$2 AND identity=$3 ORDER BY position DESC LIMIT 1");
+                        client
+                            .query(&sql, &[&self.namespace, &position, &identity(key)])
+                            .await
+                    },
+                    History::Created(after) | History::Changed(after) => {
+                        let filter = if matches!(query, History::Created(_)) {
+                            "created AND "
+                        } else {
+                            ""
+                        };
+                        // Limit before filtering: the first future ordinal ends the
+                        // requested prefix, even with millions of later commits.
+                        let sql = format!("SELECT * FROM ({select}{filter}ordinal>$3
+                            ORDER BY ordinal LIMIT 128) candidates WHERE position<=$2 ORDER BY ordinal");
+                        client
+                            .query(&sql, &[&self.namespace, &position, &after])
+                            .await
+                    },
+                }
+            })
+            .map_err(database)?;
+        rows.into_iter()
+            .map(|row| {
+                let ordinal = row.try_get(2).map_err(database)?;
+                let position = row.try_get(3).map_err(database)?;
+                let (key, head) = page_entry(super::Domain::Run, "run:", row)?;
+                Ok(Boundary {
+                    ordinal,
+                    position,
+                    key,
+                    head,
+                })
+            })
+            .collect()
+    }
+
     fn page(&self, domain: super::Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>> {
         let client = self.client.lock().map_err(|_| StoreError::Closed)?;
         let prefix = format!("{}:", format::domain(domain));
