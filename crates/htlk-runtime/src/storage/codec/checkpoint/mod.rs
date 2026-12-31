@@ -1,7 +1,6 @@
 //! Stream checkpoint pages into an immutable reverse chain, root last.
 use super::{
-    INVALID, Result, Stream, digest, number, optional, positive, reference, require, status,
-    string, text,
+    INVALID, Result, Stream, digest, optional, positive, reference, require, status, string, text,
 };
 use crate::{
     storage::Blobs,
@@ -17,6 +16,7 @@ use htlk_executable::{
 use std::collections::BTreeMap;
 
 mod items;
+mod replay;
 
 /// References retained outside the run's revisioned records.
 #[derive(Default, Debug, Eq, PartialEq)]
@@ -210,21 +210,33 @@ fn encode_header(state: &ReplayState) -> Value {
 }
 
 fn decode_header(stream: &Stream, sequence: i64, value: &Value) -> Result<ReplayState> {
-    let [graph, root, state, owner, fence, expiry, time, eligible] = super::fields(value)?;
-    let eligible = number(eligible)?;
+    let [
+        graph,
+        Value::Text(root),
+        state,
+        owner,
+        Integer(fence),
+        expiry,
+        Integer(time),
+        Integer(eligible),
+    ] = super::fields(value)?
+    else {
+        return Err(INVALID);
+    };
+    require([fence, time, eligible].into_iter().all(|n| *n >= 0))?;
     let header = RunHeader {
         run_id: stream.run.clone(),
         sequence,
         fingerprint: digest(graph)?,
-        root_scope: string(root)?.parse().map_err(|_| INVALID)?,
+        root_scope: root.parse().map_err(|_| INVALID)?,
         status: status(state)?,
         owner: optional(owner, string)?.map(str::to_owned),
-        fence: number(fence)?,
+        fence: *fence,
         expires_at_ms: optional(expiry, positive)?,
-        last_time_ms: number(time)?,
+        last_time_ms: *time,
     };
-    validate_owner(&header, eligible)?;
-    Ok(ReplayState::from_header(header, eligible))
+    validate_owner(&header, *eligible)?;
+    Ok(ReplayState::from_header(header, *eligible))
 }
 
 fn validate_owner(header: &RunHeader, eligible: i64) -> Result<()> {

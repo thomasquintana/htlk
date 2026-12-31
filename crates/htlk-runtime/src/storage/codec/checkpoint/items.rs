@@ -191,12 +191,23 @@ fn restore_command(state: &mut ReplayState, parts: &[Value], limits: &Limits) ->
 }
 
 fn restore_start(state: &mut ReplayState, item: &Value, limits: &Limits) -> Result<Key> {
-    let [_, principal, method, graph, id, request, expiry] = fields(item)?;
-    require(string(method)? == "start_run" && state.header().sequence >= 2)?;
+    let [
+        _,
+        Value::Text(principal),
+        method,
+        graph,
+        Value::Text(id),
+        request,
+        expiry,
+    ] = fields(item)?
+    else {
+        return Err(INVALID);
+    };
+    require(method == &text("start_run") && state.header().sequence >= 2)?;
     let receipt = ReplayedStartReceipt {
-        principal: string(principal)?.into(),
+        principal: principal.clone(),
         fingerprint: digest(graph)?,
-        idempotency_key: string(id)?.into(),
+        idempotency_key: id.clone(),
         request_digest: digest(request)?,
         expires_at_ms: number(expiry)?,
     };

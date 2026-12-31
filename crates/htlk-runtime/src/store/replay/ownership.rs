@@ -4,18 +4,19 @@ use super::*;
 impl ReplayState {
     pub(super) fn park(&mut self, entry: &JournalEntry) -> Result<(), StoreError> {
         let [owner, fence, wake] = array::<3>(&entry.payload)?;
+        let wake = integer(wake)?;
         let lease = lease(entry, owner, fence)?;
         if self.header.status.is_terminal()
             || lease.owner != entry.actor
             || entry.command_id.is_some()
             || entry.causation != "ownership"
-            || integer(wake)? < entry.timestamp_ms
+            || wake < entry.timestamp_ms
         {
             return Err(StoreError::Corrupt);
         }
         check_authority(&self.header, &lease, entry.timestamp_ms).map_err(StoreError::corrupt)?;
         self.header.owner = None;
-        self.eligible_at_ms = integer(wake)?;
+        self.eligible_at_ms = wake;
         self.header.expires_at_ms = None;
         Ok(())
     }

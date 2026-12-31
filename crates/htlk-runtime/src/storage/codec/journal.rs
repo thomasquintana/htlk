@@ -1,7 +1,7 @@
 //! Run segments preserve complete physical commit boundaries.
 use super::{
-    INVALID, Result, Stream, VERSION, bytes, digest, fields, list, number, optional, positive,
-    reference, require, string, text,
+    INVALID, Result, Stream, VERSION, digest, fields, list, number, optional, positive, reference,
+    require, string, text,
 };
 use crate::store::{JournalEntry, JournalEvent, RecordFamily, ReplayState};
 use htlk_executable::{
@@ -66,12 +66,33 @@ impl Segment {
         data: &[u8],
         limits: &Limits,
     ) -> Result<Self> {
+        let result = Self::parse(stream, data, limits)?;
+        require(result.previous == after.map(|(_, d, _)| d))?;
+        if let Some((sequence, _, time)) = after {
+            let first = &result.batches[0].entries[0];
+            require(sequence.checked_add(1) == Some(first.sequence))?;
+            require(first.timestamp_ms >= time)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn parse(stream: &Stream, data: &[u8], limits: &Limits) -> Result<Self> {
         let value = cbor::decode(data, limits)?;
         let [first, last, previous, batches] = stream.fields("htlk.journal", &value)?;
         let previous = optional(previous, digest)?;
-        require(previous == after.map(|(_, d, _)| d))?;
+        let batches = Self::decode_batches(stream, batches, limits)?;
+        let result = Self {
+            stream: stream.clone(),
+            previous,
+            batches,
+        };
+        require(result.bounds(limits)? == (positive(first)?, positive(last)?))?;
+        Ok(result)
+    }
+
+    fn decode_batches(stream: &Stream, batches: &Value, limits: &Limits) -> Result<Vec<Batch>> {
         let mut retained = 0usize;
-        let batches = list(batches)?
+        list(batches)?
             .iter()
             .map(|v| {
                 let count = list(&fields::<4>(v)?[3])?.len();
@@ -79,19 +100,7 @@ impl Segment {
                 require(retained <= limits.max_document_bytes)?;
                 Batch::decode(stream, v, limits)
             })
-            .collect::<Result<_>>()?;
-        let result = Self {
-            stream: stream.clone(),
-            previous,
-            batches,
-        };
-        let bounds = result.bounds(limits)?;
-        require(bounds == (positive(first)?, positive(last)?))?;
-        if let Some((sequence, _, time)) = after {
-            require(sequence.checked_add(1) == Some(bounds.0))?;
-            require(result.batches[0].entries[0].timestamp_ms >= time)?;
-        }
-        Ok(result)
+            .collect()
     }
 
     fn bounds(&self, limits: &Limits) -> Result<(i64, i64)> {
@@ -99,8 +108,7 @@ impl Segment {
         let first = self.batches.first().ok_or(INVALID)?.bounds()?.0;
         require((first == 1) == self.previous.is_none())?;
         let mut ids = BTreeSet::new();
-        let mut through = first - 1;
-        let mut time = 0;
+        let mut cursor = (first - 1, 0);
         let mut retained = 0usize;
         for batch in &self.batches {
             retained = retained.saturating_add(
@@ -109,22 +117,32 @@ impl Segment {
                     .len()
                     .saturating_mul(self.stream.run.as_str().len()),
             );
-            require(retained <= limits.max_document_bytes)?;
-            require(!batch.id.is_empty() && ids.insert(&batch.id))?;
-            batch.bounds()?;
-            for entry in &batch.entries {
-                through = through.checked_add(1).ok_or(INVALID)?;
-                require(entry.run_id == self.stream.run && entry.sequence == through)?;
-                require(entry.record_version == VERSION && entry.timestamp_ms >= time)?;
-                check_payload(entry, limits)?;
-                time = entry.timestamp_ms;
-            }
+            require(ids.insert(&batch.id))?;
+            cursor = batch.check(&self.stream, cursor, limits)?;
         }
-        Ok((first, through))
+        require(retained <= limits.max_document_bytes)?;
+        Ok((first, cursor.0))
     }
 }
 
 impl Batch {
+    fn check(
+        &self,
+        stream: &Stream,
+        (mut through, mut time): (i64, i64),
+        limits: &Limits,
+    ) -> Result<(i64, i64)> {
+        require(!self.id.is_empty() && !self.entries.is_empty())?;
+        for entry in &self.entries {
+            through = through.checked_add(1).ok_or(INVALID)?;
+            require(entry.run_id == stream.run && entry.sequence == through)?;
+            require(entry.record_version == VERSION && entry.timestamp_ms >= time)?;
+            check_payload(entry, limits)?;
+            time = entry.timestamp_ms;
+        }
+        Ok((through, time))
+    }
+
     fn bounds(&self) -> Result<(i64, i64)> {
         let first = self.entries.first().ok_or(INVALID)?.sequence;
         require(first > 0)?;
@@ -161,21 +179,7 @@ impl Batch {
         let [id, first, last, entries] = fields(value)?;
         let entries = list(entries)?
             .iter()
-            .map(|v| {
-                let [seq, event, version, actor, time, cause, command, payload] = fields(v)?;
-                require(string(version)? == VERSION)?;
-                Ok(JournalEntry {
-                    run_id: stream.run.clone(),
-                    sequence: positive(seq)?,
-                    event: JournalEvent::parse(string(event)?)?,
-                    record_version: VERSION,
-                    actor: string(actor)?.into(),
-                    timestamp_ms: number(time)?,
-                    causation: string(cause)?.into(),
-                    command_id: optional(command, string)?.map(String::from),
-                    payload: cbor::decode(bytes(payload)?, limits)?,
-                })
-            })
+            .map(|v| decode_entry(stream, v, limits))
             .collect::<Result<_>>()?;
         let batch = Self {
             id: string(id)?.into(),
@@ -184,6 +188,34 @@ impl Batch {
         require(batch.bounds()? == (positive(first)?, positive(last)?))?;
         Ok(batch)
     }
+}
+
+fn decode_entry(stream: &Stream, value: &Value, limits: &Limits) -> Result<JournalEntry> {
+    let [
+        seq,
+        event,
+        version,
+        Value::Text(actor),
+        time,
+        Value::Text(cause),
+        command,
+        Value::Bytes(payload),
+    ] = fields(value)?
+    else {
+        return Err(INVALID);
+    };
+    require(version == &text(VERSION))?;
+    Ok(JournalEntry {
+        run_id: stream.run.clone(),
+        sequence: positive(seq)?,
+        event: JournalEvent::parse(string(event)?)?,
+        record_version: VERSION,
+        actor: actor.clone(),
+        timestamp_ms: number(time)?,
+        causation: cause.clone(),
+        command_id: optional(command, string)?.map(String::from),
+        payload: cbor::decode(payload, limits)?,
+    })
 }
 
 fn kind(event: JournalEvent) -> &'static str {
@@ -208,39 +240,76 @@ fn check_payload(entry: &JournalEntry, limits: &Limits) -> Result<()> {
     let value = &entry.payload;
     match entry.event {
         RunCreated => Err(INVALID),
-        RunInitialized => {
-            let [body, receipt] = fields(value)?;
-            fields::<6>(receipt)?;
-            check_body(body)
-        },
-        OwnershipAcquired | OwnershipRenewed | OwnershipParked => {
-            let [owner, fence, time] = fields(value)?;
-            require(string(owner)? == entry.actor && entry.command_id.is_none())?;
-            positive(fence)?;
-            require(number(time)? >= entry.timestamp_ms)
-        },
-        RecordsCommitted => {
-            let [owner, fence, body] = fields(value)?;
-            string(owner)?;
-            positive(fence)?;
-            require(entry.command_id.is_some())?;
-            check_body(body)
-        },
+        RunInitialized => check_initial(value),
+        OwnershipAcquired | OwnershipRenewed | OwnershipParked => check_lease(entry),
+        RecordsCommitted => check_decision(entry),
         TerminalReceipt | ArtifactExpired => check_body(value),
     }
 }
 
-fn check_body(body: &Value) -> Result<()> {
-    let [writes, status, root, expected] = fields(body)?;
+fn check_initial(value: &Value) -> Result<()> {
+    let [body, receipt] = fields(value)?;
+    let [
+        Value::Text(_),
+        method,
+        graph,
+        Value::Text(_),
+        request,
+        expiry,
+    ] = fields(receipt)?
+    else {
+        return Err(INVALID);
+    };
+    require(method == &text("start_run"))?;
+    digest(graph)?;
+    digest(request)?;
+    number(expiry)?;
+    check_body(body)
+}
+
+fn check_lease(entry: &JournalEntry) -> Result<()> {
+    let [owner, fence, time] = fields(&entry.payload)?;
+    require(string(owner)? == entry.actor && entry.command_id.is_none())?;
+    positive(fence)?;
+    let expiry = number(time)?;
+    require(
+        expiry > entry.timestamp_ms
+            || (entry.event == JournalEvent::OwnershipParked && expiry == entry.timestamp_ms),
+    )
+}
+
+fn check_decision(entry: &JournalEntry) -> Result<()> {
+    let [owner, fence, body] = fields(&entry.payload)?;
+    string(owner)?;
+    positive(fence)?;
+    require(entry.command_id.is_some())?;
+    check_body(body)
+}
+
+fn check_writes(writes: &Value) -> Result<()> {
     let mut prior = None;
     for write in list(writes)? {
-        let [family, id, previous, final_record, _] = fields(write)?;
-        let key = (RecordFamily::parse(string(family)?)?, string(id)?);
+        let [
+            Value::Text(family),
+            Value::Text(id),
+            previous,
+            Value::Bool(_),
+            _,
+        ] = fields(write)?
+        else {
+            return Err(INVALID);
+        };
+        let key = (RecordFamily::parse(family)?, id);
         require(prior.is_none_or(|p| p < key))?;
         prior = Some(key);
         optional(previous, positive)?;
-        require(matches!(final_record, Value::Bool(_)))?;
     }
+    Ok(())
+}
+
+fn check_body(body: &Value) -> Result<()> {
+    let [writes, status, root, expected] = fields(body)?;
+    check_writes(writes)?;
     optional(expected, digest)?;
     if let Some([fingerprint, scope]) = optional(root, fields)? {
         digest(fingerprint)?;

@@ -1,7 +1,7 @@
 //! Persistent copy-on-write tree. Internal separator keys are child maxima.
 use super::{
     INVALID, Result, Stream, bytes, digest, fields, list, number, positive, reference, require,
-    string, text,
+    text,
 };
 use crate::{
     storage::Blobs,
@@ -56,10 +56,8 @@ fn validate(parts: &[Value]) -> Result<()> {
         [Value::Text(kind), n] if matches!(kind.as_str(), "journal" | "checkpoint") => {
             positive(n)?;
         },
-        [Value::Text(kind), family, id, n] if kind == "record" => {
-            RecordFamily::parse(string(family)?)?;
-            string(id)?;
-            positive(n)?;
+        [Value::Text(kind), Value::Text(family), Value::Text(_), n] if kind == "record" => {
+            return validate_record(family, n);
         },
         [Value::Text(kind), Value::Text(_)] if kind == "artifact" => {},
         [Value::Text(kind), d] if kind == "origin" => {
@@ -68,6 +66,12 @@ fn validate(parts: &[Value]) -> Result<()> {
         [Value::Text(kind), Value::Text(_), Value::Text(_)] if kind == "evidence" => {},
         _ => return Err(INVALID),
     }
+    Ok(())
+}
+
+fn validate_record(family: &str, revision: &Value) -> Result<()> {
+    RecordFamily::parse(family)?;
+    positive(revision)?;
     Ok(())
 }
 
@@ -123,7 +127,14 @@ impl<'a> Index<'a> {
         let [level, slots] = self.stream.fields("htlk.index", &value)?;
         let level = number(level)?;
         require(level < self.depth)?;
-        let entries = list(slots)?;
+        let slots = self.decode_slots(list(slots)?)?;
+        if let Some(bounds) = child {
+            bounds.verify(level, &slots)?;
+        }
+        Ok(Page { level, slots })
+    }
+
+    fn decode_slots(&self, entries: &[Value]) -> Result<Vec<Slot>> {
         require((1..=self.fanout).contains(&entries.len()))?;
         let mut slots: Vec<Slot> = Vec::new();
         for item in entries {
@@ -133,11 +144,7 @@ impl<'a> Index<'a> {
             require(slots.last().is_none_or(|(prior, _)| prior.as_slice() < key))?;
             slots.push((key.to_owned(), digest(target)?));
         }
-        if let Some(bounds) = child {
-            require(level == bounds.level && slots.last().unwrap().0 == bounds.maximum)?;
-            require(bounds.lower.is_none_or(|low| slots[0].0 > low))?;
-        }
-        Ok(Page { level, slots })
+        Ok(slots)
     }
 
     async fn write(&self, level: i64, slots: &[Slot]) -> Result<Slot> {
@@ -208,12 +215,16 @@ impl<'a> Index<'a> {
         let Some(root) = root else {
             return Ok(self.write(0, &[(key, target)]).await?.1);
         };
-        let (mut page, mut path) = self.path(root, &key).await?;
+        let (mut page, path) = self.path(root, &key).await?;
         match page.slots.binary_search_by(|(k, _)| k.cmp(&key)) {
             Ok(i) if page.slots[i].1 == target => return Ok(root),
             Ok(_) => return Err(StoreError::Conflict),
             Err(i) => page.slots.insert(i, (key, target)),
         }
+        self.rewrite(page, path).await
+    }
+
+    async fn rewrite(&self, mut page: Page, mut path: Vec<(Page, usize)>) -> Result<Digest> {
         loop {
             let mut replacements = vec![];
             let stride = if page.slots.len() > self.fanout {
@@ -233,6 +244,13 @@ impl<'a> Index<'a> {
                 return Ok(self.write(page.level + 1, &replacements).await?.1);
             }
         }
+    }
+}
+
+impl Child {
+    fn verify(self, level: i64, slots: &[Slot]) -> Result<()> {
+        require(level == self.level && slots.last().ok_or(INVALID)?.0 == self.maximum)?;
+        require(self.lower.is_none_or(|low| slots[0].0 > low))
     }
 }
 

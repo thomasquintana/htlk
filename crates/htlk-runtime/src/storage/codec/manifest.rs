@@ -1,12 +1,10 @@
 //! Immutable run head, selected only by the publication authority.
-use super::{
-    INVALID, Result, Stream, digest, number, optional, positive, reference, require, status, text,
-};
+use super::{INVALID, Result, Stream, digest, optional, reference, require, status, text};
 use crate::{identity::ScopeInstanceId, records::RunStatus, store::RunHeader};
 use htlk_executable::{
     cbor::{
         self, Limits,
-        Value::{Array, Integer},
+        Value::{Array, Integer, Text},
     },
     digest::Digest,
 };
@@ -74,29 +72,33 @@ impl Manifest {
     pub fn decode(stream: &Stream, data: &[u8], limits: &Limits) -> Result<Self> {
         let value = cbor::decode(data, limits)?;
         let [
-            generation,
+            Integer(generation),
             previous,
             graph,
-            root,
+            Text(root),
             state,
-            time,
-            through,
+            Integer(time),
+            Integer(through),
             segment,
             checkpoint,
             index,
-        ] = stream.fields("htlk.manifest", &value)?;
+        ] = stream.fields("htlk.manifest", &value)?
+        else {
+            return Err(INVALID);
+        };
+        let (segment, checkpoint, index) = roots(segment, checkpoint, index)?;
         let result = Self {
             stream: stream.clone(),
-            generation: positive(generation)?,
+            generation: *generation,
             previous: optional(previous, digest)?,
             fingerprint: digest(graph)?,
-            root: super::string(root)?.parse().map_err(|_| INVALID)?,
+            root: root.parse().map_err(|_| INVALID)?,
             status: status(state)?,
-            timestamp_ms: number(time)?,
-            through: positive(through)?,
-            segment: digest(segment)?,
-            checkpoint: optional(checkpoint, digest)?,
-            index: digest(index)?,
+            timestamp_ms: *time,
+            through: *through,
+            segment,
+            checkpoint,
+            index,
         };
         result.check()?;
         Ok(result)
@@ -113,4 +115,16 @@ impl Manifest {
         require(self.timestamp_ms == header.last_time_ms && self.through == header.sequence)?;
         require(self.segment == segment)
     }
+}
+
+fn roots(
+    segment: &cbor::Value,
+    checkpoint: &cbor::Value,
+    index: &cbor::Value,
+) -> Result<(Digest, Option<Digest>, Digest)> {
+    Ok((
+        digest(segment)?,
+        optional(checkpoint, digest)?,
+        digest(index)?,
+    ))
 }

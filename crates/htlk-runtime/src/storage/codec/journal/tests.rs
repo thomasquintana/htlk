@@ -30,6 +30,58 @@ fn creation() -> Segment {
     }
 }
 
+#[tokio::test]
+async fn snapshot_only_restores_at_committed_batch_end() {
+    use crate::storage::{
+        Blobs, MemoryBlobs,
+        codec::{Checkpoint, Dependencies, Manifest},
+    };
+    use std::sync::Arc;
+    let limits = Limits::default();
+    let blobs = Blobs::new("ns", Arc::new(MemoryBlobs::default()), 4096).unwrap();
+    let mut segment = creation();
+    let initial = &segment.batches[0].entries[0];
+    let state = ReplayState::begin(initial, &limits).unwrap();
+    let mut claim = initial.clone();
+    claim.sequence = 2;
+    claim.event = JournalEvent::OwnershipAcquired;
+    claim.causation = "ownership".into();
+    claim.payload = Array(vec![text("a"), Integer(1), Integer(10)]);
+    segment.batches.push(Batch {
+        id: "next".into(),
+        entries: vec![claim],
+    });
+    let id = blobs.put(segment.encode(&limits).unwrap()).await.unwrap();
+    let codec = Checkpoint::new(&segment.stream, &blobs, &limits, 4, 10).unwrap();
+    let mut deps = Dependencies::default();
+    deps.origins
+        .insert(state.header().fingerprint, hash_bytes(b"origin"));
+    let mut head = Manifest {
+        stream: segment.stream.clone(),
+        generation: 1,
+        previous: None,
+        fingerprint: state.header().fingerprint,
+        root: state.header().root_scope,
+        status: state.header().status,
+        timestamp_ms: 0,
+        through: 2,
+        segment: id,
+        checkpoint: None,
+        index: id,
+    };
+    let full = codec.replay(&head, 1).await.unwrap();
+    head.checkpoint = Some(codec.write(&state, id, &deps).await.unwrap());
+    let tail = codec.replay(&head, 1).await.unwrap();
+    assert_eq!(tail.header(), full.header());
+    assert_eq!(tail.eligible_at_ms(), 10);
+    assert!(codec.replay(&head, 0).await.is_err());
+    let next = segment.batches.pop().unwrap();
+    segment.batches[0].entries.extend(next.entries);
+    head.segment = blobs.put(segment.encode(&limits).unwrap()).await.unwrap();
+    head.checkpoint = Some(codec.write(&state, head.segment, &deps).await.unwrap());
+    assert!(codec.replay(&head, 1).await.is_err());
+}
+
 #[test]
 fn independent_creation_vector_and_invalid_framing() {
     let segment = creation();
