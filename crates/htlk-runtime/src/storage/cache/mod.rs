@@ -1,6 +1,8 @@
 //! Disposable immutable entity caches. Mutable grants and expiration decisions
 //! must be checked by each request, even when the selected entity is resident.
 use super::BlobError;
+mod disk;
+pub use disk::DiskCache;
 use htlk_executable::{
     cbor::{self, Limits, Value},
     digest::{Digest, hash_bytes},
