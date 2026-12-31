@@ -485,6 +485,36 @@ separately from completion latency. The chain's drain was almost unchanged
 from `5039754`; reducing publication count alone did little to reduce the
 remaining object writes.
 
+### One SQLite file per execution
+
+The `execution` driver measures the opt-in `ExecutionDirectory` with a fixed
+shared calculation pool. Compare `sqlite-full` for the same requested macOS
+device flushes and `sqlite` for the original settings. Build once with
+`cargo build --release --locked --features sqlite,postgres --example performance`.
+No network database or object service is needed. Use a fresh output directory
+per backend:
+
+```sh
+python3.12 tools/performance.py --backend execution --pure-batch-steps 8 \
+  --cases serial,chain_8,artifact_16k,guards_8,wide_8,loop_3,wait,http_0ms,mixed_reads,parallel \
+  --trials 3 --runs 32 --output target/per-execution
+```
+
+Use closed-loop arrivals within the connection and pool limits. Each arrival
+creates a new file, registers the compiled executable, launches a supervisor,
+starts the run and indexes its receipt. The observer reads that file's change
+feed on the same connection. Mixed readers page through the catalog; the
+multi-run baseline pages through inspection headers. Observed completion
+includes indexing. Slot reuse waits for engine shutdown and file close; the
+last close is reported separately. File setup, registration, indexing and
+close samples are wall times and may overlap across runs.
+
+After timing, the driver reopens every measured file by run ID, checks its
+output, replays its journal and retries the original request. It verifies
+the dispatch count and rebuilds the catalog. File growth includes warmup
+files and the whole catalog; ordinary SQLite growth excludes its initial
+empty schema. This compares deployment costs, not just graph computation.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.
