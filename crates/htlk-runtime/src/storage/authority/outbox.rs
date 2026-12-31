@@ -32,9 +32,13 @@ impl ExecutionAuthority {
 
     pub(crate) async fn coordinates(&self) -> Result<(i64, i64, i64)> {
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || backend.watermark())
+        let (serial, position, time) = tokio::task::spawn_blocking(move || backend.watermark())
             .await
-            .map_err(|_| StoreError::Closed)?
+            .map_err(|_| StoreError::Closed)??;
+        if !(0..=serial).contains(&position) || time < 0 {
+            return Err(StoreError::Corrupt);
+        }
+        Ok((serial, position, time))
     }
 
     /// Read one complete committed change by serial, starting at one. Never

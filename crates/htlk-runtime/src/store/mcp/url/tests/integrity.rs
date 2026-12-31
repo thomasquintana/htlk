@@ -1,5 +1,36 @@
 use super::*;
 
+#[tokio::test]
+async fn replay_preserves_original_rpc_bytes_and_consent_cannot_be_replaced() {
+    let f = Fixture::portable().await;
+    let id = f.require(50).await.unwrap();
+    assert_eq!(f.require(50).await.unwrap(), id);
+    let changed = PARAMS.replace("visit", "second");
+    assert_eq!(
+        f.require_for(1, &changed, 50).await,
+        Err(StoreError::IdempotencyConflict)
+    );
+    let saved = f
+        .store
+        .mcp_url_required_error(&f.owner, SERVER, f.session, McpRequestId::Integer(1))
+        .await
+        .unwrap();
+    assert_eq!(saved.interactions, [id]);
+    assert!(matches!(
+        f.store
+            .mcp_url_interaction(&f.owner, id, f.session, id)
+            .await,
+        Err(StoreError::Missing)
+    ));
+    let digest = f.inspect(id).await.request.params().digest();
+    f.submit(id, digest, "first", "accept", 11).await.unwrap();
+    assert_eq!(
+        f.submit(id, digest, "second", "decline", 12).await,
+        Err(StoreError::IdempotencyConflict)
+    );
+    assert_eq!(f.inspect(id).await.consent, McpUrlConsent::Accepted);
+}
+
 #[actix::test]
 async fn url_inspection_checks_both_request_identities_and_requires_complete_consent_evidence() {
     for change in [

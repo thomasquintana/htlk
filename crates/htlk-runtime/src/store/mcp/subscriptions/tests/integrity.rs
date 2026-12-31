@@ -1,5 +1,54 @@
 use super::*;
 
+#[tokio::test]
+async fn restoration_rejects_older_or_foreign_epochs_and_replayed_ack_cannot_clear_a_later_intent()
+{
+    let mut f = Fixture::portable().await;
+    let open = |server| f.store.open_mcp_epoch(&f.owner, server, 10);
+    let older = f.session;
+    let foreign = open(Digest::from_bytes([12; 32])).await.unwrap().id;
+    f.session = open(SERVER).await.unwrap().id;
+    let first = f.start(URI).await;
+    let settle = |result| {
+        f.store
+            .settle_mcp_subscription(&f.owner, &first, result, 10)
+    };
+    let held = settle(McpSubscriptionOutcome::Uncertain).await.unwrap();
+    assert_eq!(held.operation(), Some(first.id()));
+    assert!(settle(Acknowledged).await.unwrap().converged());
+    let Dispatch { operation, .. } = f.set(URI, "first", false).await else {
+        panic!()
+    };
+    assert_eq!(
+        settle(Acknowledged).await.unwrap().operation(),
+        Some(operation.id())
+    );
+    assert_eq!(
+        settle(NotSent).await.err(),
+        Some(StoreError::IdempotencyConflict)
+    );
+    f.store
+        .close_mcp_epoch(&f.owner, f.session, 10)
+        .await
+        .unwrap();
+    let gap = f.read().await.unwrap();
+    for session in [foreign, older] {
+        let restore = McpSubscriptionRestore {
+            id: gap.id(),
+            previous_session: f.session,
+            session,
+        };
+        assert_eq!(
+            f.store
+                .restore_mcp_subscription(&f.owner, restore, budget(), 10)
+                .await
+                .err(),
+            Some(StoreError::Fenced)
+        );
+        assert_eq!(f.read().await.unwrap().operation(), Some(operation.id()));
+    }
+}
+
 #[actix::test]
 async fn historical_acknowledgements_must_match_their_epoch_and_cannot_settle_a_new_claim() {
     let f = Fixture::new().await;

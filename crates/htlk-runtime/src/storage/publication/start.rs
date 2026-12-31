@@ -12,6 +12,40 @@ use htlk_executable::{
     digest::{Digest, hash_bytes},
 };
 
+#[test]
+fn a_start_receipt_cannot_cross_identity_or_version() {
+    struct Clock;
+    impl crate::clock::CoordinatorClock for Clock {
+        fn now_ms(&self) -> std::result::Result<i64, crate::failure::RuntimeFailure> {
+            Ok(0)
+        }
+    }
+    let store =
+        PortableStore::ephemeral("receipts", std::sync::Arc::new(Clock), Default::default())
+            .unwrap();
+    let key = store.host_key("alice", "start", "g", "a").unwrap();
+    let other = store.host_key("bob", "start", "g", "a").unwrap();
+    let make = |kind: &str| {
+        Value::Array(vec![
+            text(kind),
+            reference(Some(key.id)),
+            text("run"),
+            reference(Some(hash_bytes(b"request"))),
+            Value::Integer(100),
+        ])
+    };
+    let valid = make("htlk.start/0.1");
+    assert_eq!(store.decode_binding(key, &valid).unwrap().0.as_str(), "run");
+    assert_eq!(
+        store.decode_binding(other, &valid),
+        Err(StoreError::Corrupt)
+    );
+    assert_eq!(
+        store.decode_binding(key, &make("htlk.start/0.2")),
+        Err(StoreError::Corrupt)
+    );
+}
+
 impl PortableStore {
     fn host_key(&self, principal: &str, method: &str, target: &str, key: &str) -> Result<Key> {
         Key::new(

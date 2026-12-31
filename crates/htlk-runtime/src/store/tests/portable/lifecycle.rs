@@ -42,6 +42,7 @@ async fn renewal_and_handoff_preserve_exclusive_eligibility() {
     let store = partition(&["r"]).await;
     let id = &seed("r").run_id;
     let claim = |mode| store.acquire_inner(id, "worker".into(), 1, 100, mode);
+    assert_eq!(store.parked_deadline(id).await.unwrap(), None);
     assert_eq!(
         claim(Acquisition::Parked).await.err(),
         Some(StoreError::Fenced)
@@ -142,6 +143,41 @@ fn deadline(family: RecordFamily, id: &str, at: i64, done: bool) -> RecordWrite 
         cbor::Map::try_from_entries([("deadline_ms".into(), Value::Integer(at))]).unwrap(),
     );
     w
+}
+
+#[tokio::test]
+async fn a_mount_must_supply_the_new_root_deadline_and_still_be_live_at_publication() {
+    let store = partition(&["mount"]).await;
+    let run = seed("mount").run_id;
+    let lease = store.acquire(&run, "worker".into(), 1, 100).await.unwrap();
+    let root = ScopeInstanceId::extended_root(&run, 1, &Limits::default()).unwrap();
+    let mount = |write| {
+        let mut t = transition("mount", vec![write], 7);
+        t.root = Some(RootReplacement {
+            fingerprint: Digest::from_bytes([2; 32]),
+            root_scope: root,
+        });
+        t
+    };
+    let before = store.run_header(&run).await.unwrap();
+    let id = root.to_string();
+    let wrong = deadline(RecordFamily::Scope, "other", 20, false);
+    let mut invalid = deadline(RecordFamily::Scope, &id, 20, false);
+    invalid.payload = Value::Null;
+    let mut absent = invalid.clone();
+    absent.payload = Value::Map(cbor::Map::try_from_entries([]).unwrap());
+    for bad in [wrong, invalid, absent] {
+        assert_eq!(
+            store.commit(&lease, mount(bad)).await,
+            Err(StoreError::Invalid)
+        );
+    }
+    let expired = mount(deadline(RecordFamily::Scope, &id, 7, false));
+    assert_eq!(store.commit(&lease, expired).await, Err(StoreError::Fenced));
+    assert_eq!(store.run_header(&run).await.unwrap(), before);
+    let live = mount(deadline(RecordFamily::Scope, &id, 8, false));
+    store.commit(&lease, live).await.unwrap();
+    assert_eq!(store.run_header(&run).await.unwrap().root_scope, root);
 }
 
 #[tokio::test]
