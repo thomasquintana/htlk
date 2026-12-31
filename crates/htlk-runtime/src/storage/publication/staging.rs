@@ -38,6 +38,38 @@ pub(in crate::storage) struct Stage {
     reserved: BTreeSet<Digest>,
     retained: Mutex<BTreeSet<Digest>>,
     pages: Mutex<Pages>,
+    published: Arc<Published>,
+}
+
+// A hint for immutable dependencies only. Repeated record identities occur
+// across runs. A full verified read avoids a doomed conditional PUT followed
+// by the very same read. Never use a hint across a collection generation.
+#[derive(Default)]
+pub(super) struct Published(Mutex<Inventory>);
+
+#[derive(Default)]
+struct Inventory {
+    generation: Option<Head>,
+    ids: BTreeSet<Digest>,
+}
+
+impl Published {
+    fn contains(&self, generation: Option<Head>, id: Digest) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|cache| cache.generation == generation && cache.ids.contains(&id))
+    }
+
+    fn record(&self, generation: Option<Head>, ids: &[Digest]) {
+        const CAPACITY: usize = 4096;
+        if let Ok(mut cache) = self.0.lock() {
+            if cache.generation != generation || cache.ids.len() + ids.len() > CAPACITY {
+                cache.ids.clear();
+                cache.generation = generation;
+            }
+            cache.ids.extend(ids.iter().take(CAPACITY).copied());
+        }
+    }
 }
 
 // Only the last revision of an index path can be published. Keep provisional
@@ -119,6 +151,17 @@ impl Blobs {
         Ok(())
     }
 
+    async fn upload(&self, id: Digest, bytes: Vec<u8>) -> Result<()> {
+        let stage = self.stage.as_ref().ok_or(StoreError::Invalid)?;
+        if stage.published.contains(stage.generation, id) {
+            stage.check(id)?;
+            require(self.get(id, Some(bytes.len())).await? == bytes)?;
+            stage.remember(id)?;
+            return Ok(());
+        }
+        require(self.put(bytes).await? == id)
+    }
+
     pub(crate) async fn flush_indexes(&self) -> Result<()> {
         let Some(stage) = &self.stage else {
             return Ok(());
@@ -132,7 +175,7 @@ impl Blobs {
                     break;
                 };
                 let blobs = self.clone();
-                tasks.spawn(async move { require(blobs.put(bytes).await? == id) });
+                tasks.spawn(async move { blobs.upload(id, bytes).await });
             }
             let Some(result) = tasks.join_next().await else {
                 break;
@@ -186,11 +229,12 @@ impl PortableStore {
             reserved,
             retained: Mutex::default(),
             pages: Mutex::default(),
+            published: self.published.clone(),
         }));
         Ok(store)
     }
 
-    async fn inventory_root(&self, request: Request, ids: Vec<Digest>) -> Result<Digest> {
+    async fn inventory_root(&self, request: Request, ids: &[Digest]) -> Result<Digest> {
         let mut link = None;
         for page in ids.chunks(PAGE) {
             let value = Value::Array(vec![
@@ -213,9 +257,8 @@ impl PortableStore {
     pub(crate) async fn commit_staged(&self, mut proposal: Publication) -> Result<Receipt> {
         let stage = self.blobs.stage.as_ref().ok_or(StoreError::Invalid)?;
         self.blobs.flush_indexes().await?;
-        let root = self
-            .inventory_root(proposal.request, stage.snapshot()?)
-            .await?;
+        let ids = stage.snapshot()?;
+        let root = self.inventory_root(proposal.request, &ids).await?;
         let guard = Change {
             ownership: Ownership::Staged,
             expected: stage.generation,
@@ -234,6 +277,8 @@ impl PortableStore {
                 .is_none(),
         )?;
         self.blobs.provider.flush().await?;
-        self.authority.confirm(proposal).await
+        let receipt = self.authority.confirm(proposal).await?;
+        self.published.record(stage.generation, &ids);
+        Ok(receipt)
     }
 }

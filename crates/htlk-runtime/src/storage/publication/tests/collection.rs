@@ -78,6 +78,43 @@ async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
 }
 
 #[tokio::test]
+async fn published_dependency_reuse_avoids_create_but_detects_changed_bytes() {
+    use tokio::sync::Semaphore;
+    let backend = Arc::new(BlockedUploads {
+        backend: MemoryBlobs::default(),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(32),
+    });
+    let authority = ExecutionAuthority::ephemeral("reuse", Arc::new(Fixed)).unwrap();
+    let blobs = Blobs::new("reuse", backend.clone(), 4096).unwrap();
+    let store = PortableStore::bind(authority, blobs, Default::default()).unwrap();
+    let data = b"retained metadata".to_vec();
+    let id = hash_bytes(&data);
+    store
+        .register(id, Some(data.clone()), b"origin".to_vec())
+        .await
+        .unwrap();
+    let before = backend.entered.available_permits();
+    let stage = store.stage().await.unwrap();
+    stage.blobs.stage_dependency(data.clone()).await.unwrap();
+    stage.blobs.flush_indexes().await.unwrap();
+    assert_eq!(backend.entered.available_permits(), before);
+    let key = store.blobs.key(id);
+    backend.backend.remove(&key).await.unwrap();
+    backend
+        .backend
+        .create(&key, vec![0; data.len()])
+        .await
+        .unwrap();
+    stage.blobs.stage_dependency(data).await.unwrap();
+    assert!(matches!(
+        stage.blobs.flush_indexes().await,
+        Err(StoreError::Corrupt)
+    ));
+    assert_eq!(store.authority.watermark().await.unwrap(), (1, 0));
+}
+
+#[tokio::test]
 async fn corrupt_segment_collision_blocks_the_manifest_and_the_entire_publication() {
     let store = PortableStore::ephemeral("collision", Arc::new(Fixed), Limits::default()).unwrap();
     let view = start(&store).await;

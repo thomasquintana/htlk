@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Verify existing portable dependencies directly when a recent publication
+  already stored the same content in this collection generation.
+
 - Transfer portable journal segments, request bindings and artifact metadata
   alongside index pages before writing the manifest.
 

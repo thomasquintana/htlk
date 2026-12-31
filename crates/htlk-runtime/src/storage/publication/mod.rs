@@ -52,6 +52,7 @@ pub struct PortableStore {
     limits: Limits,
     checkpoints: CheckpointPolicy,
     inspection: std::sync::Arc<inspection::Recent>,
+    published: std::sync::Arc<staging::Published>,
 }
 
 /// A verified committed context, bound to its originating authority. Consumed
@@ -186,6 +187,7 @@ impl PortableStore {
             limits,
             checkpoints: CheckpointPolicy::default(),
             inspection: Default::default(),
+            published: Default::default(),
         })
     }
 
