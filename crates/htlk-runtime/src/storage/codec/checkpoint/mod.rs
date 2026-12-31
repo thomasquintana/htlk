@@ -143,7 +143,7 @@ impl<'a> Checkpoint<'a> {
     async fn put(&self, fields: Vec<Value>) -> Result<Digest> {
         Ok(self
             .blobs
-            .put(cbor::encode(&Array(fields), self.limits)?)
+            .put_transient(cbor::encode(&Array(fields), self.limits)?)
             .await?)
     }
 

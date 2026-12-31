@@ -51,20 +51,26 @@ fn validate_heads(
     let mut heads = BTreeMap::new();
     for (key, change) in &proposal.changes {
         check_expected(view, key, change)?;
-        if let Ownership::Verify(lease) = change.ownership {
-            let current = change.expected.ok_or(StoreError::Missing)?;
-            if key.domain != Domain::Run || change.object != current.object {
-                return Err(StoreError::Invalid);
-            }
-            held(&current, lease, time_ms)?;
-        } else {
-            validate_wake(change, proposal.observed_ms)?;
-            heads.insert(*key, next(change, time_ms)?);
+        match change.ownership {
+            Ownership::Verify(lease) => verify(key.domain, change, lease, time_ms)?,
+            Ownership::Staged if key.domain == Domain::Object => continue,
+            _ => {
+                validate_wake(change, proposal.observed_ms)?;
+                heads.insert(*key, next(change, time_ms)?);
+            },
         }
     }
     (!heads.is_empty())
         .then_some(heads)
         .ok_or(StoreError::Invalid)
+}
+
+fn verify(domain: Domain, change: &Change, lease: Lease, time_ms: i64) -> Result<()> {
+    let current = change.expected.ok_or(StoreError::Missing)?;
+    if domain != Domain::Run || change.object != current.object {
+        return Err(StoreError::Invalid);
+    }
+    held(&current, lease, time_ms)
 }
 
 fn check_expected(view: &View, key: &super::Key, change: &Change) -> Result<()> {
@@ -73,6 +79,11 @@ fn check_expected(view: &View, key: &super::Key, change: &Change) -> Result<()> 
     }
     if let Ownership::Expire(position) = change.ownership
         && (key.domain != Domain::Reference || position != view.clock.position)
+    {
+        return Err(StoreError::Conflict);
+    }
+    if let Ownership::Collect(serial) = change.ownership
+        && (key.domain != Domain::Object || serial != view.clock.serial)
     {
         return Err(StoreError::Conflict);
     }
@@ -124,7 +135,8 @@ fn next(change: &Change, now: i64) -> Result<Head> {
     head.generation = increment(head.generation)?;
     head.object = change.object;
     match change.ownership {
-        Ownership::Unowned | Ownership::Expire(_) if head.owner.is_none() => {},
+        Ownership::Unowned | Ownership::Expire(_) | Ownership::Collect(_)
+            if head.owner.is_none() => {},
         Ownership::TerminalEvidence if change.expected.is_some() => {},
         Ownership::Acquire { owner, until_ms } if now >= head.eligible_ms => {
             acquire(&mut head, owner, until_ms, now)?

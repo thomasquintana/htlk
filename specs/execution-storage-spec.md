@@ -116,3 +116,30 @@ pending publications, retained history and shared live references. Reserve
 deletion against concurrent reuse until completion or reconciliation. Reclaim
 abandoned staging only after its authority is definitively retired. A timer,
 cache eviction, object listing or historical reference alone is insufficient.
+
+The generation-fenced profile binds an opaque inventory root to each accepted
+publication in the same transaction. Pages are canonical CBOR:
+
+```cddl
+inventory = ["htlk.inventory/0.1", namespace: tstr, request: digest,
+             semantics: digest, previous: digest / null, [1*128 digest]]
+deletion = ["htlk.delete/0.1", namespace: tstr, [1*1000 digest]]
+```
+
+Inventory pages contain the sorted, distinct addresses of newly bound historical
+dependencies, including exact-byte reuse. Split ascending addresses into groups
+of 128, newest page last, with at most 2048 pages. Preserve these pages and
+their contents for retained history. Independently retain live artifact bytes
+and current checkpoint roots and chunks. A superseded checkpoint binding records
+its historical identity; it need not keep redundant recovery bytes. Standalone
+exports without a committed binding are staging. Coordinate their transfer with
+collection or use an attached checkpoint.
+
+Preparation pins the deletion generation before relying on staged objects,
+excludes the reserved addresses and compares that generation at acceptance.
+The collector compares both the generation and the full control serial of its
+reachability scan before advancing the generation to reserve a sorted deletion
+page. This retires every older preparation, including any unresolved attempt
+which did not commit before the comparison. Never release on a timeout: after
+interruption, drain outstanding provider deletes before reconciling the exact
+reservation. Release advances the generation again.

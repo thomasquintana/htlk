@@ -100,6 +100,10 @@ pub enum Ownership {
     /// Replace an unowned retention reference only if no run advanced
     /// since the consumer inventory was pinned.
     Expire(i64),
+    /// Compare the deletion generation without changing it.
+    Staged,
+    /// Reserve unreachable objects only at the exact scanned serial.
+    Collect(i64),
     /// Append only terminal evidence to an already final, pinned run.
     TerminalEvidence,
     /// Claim eligible work and increment the fence.

@@ -25,6 +25,8 @@ mod late;
 mod references;
 mod registration;
 mod retention;
+mod staging;
+pub(super) use staging::Stage;
 mod start;
 #[cfg(test)]
 pub(super) mod tests;
@@ -66,6 +68,7 @@ impl RunView {
     /// uploaded before either head can become visible.
     pub(crate) async fn couple(
         self,
+        staged: &PortableStore,
         entry: crate::store::JournalEntry,
         mut owner: Publication,
     ) -> Result<Publication> {
@@ -78,8 +81,7 @@ impl RunView {
             processing: owner.processing,
         };
         let stream = self.manifest.stream.clone();
-        let mut run = self
-            .store
+        let mut run = staged
             .prepare(
                 stream,
                 Some((self.head, self.manifest, self.state)),
@@ -92,7 +94,7 @@ impl RunView {
         require(
             matches!((check.ownership,run.ownership),(Ownership::Verify(a),Ownership::Held(b)) if a==b),
         )?;
-        let object = run.seal(&self.store, Some(&owner), false).await?;
+        let object = run.seal(staged, Some(&owner), false).await?;
         run.combine(owner, object)
     }
 
@@ -322,13 +324,14 @@ impl PortableStore {
         window: PublicationWindow,
         barrier: Barrier,
     ) -> Result<(RunView, Receipt)> {
-        let mut prepared = self.prepare(stream, base, batch, window).await?;
+        let staged = self.stage().await?;
+        let mut prepared = staged.prepare(stream, base, batch, window).await?;
         prepared.check_expiry(barrier)?;
-        let object = prepared.seal(self, None, barrier.force()).await?;
+        let object = prepared.seal(&staged, None, barrier.force()).await?;
         if matches!(barrier, Barrier::Suspend) {
             prepared.suspend(self, object)?;
         }
-        prepared.accept(self, object).await
+        prepared.accept(&staged, object).await
     }
 
     async fn prepare(
@@ -497,7 +500,7 @@ impl Prepared {
 
     async fn accept(mut self, store: &PortableStore, object: Digest) -> Result<(RunView, Receipt)> {
         self.bind_run(object);
-        let receipt = store.authority.confirm(self.proposal).await?;
+        let receipt = store.commit_staged(self.proposal).await?;
         let header = self.state.header();
         let head = Head {
             object,
@@ -508,7 +511,7 @@ impl Prepared {
         };
         Ok((
             RunView {
-                store: store.clone(),
+                store: store.unstaged(),
                 head,
                 manifest: self.manifest,
                 state: self.state,

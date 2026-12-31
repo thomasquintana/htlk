@@ -87,6 +87,18 @@ impl PortableStore {
         bytes: Option<Vec<u8>>,
         source: Vec<u8>,
     ) -> Result<()> {
+        self.stage()
+            .await?
+            .stage_registration(fp, bytes, source)
+            .await
+    }
+
+    async fn stage_registration(
+        &self,
+        fp: Digest,
+        bytes: Option<Vec<u8>>,
+        source: Vec<u8>,
+    ) -> Result<()> {
         let key = self.registration_key(fp)?;
         let envelope = match bytes {
             Some(bytes) => Some(self.blobs.put(bytes).await?),
@@ -153,16 +165,15 @@ impl PortableStore {
             id: hash_bytes(bytes.as_bytes()),
             digest: change.object,
         };
-        self.authority
-            .confirm(Publication {
-                request,
-                observed_ms: 0,
-                deadline_ms: None,
-                processing: None,
-                changes: BTreeMap::from([(key, change)]),
-            })
-            .await
-            .map(|_| ())
+        self.commit_staged(Publication {
+            request,
+            observed_ms: 0,
+            deadline_ms: None,
+            processing: None,
+            changes: BTreeMap::from([(key, change)]),
+        })
+        .await
+        .map(|_| ())
     }
 
     pub(crate) async fn provenance(

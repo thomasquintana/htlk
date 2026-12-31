@@ -193,6 +193,7 @@ pub struct Blobs {
     namespace: Arc<str>,
     provider: Arc<dyn BlobProvider>,
     limit: usize,
+    stage: Option<Arc<publication::Stage>>,
 }
 
 impl Blobs {
@@ -212,6 +213,7 @@ impl Blobs {
             namespace: namespace.into(),
             provider,
             limit,
+            stage: None,
         })
     }
 
@@ -261,10 +263,21 @@ impl Blobs {
     /// # Errors
     /// Fails on excess length, corrupt existing data or provider failure.
     pub async fn put(&self, bytes: Vec<u8>) -> Result<Digest, BlobError> {
+        let digest = self.put_transient(bytes).await?;
+        if let Some(stage) = &self.stage {
+            stage.remember(digest)?;
+        }
+        Ok(digest)
+    }
+
+    async fn put_transient(&self, bytes: Vec<u8>) -> Result<Digest, BlobError> {
         if bytes.len() > self.limit {
             return Err(BlobError::Limit);
         }
         let digest = hash_bytes(&bytes);
+        if let Some(stage) = &self.stage {
+            stage.check(digest)?;
+        }
         let size = bytes.len();
         if self.provider.create(&self.key(digest), bytes).await? == Creation::Existing {
             self.get(digest, Some(size)).await?;

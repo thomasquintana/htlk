@@ -45,7 +45,7 @@ pub(super) async fn transact<'a, T, F: Future<Output = Result<(Ledger<'a>, T)>>>
 }
 
 pub(super) struct Ledger<'a> {
-    pub(super) store: &'a PortableStore,
+    pub(super) store: PortableStore,
     pub(super) owner: &'a McpOwner,
     stream: Stream,
     head: Option<Head>,
@@ -113,7 +113,7 @@ impl<'a> Ledger<'a> {
     }
 
     pub(super) async fn read(p: &'a portable::Handle, owner: &'a McpOwner) -> Result<Self> {
-        let store = &p.storage;
+        let store = p.storage.stage().await?;
         let head = store.authority().head(key(owner)).await?;
         let stream = Stream {
             namespace: store.authority().namespace().into(),
@@ -333,6 +333,7 @@ impl<'a> Ledger<'a> {
     }
 
     async fn proposal(mut self) -> Result<Publication> {
+        self.store.blobs().flush_indexes().await?;
         let revision = self
             .head
             .map_or(0, |h| h.generation)
@@ -377,15 +378,15 @@ impl<'a> Ledger<'a> {
             Some(entry) => {
                 let view = self.view.ok_or(StoreError::Invalid)?;
                 std::sync::Arc::unwrap_or_clone(view)
-                    .couple(entry, proposal)
+                    .couple(&self.store, entry, proposal)
                     .await
             },
         }
     }
 
     async fn commit(self) -> Result<()> {
-        let authority = self.store.authority();
+        let store = self.store.clone();
         let proposal = self.proposal().await?;
-        authority.confirm(proposal).await.map(|_| ())
+        store.commit_staged(proposal).await.map(|_| ())
     }
 }

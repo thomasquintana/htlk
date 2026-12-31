@@ -92,6 +92,82 @@ pub(in crate::storage) async fn start(store: &PortableStore) -> RunView {
 }
 
 #[tokio::test]
+async fn collection_generation_retires_stale_preparations_without_committing_partial_history() {
+    let store = PortableStore::ephemeral("stage", Arc::new(Fixed), Limits::default()).unwrap();
+    let view = start(&store).await;
+    let stage = store.stage().await.unwrap();
+    let data = batch(decision(3, Null, true));
+    let mut change = stage
+        .prepare(
+            view.manifest.stream.clone(),
+            Some((view.head, view.manifest.clone(), view.state.clone())),
+            data.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let object = change.seal(&stage, None, false).await.unwrap();
+    let request = change.proposal.request;
+    let serial = store.authority.watermark().await.unwrap().0;
+    let reserve = |at| Publication {
+        request: Request {
+            id: hash_bytes(b"retire"),
+            digest: staging::idle(),
+        },
+        observed_ms: 0,
+        deadline_ms: None,
+        processing: None,
+        changes: BTreeMap::from([(
+            staging::gate(),
+            Change {
+                expected: None,
+                object: staging::idle(),
+                ownership: Ownership::Collect(at),
+            },
+        )]),
+    };
+    assert_eq!(
+        store.authority.publish(reserve(serial - 1)).await,
+        Err(StoreError::Conflict)
+    );
+    let retired = store.authority.publish(reserve(serial)).await.unwrap();
+    assert_eq!(retired.position, 2);
+    assert!(matches!(
+        change.accept(&stage, object).await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(store.authority.reconcile(request).await.unwrap(), None);
+    assert_eq!(store.current(&run()).await.unwrap(), view.head);
+    let (fresh, receipt) = view.append(data, Default::default()).await.unwrap();
+    assert_eq!(receipt.position, 3);
+    check_inventory(&store, &fresh, receipt).await;
+}
+
+async fn check_inventory(store: &PortableStore, fresh: &RunView, receipt: Receipt) {
+    let notification = store
+        .authority
+        .notification(receipt.serial)
+        .await
+        .unwrap()
+        .unwrap();
+    let inventory = notification.heads[&staging::inventory(receipt.request)].object;
+    let bytes = store.blobs.get(inventory, None).await.unwrap();
+    let Array(row) = htlk_executable::cbor::decode(&bytes, &store.limits).unwrap() else {
+        panic!()
+    };
+    let Array(ref ids) = row[5] else {
+        panic!()
+    };
+    for id in [
+        fresh.head.object,
+        fresh.manifest.segment,
+        fresh.manifest.index,
+    ] {
+        assert!(ids.contains(&reference(Some(id))));
+    }
+}
+
+#[tokio::test]
 async fn one_position_for_two_revisions_and_no_partial_visibility_on_rejection() {
     let store = PortableStore::ephemeral("ns", Arc::new(Fixed), Limits::default()).unwrap();
     let view = start(&store).await;

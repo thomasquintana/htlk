@@ -22,7 +22,7 @@ impl Ledger<'_> {
             lifecycle::from_reply(&work, task, limits)?
         } else if cancelled || self.now >= work.deadline_ms {
             self.stop_work(&mut work).await?;
-            lifecycle::interrupted(task, cancelled, limits)?
+            lifecycle::interrupted(task, cancelled, self.store.limits())?
         } else {
             return Ok(None);
         };

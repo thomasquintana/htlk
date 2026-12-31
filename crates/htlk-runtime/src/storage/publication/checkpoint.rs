@@ -67,6 +67,7 @@ impl Prepared {
                 .await?;
             self.manifest.checkpoint = Some(root);
         }
+        store.blobs.flush_indexes().await?;
         let object = store
             .blobs
             .put(self.manifest.encode(&store.limits)?)

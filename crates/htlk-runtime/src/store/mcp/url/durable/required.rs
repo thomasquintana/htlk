@@ -63,7 +63,7 @@ impl Ledger<'_> {
             reference(Some(raw)),
             links,
             input.origin.as_ref().map_or(Null, ledger::origin_value),
-            Bytes(encode_protection(&labels, limits)?),
+            Bytes(encode_protection(&labels, self.store.limits())?),
         ]);
         self.set("url-error", &id.to_string(), value).await
     }

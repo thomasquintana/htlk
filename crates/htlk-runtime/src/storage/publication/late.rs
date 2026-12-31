@@ -20,6 +20,19 @@ impl PortableStore {
         protection: Vec<u8>,
     ) -> Result<()> {
         self.current(run).await?;
+        self.stage()
+            .await?
+            .stage_late(run, attempt, payload, protection)
+            .await
+    }
+
+    async fn stage_late(
+        &self,
+        run: &RunId,
+        attempt: &str,
+        payload: Vec<u8>,
+        protection: Vec<u8>,
+    ) -> Result<()> {
         let stream = self.stream(run.clone());
         let key = self.late_key(run)?;
         let index = Index::new(&stream, &self.blobs, &self.limits, 64, 32)?;

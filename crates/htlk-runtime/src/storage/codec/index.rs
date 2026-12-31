@@ -78,6 +78,7 @@ fn validate_record(family: &str, revision: &Value) -> Result<()> {
 type Slot = (Vec<u8>, Digest);
 
 struct Page {
+    id: Digest,
     level: i64,
     slots: Vec<Slot>,
 }
@@ -126,7 +127,7 @@ impl<'a> Index<'a> {
     }
 
     async fn read(&self, root: Digest, child: Option<Child>) -> Result<Page> {
-        let data = self.blobs.get(root, None).await?;
+        let data = self.blobs.index_page(root).await?;
         let value = cbor::decode(&data, self.limits)?;
         let [level, slots] = self.stream.fields("htlk.index", &value)?;
         let level = number(level)?;
@@ -135,7 +136,7 @@ impl<'a> Index<'a> {
         if let Some(bounds) = child {
             bounds.verify(level, &slots)?;
         }
-        Ok(Page { level, slots })
+        Ok(Page { id: root, level, slots })
     }
 
     fn decode_slots(&self, entries: &[Value]) -> Result<Vec<Slot>> {
@@ -160,7 +161,7 @@ impl<'a> Index<'a> {
             .collect();
         values.extend([Integer(level), Array(entries)]);
         let data = cbor::encode(&Array(values), self.limits)?;
-        let digest = self.blobs.put(data).await?;
+        let digest = self.blobs.write_index(data).await?;
         Ok((slots.last().ok_or(INVALID)?.0.clone(), digest))
     }
 
@@ -334,6 +335,7 @@ impl<'a> Index<'a> {
 
     async fn rewrite(&self, mut page: Page, mut path: Vec<(Page, usize)>) -> Result<Digest> {
         loop {
+            self.blobs.supersede(page.id)?;
             let mut replacements = vec![];
             let stride = if page.slots.len() > self.fanout {
                 page.slots.len().div_ceil(2)

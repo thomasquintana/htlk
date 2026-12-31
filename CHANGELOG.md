@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Fence staged portable writes against collection and publish bounded immutable
+  dependency inventories together with run, registration and MCP evidence.
+
 - Add bounded, namespace-scoped candidate discovery for memory, filesystem
   and S3 object collection. Application providers can opt in to discovery.
 

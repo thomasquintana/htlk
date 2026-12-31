@@ -276,6 +276,9 @@ pub(super) fn reference(store: &PortableStore, id: &str) -> Result<Key> {
 
 impl PortableStore {
     async fn verify_artifact_value(&self, metadata: &ArtifactMetadata) -> Result<()> {
+        if let Some(stage) = &self.blobs.stage {
+            stage.check(metadata.storage_reference())?;
+        }
         let bytes = self.blobs.get(metadata.storage_reference(), None).await?;
         metadata
             .verify_value(&bytes, &self.limits)
