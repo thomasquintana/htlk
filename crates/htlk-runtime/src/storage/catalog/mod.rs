@@ -7,6 +7,10 @@ use super::{
 };
 use crate::{records::RunStatus, store::StoreError};
 use htlk_executable::digest::Digest;
+#[cfg(feature = "postgres")]
+mod postgres;
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresCatalog;
 
 #[cfg(test)]
 mod tests;
