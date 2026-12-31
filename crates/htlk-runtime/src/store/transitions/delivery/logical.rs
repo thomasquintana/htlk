@@ -36,7 +36,7 @@ pub(super) async fn pending(
     count: usize,
 ) -> Result<Vec<OutboxNotice>, StoreError> {
     let authority = store.authority();
-    let mut cursor = authority.cursor(Offset::Prefix, None).await?;
+    let cursor = authority.cursor(Offset::Prefix, None).await?;
     let end = authority.watermark().await?.0;
     require((0..=end).contains(&cursor))?;
     let mut page = Page {
@@ -45,11 +45,10 @@ pub(super) async fn pending(
         rows: Vec::new(),
         bytes: 1,
     };
-    while cursor < end {
+    for cursor in cursor..end {
         if !page.publication(cursor).await? {
             break;
         }
-        cursor += 1;
     }
     Ok(page.rows)
 }

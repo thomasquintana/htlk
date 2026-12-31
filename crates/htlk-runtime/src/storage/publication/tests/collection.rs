@@ -19,7 +19,11 @@ impl BlobProvider for BlockedUploads {
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
         Box::pin(async move {
             self.entered.add_permits(1);
-            self.release.acquire().await.unwrap().forget();
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.release.acquire())
+                .await
+                .expect("upload was never released")
+                .unwrap()
+                .forget();
             self.backend.create(key, bytes).await
         })
     }
@@ -43,7 +47,7 @@ async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
     let backend = Arc::new(BlockedUploads {
         backend: MemoryBlobs::default(),
         entered: Semaphore::new(0),
-        release: Semaphore::new(0),
+        release: Semaphore::new(40),
     });
     let authority = ExecutionAuthority::ephemeral("uploads", Arc::new(Fixed)).unwrap();
     let blobs = Blobs::new("uploads", backend.clone(), 64).unwrap();
@@ -54,6 +58,8 @@ async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
         staged.blobs.stage_dependency(vec![i]).await.unwrap();
     }
     assert!(staged.blobs.stage_dependency(vec![0; 65]).await.is_err());
+    assert_eq!(backend.entered.available_permits(), 0, "premature upload");
+    assert_eq!(backend.release.forget_permits(40), 40);
     let writer = tokio::spawn(async move { staged.blobs.flush_indexes().await });
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -75,6 +81,31 @@ async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
             [i]
         );
     }
+}
+
+#[tokio::test]
+async fn projection_spill_begins_only_after_the_count_or_byte_budget_is_full() {
+    let store = PortableStore::ephemeral("spill", Arc::new(Fixed), Limits::default()).unwrap();
+    for count in [1_u32, 4096] {
+        let staged = store.stage().await.unwrap();
+        let mut last = None;
+        for i in 0..count {
+            let data = if count == 1 {
+                vec![7; 4 << 20]
+            } else {
+                i.to_be_bytes().to_vec()
+            };
+            last = Some(staged.blobs.stage_dependency(data).await.unwrap());
+        }
+        assert_eq!(
+            store.blobs.length(last.unwrap()).await,
+            Err(BlobError::Missing)
+        );
+        let spill = count.to_string().into_bytes();
+        let id = staged.blobs.stage_dependency(spill.clone()).await.unwrap();
+        assert_eq!(store.blobs.get(id, None).await.unwrap(), spill);
+    }
+    assert_eq!(store.authority.watermark().await.unwrap(), (0, 0));
 }
 
 #[tokio::test]
