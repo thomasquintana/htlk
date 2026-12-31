@@ -99,13 +99,19 @@ impl SqliteStore {
         labels: &crate::records::SecurityLabels,
     ) -> Result<(), StoreError> {
         let payload = cbor::encode(response, &self.config.limits)?;
-        let digest = htlk_executable::digest::hash_bytes(&payload).to_string();
         let protection = cbor::encode(
             &labels
                 .to_value(&self.config.limits)
                 .map_err(StoreError::invalid)?,
             &self.config.limits,
         )?;
+        if let Some(p) = self.partition()? {
+            return p
+                .storage
+                .late_response(run, attempt, payload, protection)
+                .await;
+        }
+        let digest = htlk_executable::digest::hash_bytes(&payload).to_string();
         let run = run.clone();
         let attempt = attempt.to_string();
         self.connection.call(move|db|db.execute("INSERT OR IGNORE INTO late_responses(run_id,attempt_id,content_digest,payload,protection) VALUES(?1,?2,?3,?4,?5)",params![run.as_str(),attempt,digest,payload,protection])).await.map_err(|_|StoreError::Database)?;

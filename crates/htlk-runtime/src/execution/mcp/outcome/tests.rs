@@ -76,6 +76,14 @@ fn rpc() -> McpRpcError {
 #[cfg(feature = "sqlite")]
 #[actix::test]
 async fn only_a_reply_observed_strictly_before_the_attempt_deadline_can_publish_bytes() {
+    deadline_campaign().await;
+    step::tests::PARTITION
+        .scope(step::tests::partition, deadline_campaign())
+        .await;
+}
+
+#[cfg(feature = "sqlite")]
+async fn deadline_campaign() {
     let (runtime, _, lease, _) = step::tests::waiting_run().await;
     let raw = br#"{"content":[]}"#;
     for (deadline, accepted) in [(1001_i64, true), (1000, false), (999, false)] {

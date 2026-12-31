@@ -298,6 +298,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../storage/authority/postgres.rs"),
     include_bytes!("../storage/authority/schema.sql"),
     include_bytes!("../storage/publication/mod.rs"),
+    include_bytes!("../storage/publication/late.rs"),
     include_bytes!("../storage/publication/validation.rs"),
     include_bytes!("../storage/publication/references.rs"),
     include_bytes!("../storage/publication/registration.rs"),
