@@ -334,6 +334,47 @@ fn inflight_dispatch_keeps_identity_and_new_ancestry_adopts_and_releases_its_res
 
 #[test]
 fn compiler_join_mounts_either_operand_and_closes_planning_wait_atomically() {
+    join_conformance(async || {
+        SqliteStore::in_memory(StoreConfig::default())
+            .await
+            .unwrap()
+            .into()
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_compiler_join_mounts_either_operand_and_closes_planning_wait_atomically() {
+    use htlk::runtime::storage::{Blobs, FileBlobs, PortableStore, authority::ExecutionAuthority};
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "htlk-join-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let next = AtomicUsize::new(0);
+    join_conformance(async || {
+        let base = root.join(next.fetch_add(1, Ordering::Relaxed).to_string());
+        fs::create_dir_all(base.join("objects")).unwrap();
+        let provider = FileBlobs::open(base.join("objects")).await.unwrap();
+        let limits = Limits::default();
+        let blobs = Blobs::new("join", Arc::new(provider), limits.max_document_bytes).unwrap();
+        let authority =
+            ExecutionAuthority::create_local(base.join("authority"), "join", Arc::new(Clock))
+                .await
+                .unwrap();
+        let storage = PortableStore::new(authority, blobs, limits).unwrap();
+        htlk::runtime::store::Store::portable(storage, StoreConfig::default(), Default::default())
+            .unwrap()
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn join_conformance(open: impl AsyncFn() -> htlk::runtime::store::Store) {
     actix::System::new().block_on(async {
         for preserved_left in [true, false] {
             let (compiler, registry) = support::native_compiler();
@@ -383,9 +424,7 @@ fn compiler_join_mounts_either_operand_and_closes_planning_wait_atomically() {
                     )
                 })
                 .collect();
-            let store = SqliteStore::in_memory(StoreConfig::default())
-                .await
-                .unwrap();
+            let store = open().await;
             let runtime = Arc::new(
                 Runtime::new(
                     store.clone(),
