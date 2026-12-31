@@ -166,7 +166,7 @@ async fn supervised_start_delivers_one_confirmed_fence_and_only_for_store_wide_e
 
 async fn check_supervised_completion(storage: &PortableStore, run: crate::identity::RunId) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        while storage.authority().watermark().await.unwrap().1 < 3 {
+        while storage.authority().watermark().await.unwrap().1 < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -176,7 +176,7 @@ async fn check_supervised_completion(storage: &PortableStore, run: crate::identi
     assert_eq!(view.manifest().through, 10);
     assert_eq!(view.manifest().status, RunStatus::Succeeded);
     assert_eq!(view.state().header().fence, 1);
-    assert_eq!(view.manifest().generation, 3);
+    assert_eq!(view.manifest().generation, 2);
     check_boundary(storage, &view).await;
 }
 

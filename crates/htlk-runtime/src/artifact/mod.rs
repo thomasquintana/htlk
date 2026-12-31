@@ -404,6 +404,10 @@ impl PreparedArtifact {
         &self.bytes
     }
 
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
     pub(crate) fn metadata_at(&self, time: i64) -> Result<ArtifactMetadata, ArtifactError> {
         if time < 0 {
             return Err(ArtifactError::Shape);

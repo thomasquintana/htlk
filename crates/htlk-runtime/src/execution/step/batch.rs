@@ -61,22 +61,33 @@ impl Tick<'_> {
             return Ok(None);
         };
         let index_bytes = guards.iter().map(|id| id.len() + 96).sum::<usize>();
-        let root = if self.runtime.store.joint_publication() {
-            let header = self.runtime.store.run_header(self.lease.run_id()).await?;
-            if header.sequence != self.sequence {
-                return Err(StoreError::Conflict.into());
-            }
-            Some(header.root_scope)
-        } else {
-            None
-        };
-        Ok(Some(PureDraft {
-            root,
+        let mut draft = PureDraft {
             observed: self.now,
             guards,
             max_bytes: budget - index_bytes,
             ..Default::default()
-        }))
+        };
+        if self.runtime.store.joint_publication() {
+            self.bind_local(&mut draft).await?;
+        }
+        Ok(Some(draft))
+    }
+
+    async fn bind_local(&self, draft: &mut PureDraft) -> Result<(), RuntimeError> {
+        let header = self.runtime.store.run_header(self.lease.run_id()).await?;
+        if header.sequence != self.sequence {
+            return Err(StoreError::Conflict.into());
+        }
+        crate::store::check_authority(&header, self.lease, self.now)?;
+        draft.root = Some(header.root_scope);
+        if header.sequence == 3 && header.fence == 1 {
+            working::with(|set| {
+                let inputs = std::mem::take(&mut set.initial);
+                draft.inputs = inputs.values;
+                draft.bytes = inputs.bytes;
+            });
+        }
+        Ok(())
     }
 
     async fn publish(&self, scope: &ScopeState, draft: PureDraft) -> Result<(), RuntimeError> {

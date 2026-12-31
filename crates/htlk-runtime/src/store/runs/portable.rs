@@ -40,7 +40,7 @@ impl Publication {
     }
 
     async fn admit_portable(
-        &self,
+        self,
         store: &Store,
         handle: &Handle,
         now: i64,
@@ -62,7 +62,8 @@ impl Publication {
             Ok((view, _)) => {
                 handle.remember(Arc::new(view));
                 if let Some((slot, lease)) = claim {
-                    let _ = slot.accepted.send(lease);
+                    let inputs = self.initial_inputs(now, slot.input_budget);
+                    let _ = slot.accepted.send((lease, inputs));
                 }
                 Ok(run)
             },
@@ -76,6 +77,34 @@ impl Publication {
             },
             Err(error) => Err(error),
         }
+    }
+
+    // Only inline inputs belong to this proposal. Never resolve an alias
+    // merely to prime the worker, or make admission depend on cache space.
+    fn initial_inputs(self, now: i64, budget: usize) -> InitialInputs {
+        let mut inputs = InitialInputs::default();
+        for artifact in self.prepared.artifacts {
+            let Ok(metadata) = artifact.metadata_at(now) else {
+                continue;
+            };
+            let Ok(value) = metadata.to_value(&self.limits) else {
+                continue;
+            };
+            let Ok(encoded) = cbor::encode(&value, &self.limits) else {
+                continue;
+            };
+            let cost = encoded
+                .len()
+                .saturating_add(artifact.bytes().len())
+                .saturating_add(256);
+            if cost <= budget.saturating_sub(inputs.bytes) {
+                inputs.bytes += cost;
+                inputs
+                    .values
+                    .insert(metadata.artifact_id(), (metadata, artifact.into_bytes()));
+            }
+        }
+        inputs
     }
 
     async fn staged(&self, store: &Store, now: i64) -> Result<(), StoreError> {

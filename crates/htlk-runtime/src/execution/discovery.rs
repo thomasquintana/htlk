@@ -59,6 +59,12 @@ impl Handler<ReserveStart> for Supervisor {
         MessageResult(Some(InitialLease {
             owner,
             duration: self.config.lease_ms,
+            input_budget: self
+                .runtime
+                .options
+                .max_draft_bytes
+                .min(self.runtime.config.limits.max_document_bytes)
+                / 2,
             accepted,
         }))
     }
@@ -176,7 +182,7 @@ impl Supervisor {
         run: RunId,
         owner: String,
         now: i64,
-        admission: Option<tokio::sync::oneshot::Receiver<RunLease>>,
+        admission: Option<Admission>,
     ) {
         let address = Coordinator {
             _lifetime: self.lifetime.clone(),

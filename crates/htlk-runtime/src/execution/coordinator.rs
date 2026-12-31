@@ -53,10 +53,17 @@ impl Actor for Coordinator {
                     .store
                     .acquire_inner(&run, owner, now, expiry, Acquisition::Due)
                     .await
+                    .map(|lease| (lease, Default::default()))
             }
             .into_actor(self)
             .map(|result, actor, ctx| match result {
-                Ok(lease) => {
+                Ok((lease, inputs)) => {
+                    if let Some(set) = &mut actor.working
+                        && !inputs.values.is_empty()
+                    {
+                        set.reset(3);
+                        set.initial = inputs;
+                    }
                     if actor
                         .runtime
                         .mcp_control

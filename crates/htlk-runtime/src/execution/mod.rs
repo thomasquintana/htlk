@@ -429,6 +429,8 @@ impl Handler<Stop> for Supervisor {
     }
 }
 
+type Admission = tokio::sync::oneshot::Receiver<(RunLease, crate::store::runs::InitialInputs)>;
+
 struct Coordinator {
     stop: Arc<crate::mcp::McpCancellation>,
     runtime: Arc<Runtime>,
@@ -436,7 +438,7 @@ struct Coordinator {
     options: ExecutionOptions,
     run: RunId,
     owner: String,
-    admission: Option<tokio::sync::oneshot::Receiver<RunLease>>,
+    admission: Option<Admission>,
     state: CoordinationState,
     busy: bool,
     renewing: bool,

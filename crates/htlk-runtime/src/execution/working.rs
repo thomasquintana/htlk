@@ -33,6 +33,7 @@ impl Default for WorkingLimits {
 #[derive(Default)]
 pub(super) struct WorkingSet {
     budget: WorkingLimits,
+    pub initial: crate::store::runs::InitialInputs,
     pub sequence: i64,
     pub scopes_complete: bool,
     pub deadline_hint: Option<i64>,
@@ -112,6 +113,7 @@ impl WorkingSet {
     }
 
     pub fn committed(&mut self, sequence: i64, writes: Vec<RecordWrite>, limits: &Limits) {
+        self.initial = Default::default();
         if self.sequence.checked_add(1) != Some(sequence) {
             self.reset(0);
             return;

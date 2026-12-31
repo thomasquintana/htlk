@@ -137,8 +137,8 @@ struct PureDraft {
 tokio::task_local! { static PURE_DRAFT: std::cell::RefCell<PureDraft>; }
 
 impl PureDraft {
-    // Only retain values explicitly selected and authorized before the first
-    // private decision. A miss still forces publication before another read.
+    // In addition to the confirmed inline handoff, retain only values selected
+    // and authorized before the first private decision.
     fn retain_input(&mut self, value: &crate::artifact::AuthorizedValue, limits: &cbor::Limits) {
         if self.root.is_none() || !self.steps.is_empty() {
             return;
@@ -233,11 +233,12 @@ pub(super) fn selected(
     context: &HostContext,
     id: ArtifactId,
 ) -> Option<Result<crate::artifact::AuthorizedValue, RuntimeError>> {
-    if let Ok(Some((metadata, bytes))) =
-        PURE_DRAFT.try_with(|d| d.borrow().inputs.get(&id).cloned())
+    if let Ok(Some(metadata)) =
+        PURE_DRAFT.try_with(|d| d.borrow().inputs.get(&id).map(|(m, _)| m.clone()))
     {
         return Some(reader.authorize(context, &metadata).and_then(|()| {
-            let value = metadata.verify_value(&bytes, reader.limits())?;
+            let value = PURE_DRAFT
+                .with(|d| metadata.verify_value(&d.borrow().inputs[&id].1, reader.limits()))?;
             Ok(crate::artifact::AuthorizedValue { metadata, value })
         }));
     }

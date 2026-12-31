@@ -132,6 +132,12 @@ duplicates return the original run without delivering another lease. On a lost
 handoff, normal expiry and higher-fence recovery apply. Attached-only engines
 never reserve a slot on admission.
 
+The confirmed lease may carry already-encoded inline inputs from that start
+to the first private draft. Charge metadata, bytes and bookkeeping against at
+most half the draft budget. Drop the handoff on a changed sequence or fence.
+Check live authority before reuse, and authorize and verify each value only
+when selected. Aliases and cache misses retain the cold-read barrier.
+
 One exclusive Unix owner may pair its object directory with a segmented
 transaction log. A distinct `htlk.logged/0.1` HEAD selects a hash-linked
 prefix. Each serial has a four-byte big-endian descriptor length, a

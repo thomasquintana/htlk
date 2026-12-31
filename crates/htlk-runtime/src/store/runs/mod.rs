@@ -17,7 +17,15 @@ pub(crate) struct HostRequest {
 pub(crate) struct InitialLease {
     pub owner: String,
     pub duration: i64,
-    pub accepted: tokio::sync::oneshot::Sender<RunLease>,
+    pub input_budget: usize,
+    pub accepted: tokio::sync::oneshot::Sender<(RunLease, InitialInputs)>,
+}
+
+#[derive(Default)]
+pub(crate) struct InitialInputs {
+    pub values:
+        std::collections::BTreeMap<ArtifactId, (crate::artifact::ArtifactMetadata, Vec<u8>)>,
+    pub bytes: usize,
 }
 
 pub(crate) enum AdmissionTime {
