@@ -30,6 +30,17 @@ struct Local {
     state: Mutex<Option<State>>,
 }
 
+impl Drop for Local {
+    fn drop(&mut self) {
+        // Unix locks belong to the open file description. A duplicate held
+        // across fork/exec must not extend the final authority handle's lease.
+        let _ = self.directory.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 struct State {
     view: View,
