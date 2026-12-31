@@ -1,4 +1,5 @@
 use super::*;
+use htlk_executable::digest::Digest;
 #[cfg(unix)]
 mod restart;
 use crate::{
@@ -106,7 +107,7 @@ async fn forced_checkpoint_shares_one_position_and_cannot_change_on_duplicate_pu
     assert_eq!(newer.manifest().checkpoint, accepted.manifest().checkpoint);
 }
 
-async fn exclude_wakes(db: &SqliteStore, run: &crate::identity::RunId) {
+async fn exclude_wakes(db: &SqliteStore, run: &crate::identity::RunId) -> Option<Digest> {
     use crate::store::Acquisition;
     assert!(
         db.due_runs(1000, 1, None, vec![])
@@ -125,6 +126,7 @@ async fn exclude_wakes(db: &SqliteStore, run: &crate::identity::RunId) {
             Err(StoreError::Fenced)
         );
     }
+    db.suspended_manifest(run).await.unwrap()
 }
 
 #[tokio::test]
@@ -150,7 +152,7 @@ async fn suspended_runs_exclude_ordinary_wakes_and_transfer_exactly_one_fence() 
     let parked = storage.open(run.clone(), 1).await.unwrap();
     assert_eq!(parked.manifest().through, sequence + 1);
     check_boundary(&storage, &parked).await;
-    exclude_wakes(&target, run).await;
+    assert_eq!(exclude_wakes(&target, run).await, Some(token));
     let resume = |token, owner: &str| target.resume_run(run, token, owner.into(), 1000, 2000);
     assert_eq!(
         resume(parked.manifest().checkpoint.unwrap(), "copy").await,
@@ -213,6 +215,28 @@ async fn collection_reclaims_only_superseded_recovery_pages_and_keeps_full_histo
     check_boundary(&storage, &current).await;
     accept_reply(&rt, &actor, &lease, wait).await;
     assert_completed_reply(rt, actor, lease, wait).await;
+}
+
+#[tokio::test]
+async fn disabling_automatic_barriers_keeps_even_a_parked_run_journal_only() {
+    let storage = partition().with_checkpoint_policy(CheckpointPolicy {
+        interval: None,
+        on_park: false,
+        on_terminal: false,
+    });
+    let (rt, _, lease, _) = waiting(&storage).await;
+    let run = lease.run_id();
+    let active = storage.open(run.clone(), 128).await.unwrap();
+    assert!(active.manifest().checkpoint.is_none());
+    rt.store
+        .park_run(&lease, 1000, active.manifest().through, 1500, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let parked = storage.open(run.clone(), 128).await.unwrap();
+    assert!(parked.manifest().checkpoint.is_none());
+    assert_eq!(parked.state().eligible_at_ms(), 1500);
+    assert!(parked.state().header().owner.is_none());
 }
 
 #[tokio::test]

@@ -358,10 +358,6 @@ async fn expiry(
     ));
 }
 
-pub(super) async fn cross_run_artifact_contract(store: &Store) {
-    cross_run(store, None).await;
-}
-
 pub(super) async fn cross_run(store: &Store, storage: Option<&crate::storage::PortableStore>) {
     let admitted = graph(store, "cross.artifact").await;
     let producer = run(store, &admitted, "producer").await;
