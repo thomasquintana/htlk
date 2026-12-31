@@ -17,6 +17,9 @@ impl SqliteStore {
     ) -> Result<i64, StoreError> {
         let limits = self.config.limits.clone();
         let prepared = batch.prepare(lease, &limits)?;
+        if let Some(p) = self.partition()? {
+            return prepared.portable(self, p, lease).await;
+        }
         let lease = lease.clone();
         self.connection
             .write_run(lease.run_id().to_string(), move |db| {
@@ -74,6 +77,50 @@ impl PureBatch {
 }
 
 impl PreparedBatch {
+    async fn portable(
+        &self,
+        store: &Store,
+        p: &portable::Handle,
+        lease: &RunLease,
+    ) -> Result<i64, StoreError> {
+        let view = p.view(lease.run_id()).await?;
+        let now = store.coordinator_time(self.observed).await?;
+        let header = view.state().header();
+        check_authority(header, lease, now)?;
+        if header.sequence != self.sequence {
+            return Err(StoreError::Conflict);
+        }
+        if now >= self.deadline {
+            return Err(StoreError::Deadline(FailureCode::Timeout));
+        }
+        let entries = self.entries(header, now, &store.config.limits)?;
+        for blob in &self.blobs {
+            store.stage_artifact(blob).await?;
+        }
+        let window = crate::storage::PublicationWindow {
+            deadline_ms: Some(self.deadline),
+            processing: None,
+        };
+        p.append(view, entries, window).await
+    }
+
+    fn entries(
+        &self,
+        header: &RunHeader,
+        now: i64,
+        limits: &Limits,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        let mut sequence = self.sequence;
+        self.steps
+            .iter()
+            .map(|step| {
+                let entry = step.entry(header, sequence, now, limits)?;
+                sequence = entry.sequence;
+                Ok(entry)
+            })
+            .collect()
+    }
+
     fn apply(
         &self,
         tx: &rusqlite::Transaction<'_>,

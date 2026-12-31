@@ -29,6 +29,11 @@ impl Store {
     ) -> Result<RunLease, StoreError> {
         check_lease_times(now_ms, expires_at_ms)?;
         self.check_text(&owner)?;
+        if let Some(p) = self.partition()? {
+            return p
+                .acquire(run, owner, now_ms, expires_at_ms, acquisition)
+                .await;
+        }
         let limits = self.config.limits.clone();
         let run = run.clone();
         let request = Claim {
@@ -78,6 +83,11 @@ impl Store {
         now_ms: i64,
         renewal: Renewal,
     ) -> Result<(), StoreError> {
+        if let Some(p) = self.partition()? {
+            return p
+                .renew(lease, self.coordinator_time(now_ms).await?, renewal)
+                .await;
+        }
         let limits = self.config.limits.clone();
         let lease = lease.clone();
         self.connection.write_run(lease.run_id().to_string(), move |db| -> Result<(), StoreError> {

@@ -135,6 +135,18 @@ impl SqliteStore {
         observed: i64,
         cached_sequence: Option<i64>,
     ) -> Result<SchedulingPage, StoreError> {
+        if let Some(p) = self.partition()? {
+            let view = p.view(run).await?;
+            let header = view.state().header().clone();
+            let now = self.coordinator_time(observed).await?;
+            let scopes = if cached_sequence == Some(header.sequence) || header.status.is_terminal()
+            {
+                Vec::new()
+            } else {
+                p.page(&view, RecordFamily::Scope, None, self.config.max_page_size)?
+            };
+            return Ok(SchedulingPage { header, now, scopes });
+        }
         let run = run.clone();
         let config = self.config.clone();
         self.connection

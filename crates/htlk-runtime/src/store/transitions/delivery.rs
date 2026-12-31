@@ -28,6 +28,9 @@ impl SqliteStore {
         if after < 0 {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return p.storage.journal(run, after, through, page_size).await;
+        }
         let (run, limits) = (run.clone(), self.config.limits.clone());
         self.connection
             .read(move |db| {

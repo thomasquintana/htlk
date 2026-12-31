@@ -16,6 +16,9 @@ impl SqliteStore {
         run: &RunId,
         budget: usize,
     ) -> Result<Option<std::collections::BTreeSet<String>>, StoreError> {
+        if let Some(p) = self.partition()? {
+            return p.guards(run, budget).await;
+        }
         let run = run.clone();
         self.connection.read(move |db| {
             let mut stmt=db.prepare("SELECT record_id FROM records WHERE run_id=?1 AND family='guard' ORDER BY record_id")?;
@@ -47,6 +50,19 @@ impl SqliteStore {
                     .min(self.options.checkpoint_group_size)
         {
             return Err(StoreError::Invalid);
+        }
+        if let Some(p) = self.partition()? {
+            let view = p.view(run).await?;
+            let ids = ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+            return p.bounded(
+                ids.into_iter().filter_map(|id| {
+                    view.state().record(&RecordKey {
+                        family: RecordFamily::Invocation,
+                        id,
+                    })
+                }),
+                true,
+            );
         }
         let run = run.clone();
         let limits = self.config.limits.clone();
@@ -82,6 +98,15 @@ impl SqliteStore {
         &self,
         run: &RunId,
     ) -> Result<SecurityLabels, StoreError> {
+        if let Some(p) = self.partition()? {
+            let view = p.view(run).await?;
+            return view
+                .state()
+                .records()
+                .try_fold(SecurityLabels::default(), |labels, r| {
+                    protection(&r.payload, labels, &self.config.limits)
+                });
+        }
         let run = run.clone();
         let limits = self.config.limits.clone();
         self.connection
@@ -112,6 +137,24 @@ impl SqliteStore {
     ) -> Result<Vec<StoredRecord>, StoreError> {
         if fields.len() > 32 {
             return Err(StoreError::Invalid);
+        }
+        if let Some(p) = self.partition()? {
+            let view = p.view(run).await?;
+            let mut accounting = RecordAccounting::new(&self.config.limits)?;
+            return view
+                .state()
+                .records()
+                .filter(|r| r.key.family == family)
+                .map(|r| {
+                    let payload = projection(&r.payload, &r.key.id, fields, &mut accounting)?;
+                    Ok(StoredRecord {
+                        key: r.key.clone(),
+                        revision: r.revision,
+                        final_record: r.final_record,
+                        payload,
+                    })
+                })
+                .collect();
         }
         let fields = fields.to_vec();
         let run = run.clone();
@@ -196,6 +239,9 @@ impl SqliteStore {
     ) -> Result<Vec<StoredRecord>, StoreError> {
         if page_size == 0 || page_size > self.config.max_page_size {
             return Err(StoreError::Invalid);
+        }
+        if let Some(p) = self.partition()? {
+            return p.page(p.view(run).await?.as_ref(), family, after, page_size);
         }
         let (run, after, limits) = (
             run.clone(),
@@ -347,7 +393,7 @@ fn invocation(
 
 fn include_protection(
     row: &rusqlite::Row<'_>,
-    mut labels: SecurityLabels,
+    labels: SecurityLabels,
     limits: &Limits,
 ) -> Result<SecurityLabels, StoreError> {
     let value = cbor::decode(
@@ -355,6 +401,14 @@ fn include_protection(
         limits,
     )
     .map_err(StoreError::corrupt)?;
+    protection(&value, labels, limits)
+}
+
+fn protection(
+    value: &Value,
+    mut labels: SecurityLabels,
+    limits: &Limits,
+) -> Result<SecurityLabels, StoreError> {
     if let Value::Map(fields) = value {
         for name in ["influence_labels", "security_labels"] {
             if let Some(value) = fields.get(name) {
@@ -378,6 +432,16 @@ fn project(
 ) -> Result<StoredRecord, StoreError> {
     let id: String = row.get(0)?;
     let value = cbor::decode(blob(row)?, limits).map_err(StoreError::corrupt)?;
+    let payload = projection(&value, &id, fields, accounting)?;
+    stored(row, RecordKey { family, id }, payload)
+}
+
+fn projection(
+    value: &Value,
+    id: &str,
+    fields: &[&str],
+    accounting: &mut RecordAccounting<'_>,
+) -> Result<Value, StoreError> {
     let Value::Map(value) = value else {
         return Err(StoreError::Corrupt);
     };
@@ -390,8 +454,8 @@ fn project(
             .map(|(k, v)| (k.to_string(), v.clone())),
     )?);
     accounting
-        .text(&id, 1)
+        .text(id, 1)
         .and_then(|()| accounting.value(&payload, 1))
         .map_err(StoreError::invalid)?;
-    stored(row, RecordKey { family, id }, payload)
+    Ok(payload)
 }

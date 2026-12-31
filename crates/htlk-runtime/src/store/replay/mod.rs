@@ -21,6 +21,7 @@ pub(super) fn recorded_command_digest(
 /// Bounded journal reconstruction, with no database connection or dispatch
 /// capability. This is a verification/recovery aid, not compiler admission proof.
 /// Apply successive bounded pages rather than retaining the complete history.
+#[derive(Clone)]
 pub struct ReplayState {
     header: RunHeader,
     eligible_at_ms: i64,

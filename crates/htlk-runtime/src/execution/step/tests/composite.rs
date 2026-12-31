@@ -140,7 +140,16 @@ async fn nested(
 }
 
 #[actix::test]
+async fn portable_nested_guarded_loop_replays_across_index_pages() {
+    PARTITION.scope(partition, successful_iterations()).await;
+}
+
+#[actix::test]
 async fn loop_opens_distinct_iterations_and_publishes_only_the_last_carried_value() {
+    successful_iterations().await;
+}
+
+async fn successful_iterations() {
     for (seed, count) in [(true, 1), (false, 2)] {
         let (runtime, context, lease) = nested(seed, true, 2).await;
         let view = runtime.inspect_run(&context, lease.run_id()).await.unwrap();

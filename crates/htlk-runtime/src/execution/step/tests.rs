@@ -262,6 +262,15 @@ async fn start_scope(scope: Scope, max_value_bytes: u64) -> (Arc<Runtime>, HostC
     start_graph(scope, vec![], Value::Null, max_value_bytes).await
 }
 
+tokio::task_local! {
+    static PARTITION: fn()->crate::storage::PortableStore;
+}
+
+fn partition() -> crate::storage::PortableStore {
+    crate::storage::PortableStore::ephemeral("test", Arc::new(Clock(1000)), Limits::default())
+        .unwrap()
+}
+
 async fn start_graph(
     scope: Scope,
     children: Vec<Scope>,
@@ -271,12 +280,14 @@ async fn start_graph(
     let limits = Limits::default();
     let (registry, bytes) = test_graph(&limits, scope, children, max_value_bytes);
     // Single-record pages exercise the complete paginated observation boundary.
-    let store = SqliteStore::in_memory(StoreConfig {
+    let config = StoreConfig {
         max_page_size: 1,
         ..StoreConfig::default()
-    })
-    .await
-    .unwrap();
+    };
+    let store = match PARTITION.try_with(|open| open()) {
+        Ok(p) => SqliteStore::portable(p, config, Default::default()).unwrap(),
+        Err(_) => SqliteStore::in_memory(config).await.unwrap(),
+    };
     let runtime = Arc::new(
         Runtime::new(
             store,

@@ -44,6 +44,7 @@ pub struct PortableStore {
 
 /// A verified committed context, bound to its originating authority. Consumed
 /// during publication so a rejected speculative successor cannot be reused.
+#[derive(Clone)]
 pub struct RunView {
     store: PortableStore,
     head: Head,
@@ -52,6 +53,10 @@ pub struct RunView {
 }
 
 impl RunView {
+    pub(crate) fn head(&self) -> Head {
+        self.head
+    }
+
     /// Exact pinned history.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
@@ -178,6 +183,35 @@ impl PortableStore {
             &Value::Text(stream.run.to_string()),
             &self.limits,
         )
+    }
+
+    pub(crate) async fn current(&self, run: &RunId) -> Result<Head> {
+        let key = self.run_key(&self.stream(run.clone()))?;
+        self.authority.head(key).await?.ok_or(StoreError::Missing)
+    }
+
+    pub(crate) async fn journal(
+        &self,
+        run: &RunId,
+        after: i64,
+        through: i64,
+        size: usize,
+    ) -> Result<Vec<crate::store::JournalEntry>> {
+        let stream = self.stream(run.clone());
+        let manifest = self.load(&stream, self.current(run).await?).await?;
+        let through = through.min(manifest.through);
+        if after >= through {
+            return Ok(Vec::new());
+        }
+        let index = Index::new(&stream, &self.blobs, &self.limits, 64, 32)?;
+        let segment = index.journal_segment(manifest.index, after + 1).await?;
+        Ok(segment
+            .batches
+            .into_iter()
+            .flat_map(|b| b.entries)
+            .filter(|e| e.sequence > after && e.sequence <= through)
+            .take(size)
+            .collect())
     }
 
     async fn load(&self, stream: &Stream, head: Head) -> Result<Manifest> {

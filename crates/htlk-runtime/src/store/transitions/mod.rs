@@ -246,6 +246,9 @@ impl SqliteStore {
         let mut prepared = PreparedTransition::new(lease, transition, &limits)?;
         artifacts::prepare_blobs(&mut blobs, &limits)?;
         prepared.blobs = blobs;
+        if let Some(p) = self.partition()? {
+            return prepared.portable(self, p, lease, execution).await;
+        }
         let lease = lease.clone();
         self.connection
             .write_run(
@@ -275,6 +278,15 @@ impl SqliteStore {
     /// Returns missing record, invalid/corrupt stored representation or SQLite failure.
     pub async fn record(&self, run: &RunId, key: &RecordKey) -> Result<StoredRecord, StoreError> {
         self.check_text(&key.id)?;
+        if let Some(p) = self.partition()? {
+            return p
+                .view(run)
+                .await?
+                .state()
+                .record(key)
+                .cloned()
+                .ok_or(StoreError::Missing);
+        }
         let (run, key, limits) = (run.clone(), key.clone(), self.config.limits.clone());
         self.connection.read(move |db|->Result<StoredRecord,StoreError>{
             let (revision, final_record, payload) = db.query_row("SELECT revision,final,payload FROM records WHERE run_id=?1 AND family=?2 AND record_id=?3", params![run.as_str(),key.family.as_str(),key.id], |row| {
@@ -298,6 +310,8 @@ struct ExecutionCommit {
     sequence: Option<i64>,
     deadline: Option<std::time::Instant>,
 }
+
+mod portable_commit;
 
 pub(super) fn check_processing(deadline: Option<std::time::Instant>) -> Result<(), StoreError> {
     if deadline.is_some_and(|end| std::time::Instant::now() >= end) {

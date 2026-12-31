@@ -2,6 +2,8 @@
 //! thread or administrative connection.
 use super::{Connection, Store, StoreConfig, StoreError, StoreOptions, validate_config};
 use crate::storage::PortableStore;
+mod lease;
+mod resident;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -9,6 +11,7 @@ use std::sync::{
 
 pub(super) struct Handle {
     pub storage: PortableStore,
+    resident: std::sync::Mutex<std::collections::VecDeque<Arc<crate::storage::RunView>>>,
     closed: AtomicBool,
 }
 
@@ -37,6 +40,7 @@ impl Store {
         }
         let mut store = Self::from_connection(Connection::disabled(), config, options);
         store.portable = Some(Arc::new(Handle {
+            resident: Default::default(),
             storage,
             closed: AtomicBool::new(false),
         }));

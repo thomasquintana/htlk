@@ -187,6 +187,31 @@ impl<'a> Index<'a> {
         }
     }
 
+    pub(crate) async fn journal_segment(
+        &self,
+        root: Digest,
+        sequence: i64,
+    ) -> Result<super::Segment> {
+        let key = IndexKey::Journal(sequence).encode(self.limits)?;
+        let (leaf, _) = self.path(root, &key).await?;
+        let (last, object) = leaf
+            .slots
+            .into_iter()
+            .find(|(k, _)| k >= &key)
+            .ok_or(INVALID)?;
+        let data = self.blobs.get(object, None).await?;
+        let segment = super::Segment::parse(self.stream, &data, self.limits)?;
+        let end = segment
+            .batches
+            .last()
+            .and_then(|b| b.entries.last())
+            .ok_or(INVALID)?
+            .sequence;
+        require(IndexKey::Journal(end).encode(self.limits)? == last)?;
+        require(segment.batches[0].entries[0].sequence <= sequence)?;
+        Ok(segment)
+    }
+
     /// Find the exact target digest without reading its content.
     ///
     /// # Errors
