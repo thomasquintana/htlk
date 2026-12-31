@@ -3,7 +3,7 @@
 use super::Handle;
 use crate::{
     identity::RunId,
-    storage::{PublicationWindow, RunView, codec::Batch},
+    storage::{Barrier, PublicationWindow, RunView, codec::Batch},
     store::{JournalEntry, RecordFamily, StoreError, StoredRecord},
 };
 use htlk_executable::digest::Digest;
@@ -22,7 +22,7 @@ impl Handle {
         {
             return Ok(hit);
         }
-        let view = Arc::new(self.storage.open(run.clone(), 65536).await?);
+        let view = Arc::new(self.storage.open_at(run.clone(), head, 65536).await?);
         self.remember(view.clone());
         Ok(view)
     }
@@ -44,6 +44,19 @@ impl Handle {
         entries: Vec<JournalEntry>,
         window: PublicationWindow,
     ) -> Result<i64, StoreError> {
+        let head = self
+            .publish(view, entries, window, Barrier::Automatic)
+            .await?;
+        Ok(head.manifest().through)
+    }
+
+    pub(super) async fn publish(
+        &self,
+        view: Arc<RunView>,
+        entries: Vec<JournalEntry>,
+        window: PublicationWindow,
+        barrier: Barrier,
+    ) -> Result<Arc<RunView>, StoreError> {
         let mut nonce = [0; 32];
         getrandom::fill(&mut nonce).map_err(|_| StoreError::Closed)?;
         let batch = Batch {
@@ -53,10 +66,12 @@ impl Handle {
         if let Ok(mut cache) = self.resident.lock() {
             cache.retain(|old| !Arc::ptr_eq(old, &view));
         }
-        let (accepted, _) = Arc::unwrap_or_clone(view).append(batch, window).await?;
-        let through = accepted.manifest().through;
-        self.remember(Arc::new(accepted));
-        Ok(through)
+        let (accepted, _) = Arc::unwrap_or_clone(view)
+            .commit(batch, window, barrier)
+            .await?;
+        let accepted = Arc::new(accepted);
+        self.remember(accepted.clone());
+        Ok(accepted)
     }
 
     pub async fn guards(

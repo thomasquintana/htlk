@@ -104,6 +104,78 @@ async fn forced_checkpoint_shares_one_position_and_cannot_change_on_duplicate_pu
     assert_eq!(newer.manifest().checkpoint, accepted.manifest().checkpoint);
 }
 
+async fn exclude_wakes(db: &SqliteStore, run: &crate::identity::RunId) {
+    use crate::store::Acquisition;
+    assert!(
+        db.due_runs(1000, 1, None, vec![])
+            .await
+            .unwrap()
+            .runs
+            .is_empty()
+    );
+    for mode in [
+        Acquisition::Authority,
+        Acquisition::Due,
+        Acquisition::Parked,
+    ] {
+        assert_eq!(
+            db.acquire_inner(run, "wake".into(), 1000, 2000, mode).await,
+            Err(StoreError::Fenced)
+        );
+    }
+}
+
+#[tokio::test]
+async fn suspended_runs_exclude_ordinary_wakes_and_transfer_exactly_one_fence() {
+    let storage = partition().with_checkpoint_policy(CheckpointPolicy {
+        on_park: false,
+        ..Default::default()
+    });
+    let (rt, actor, lease, wait) = waiting(&storage).await;
+    let run = lease.run_id();
+    let db = &rt.store;
+    let before = storage.open(run.clone(), 128).await.unwrap();
+    let sequence = before.manifest().through;
+    assert_eq!(
+        db.suspend_run(&lease, sequence - 1, 1000).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(db.suspended_manifest(run).await.unwrap(), None);
+    let token = db.suspend_run(&lease, sequence, 1000).await.unwrap();
+    let target =
+        SqliteStore::portable(storage.clone(), Default::default(), Default::default()).unwrap();
+    assert_eq!(target.suspended_manifest(run).await.unwrap(), Some(token));
+    let parked = storage.open(run.clone(), 1).await.unwrap();
+    assert_eq!(parked.manifest().through, sequence + 1);
+    check_boundary(&storage, &parked).await;
+    exclude_wakes(&target, run).await;
+    let resume = |token, owner: &str| target.resume_run(run, token, owner.into(), 1000, 2000);
+    assert_eq!(
+        resume(parked.manifest().checkpoint.unwrap(), "copy").await,
+        Err(StoreError::Fenced)
+    );
+    let (a, b) = tokio::join!(
+        resume(token, "a"),
+        db.resume_run(run, token, "b".into(), 1000, 2000)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let new = a.or(b).unwrap();
+    assert_eq!(new.fence(), lease.fence() + 1);
+    assert_eq!(resume(token, "again").await, Err(StoreError::Fenced));
+    assert_eq!(db.suspended_manifest(run).await.unwrap(), None);
+    assert_eq!(db.renew(&lease, 1000, 11000).await, Err(StoreError::Fenced));
+    let after = storage.open(run.clone(), 2).await.unwrap();
+    assert!(before.state().records().eq(after.state().records()));
+    assert!(before.state().commands().eq(after.state().commands()));
+    assert_eq!(
+        before.state().start_receipt(),
+        after.state().start_receipt()
+    );
+    recovery::validate(&rt, &new).await.unwrap();
+    accept_reply(&rt, &actor, &new, wait).await;
+    assert_completed_reply(rt, actor, new, wait).await;
+}
+
 #[tokio::test]
 async fn automatic_barriers_bound_replay_on_interval_park_and_completion() {
     let storage = partition().with_checkpoint_policy(CheckpointPolicy {

@@ -77,3 +77,11 @@ Transport handles, sockets, task state in memory, credentials, function pointers
 cached grants and scheduling queues are never checkpoint fields. Suspension
 requires confirmed publication and an explicit fenced handoff before resuming
 elsewhere. A copied checkpoint cannot establish that the source has stopped.
+
+For an explicit handoff, atomically publish an `ownership_parked` event with
+eligibility `9223372036854775807`, a checkpoint through that event, and a
+binding from `["htlk.suspension/0.1", run-key-digest, generation]` to its
+manifest digest. An ordinary park at the same time has no such binding.
+While bound, reject ordinary discovery and early command wakes. Resume only
+by comparing the exact suspended manifest at the same authority and acquiring
+a new fence. Never transfer a live lease, reset usage or extend graph deadlines.

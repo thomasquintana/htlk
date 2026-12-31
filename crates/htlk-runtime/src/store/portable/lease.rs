@@ -1,11 +1,15 @@
 //! Lease changes use the same committed prefix and fenced publication as decisions.
-use super::{Handle, StoreError};
+use super::{Handle, Store, StoreError};
 use crate::{
     identity::RunId,
-    storage::{PublicationWindow, RunView},
-    store::{Acquisition, JournalEntry, JournalEvent, Renewal, RunLease, check_authority},
+    storage::{Barrier, PublicationWindow, RunView},
+    store::{
+        Acquisition, JournalEntry, JournalEvent, Renewal, RunLease, check_authority,
+        check_lease_times,
+    },
 };
 use htlk_executable::cbor::Value;
+use htlk_executable::digest::Digest;
 use std::sync::Arc;
 
 impl Handle {
@@ -30,7 +34,8 @@ impl Handle {
         if mode == Acquisition::Due && view.state().eligible_at_ms() > now {
             return Err(StoreError::Fenced);
         }
-        self.claim(view, owner, now, expiry).await
+        self.claim(view, owner, now, expiry, Barrier::Automatic)
+            .await
     }
 
     async fn claim(
@@ -39,6 +44,7 @@ impl Handle {
         owner: String,
         now: i64,
         expiry: i64,
+        barrier: Barrier,
     ) -> Result<RunLease, StoreError> {
         let h = view.state().header();
         if h.expires_at_ms.is_some_and(|old| old > now) {
@@ -52,7 +58,8 @@ impl Handle {
             owner,
             fence: h.fence.checked_add(1).ok_or(StoreError::Invalid)?,
         };
-        self.lease_event(view, &lease, JournalEvent::OwnershipAcquired, now, expiry)
+        let entry = ownership(&view, &lease, JournalEvent::OwnershipAcquired, now, expiry)?;
+        self.publish(view, vec![entry], Default::default(), barrier)
             .await?;
         Ok(lease)
     }
@@ -90,26 +97,103 @@ impl Handle {
         now: i64,
         until: i64,
     ) -> Result<i64, StoreError> {
-        let entry = JournalEntry {
-            run_id: lease.run_id.clone(),
-            sequence: view
-                .manifest()
-                .through
-                .checked_add(1)
-                .ok_or(StoreError::Invalid)?,
-            event,
-            record_version: "0.1",
-            actor: lease.owner.clone(),
-            timestamp_ms: now,
-            causation: "ownership".into(),
-            command_id: None,
-            payload: Value::Array(vec![
-                Value::Text(lease.owner.clone()),
-                Value::Integer(lease.fence),
-                Value::Integer(until),
-            ]),
-        };
+        let entry = ownership(&view, lease, event, now, until)?;
         self.append(view, vec![entry], PublicationWindow::default())
+            .await
+    }
+}
+
+fn ownership(
+    view: &RunView,
+    lease: &RunLease,
+    event: JournalEvent,
+    now: i64,
+    until: i64,
+) -> Result<JournalEntry, StoreError> {
+    Ok(JournalEntry {
+        run_id: lease.run_id.clone(),
+        sequence: view
+            .manifest()
+            .through
+            .checked_add(1)
+            .ok_or(StoreError::Invalid)?,
+        event,
+        record_version: "0.1",
+        actor: lease.owner.clone(),
+        timestamp_ms: now,
+        causation: "ownership".into(),
+        command_id: None,
+        payload: Value::Array(vec![
+            Value::Text(lease.owner.clone()),
+            Value::Integer(lease.fence),
+            Value::Integer(until),
+        ]),
+    })
+}
+
+impl Store {
+    /// Checkpoint and release an exact committed run for a trusted coordinator
+    /// handoff. Stop local work first. Transfer the returned manifest digest and
+    /// run ID, never the lease. The destination must use the same authority.
+    ///
+    /// # Errors
+    /// Unsupported store, changed sequence, terminal state, expired lease, or
+    /// unconfirmed publication. Reconcile with [`Self::suspended_manifest`].
+    pub async fn suspend_run(
+        &self,
+        lease: &RunLease,
+        sequence: i64,
+        observed: i64,
+    ) -> Result<Digest, StoreError> {
+        let p = self.partition()?.ok_or(StoreError::Invalid)?;
+        let view = p.view(lease.run_id()).await?;
+        let h = view.state().header();
+        let now = p
+            .storage
+            .authority()
+            .now(observed)
+            .await?
+            .max(h.last_time_ms);
+        check_authority(h, lease, now)?;
+        if h.status.is_terminal() || h.sequence != sequence {
+            return Err(StoreError::Conflict);
+        }
+        let entry = ownership(&view, lease, JournalEvent::OwnershipParked, now, i64::MAX)?;
+        let accepted = p
+            .publish(view, vec![entry], Default::default(), Barrier::Suspend)
+            .await?;
+        Ok(accepted.head().object)
+    }
+
+    /// Find the current suspended boundary, including after a lost acknowledgment.
+    ///
+    /// # Errors
+    /// Not portable, unavailable authority, missing or damaged run.
+    pub async fn suspended_manifest(&self, run: &RunId) -> Result<Option<Digest>, StoreError> {
+        let p = self.partition()?.ok_or(StoreError::Invalid)?;
+        p.view(run).await?.suspension().await
+    }
+
+    /// Claim an exact suspended manifest under a new fence. The manifest digest
+    /// is a comparison value, not a grant. Ordinary runtime recovery and current
+    /// policy checks still precede execution. Existing deadlines are absolute.
+    ///
+    /// # Errors
+    /// Unsupported store, stale handoff, invalid lease, damaged history or race.
+    pub async fn resume_run(
+        &self,
+        run: &RunId,
+        manifest: Digest,
+        owner: String,
+        observed: i64,
+        expiry: i64,
+    ) -> Result<RunLease, StoreError> {
+        self.check_text(&owner)?;
+        let p = self.partition()?.ok_or(StoreError::Invalid)?;
+        let now = p.storage.authority().now(observed).await?;
+        check_lease_times(now, expiry)?;
+        let view = Arc::new(p.storage.suspended_view(run, manifest).await?);
+        p.claim(view, owner, now, expiry, Barrier::Resume(manifest))
             .await
     }
 }

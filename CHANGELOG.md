@@ -36,6 +36,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   the same fenced operation as the batch they cover.
 - Check checkpoint boundaries and historical dependencies against committed
   indexes before lease acquisition. Reconcile ambiguous publications by receipt.
+- Suspend portable runs at an exact committed sequence and resume by manifest
+  under a new fence, excluding ordinary scheduler and host-command wakes.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.

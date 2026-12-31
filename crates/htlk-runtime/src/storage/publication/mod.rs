@@ -18,6 +18,8 @@ use std::{collections::BTreeMap, time::Instant};
 
 mod checkpoint;
 pub use checkpoint::CheckpointPolicy;
+mod handoff;
+pub(crate) use handoff::Barrier;
 mod late;
 mod references;
 mod registration;
@@ -112,7 +114,7 @@ impl RunView {
     /// # Errors
     /// Invalid revisions, fences, deadlines, references or uncertain durability.
     pub async fn append(self, batch: Batch, window: PublicationWindow) -> Result<(Self, Receipt)> {
-        self.commit(batch, window, false).await
+        self.commit(batch, window, Barrier::Automatic).await
     }
 
     /// Require a checkpoint at the end of this batch, in the very same publication.
@@ -124,15 +126,16 @@ impl RunView {
         batch: Batch,
         window: PublicationWindow,
     ) -> Result<(Self, Receipt)> {
-        self.commit(batch, window, true).await
+        self.commit(batch, window, Barrier::Checkpoint).await
     }
 
-    async fn commit(
+    pub(crate) async fn commit(
         self,
         batch: Batch,
         window: PublicationWindow,
-        force: bool,
+        barrier: Barrier,
     ) -> Result<(Self, Receipt)> {
+        self.check_handoff(barrier).await?;
         let stream = self.manifest.stream.clone();
         self.store
             .publish(
@@ -140,7 +143,7 @@ impl RunView {
                 Some((self.head, self.manifest, self.state)),
                 batch,
                 window,
-                force,
+                barrier,
             )
             .await
     }
@@ -219,7 +222,7 @@ impl PortableStore {
         batch: Batch,
         window: PublicationWindow,
     ) -> Result<(RunView, Receipt)> {
-        self.publish(self.stream(run), None, batch, window, false)
+        self.publish(self.stream(run), None, batch, window, Barrier::Automatic)
             .await
     }
 
@@ -229,9 +232,17 @@ impl PortableStore {
     /// # Errors
     /// Missing or incompatible history, damaged state or resource limits.
     pub async fn open(&self, run: RunId, max_segments: usize) -> Result<RunView> {
+        let head = self.current(&run).await?;
+        self.open_at(run, head, max_segments).await
+    }
+
+    pub(crate) async fn open_at(
+        &self,
+        run: RunId,
+        head: Head,
+        max_segments: usize,
+    ) -> Result<RunView> {
         let stream = self.stream(run);
-        let key = self.run_key(&stream)?;
-        let head = self.authority.head(key).await?.ok_or(StoreError::Missing)?;
         let manifest = self.load(&stream, head).await?;
         let state = self.restore(&manifest, max_segments).await?;
         validation::verify_owner(head, &state)?;
@@ -307,10 +318,13 @@ impl PortableStore {
         base: Option<(Head, Manifest, ReplayState)>,
         batch: Batch,
         window: PublicationWindow,
-        force: bool,
+        barrier: Barrier,
     ) -> Result<(RunView, Receipt)> {
         let mut prepared = self.prepare(stream, base, batch, window).await?;
-        let object = prepared.seal(self, None, force).await?;
+        let object = prepared.seal(self, None, barrier.force()).await?;
+        if matches!(barrier, Barrier::Suspend) {
+            prepared.suspend(self, object)?;
+        }
         prepared.accept(self, object).await
     }
 

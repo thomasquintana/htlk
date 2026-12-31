@@ -8,6 +8,7 @@ pub mod authority;
 pub mod cache;
 pub mod codec;
 mod publication;
+pub(crate) use publication::Barrier;
 pub use publication::{CheckpointPolicy, PortableStore, PublicationWindow, RunView};
 
 #[cfg(unix)]
