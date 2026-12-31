@@ -16,6 +16,7 @@
 use super::transitions::{decode_stored, text};
 use super::*;
 use htlk_executable::record_accounting::RecordAccounting;
+mod historical;
 mod pages;
 mod projection;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -87,6 +88,17 @@ pub struct InspectionRunFilter {
 }
 
 impl InspectionRunFilter {
+    fn validate(&self, after: i64) -> Result<(), StoreError> {
+        if after < 0
+            || self.since_ms.is_some_and(|n| n < 0)
+            || self.until_ms.is_some_and(|n| n < 0)
+            || matches!((self.since_ms,self.until_ms),(Some(a),Some(b)) if a>b)
+        {
+            return Err(StoreError::Invalid);
+        }
+        Ok(())
+    }
+
     fn matches(&self, header: &RunHeader) -> bool {
         self.run_id.as_ref().is_none_or(|id| id == &header.run_id)
             && self.status.is_none_or(|status| status == header.status)
@@ -233,6 +245,12 @@ impl Store {
         run: &RunId,
         at: Option<&StorePosition>,
     ) -> Result<InspectionSnapshot, StoreError> {
+        if let Some(p) = self.partition()? {
+            let position = self.pin(at).await?;
+            let row = p.storage.at_position(run, position.number()).await?;
+            let (header, _) = p.storage.inspect_boundary(row).await?;
+            return Ok(InspectionSnapshot { position, header });
+        }
         let (run, at, limits) = (run.clone(), at.cloned(), self.config.limits.clone());
         self.connection
             .read(move |db| {
@@ -258,12 +276,10 @@ impl Store {
         page_size: usize,
     ) -> Result<InspectionRunPage, StoreError> {
         let count = self.page_size(page_size)?;
-        if after < 0
-            || filter.since_ms.is_some_and(|n| n < 0)
-            || filter.until_ms.is_some_and(|n| n < 0)
-            || matches!((filter.since_ms,filter.until_ms),(Some(a),Some(b)) if a>b)
-        {
-            return Err(StoreError::Invalid);
+        filter.validate(after)?;
+        if let Some(p) = self.partition()? {
+            return historical::runs(&p.storage, self.pin(at).await?, filter, after, page_size)
+                .await;
         }
         let (at, limits) = (at.cloned(), self.config.limits.clone());
         self.connection.read(move |db| {
@@ -407,6 +423,10 @@ impl Store {
         let count = self.page_size(page_size)?;
         if after < 0 {
             return Err(StoreError::Invalid);
+        }
+        if let Some(p) = self.partition()? {
+            return historical::changes(&p.storage, self.pin(through).await?, after, page_size)
+                .await;
         }
         let (through, limits) = (through.cloned(), self.config.limits.clone());
         self.connection.read(move |db| {

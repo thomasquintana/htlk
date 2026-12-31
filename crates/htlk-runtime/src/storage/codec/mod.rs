@@ -2,7 +2,7 @@
 use crate::{identity::RunId, store::StoreError};
 use htlk_executable::{cbor::Value, digest::Digest};
 
-mod checkpoint;
+pub(super) mod checkpoint;
 pub use checkpoint::{Checkpoint, Dependencies, Snapshot};
 mod index;
 mod legacy;

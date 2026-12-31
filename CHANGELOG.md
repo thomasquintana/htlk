@@ -50,6 +50,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   consumer offsets and rebuilds from an empty catalog.
 - Index immutable run pointers by committed position, creation order and
   publication order for historical inspection on both authorities.
+- Inspect portable run headers and independent change feeds at exact committed
+  positions without opening execution payloads or the reporting catalog.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.

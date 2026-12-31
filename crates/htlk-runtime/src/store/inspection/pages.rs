@@ -108,22 +108,7 @@ fn change(
     let run = text(row, 2, limits)?;
     let key = change_key(row, limits)?;
     let (cursor, number, sequence) = ordinals(row)?;
-    let value = Value::Array(vec![
-        Value::Integer(cursor),
-        Value::Integer(number),
-        Value::Text(run.clone()),
-        key.as_ref().map_or(Value::Null, |k| {
-            Value::Array(vec![
-                Value::Text(k.family.as_str().into()),
-                Value::Text(k.id.clone()),
-            ])
-        }),
-        Value::Integer(sequence),
-    ]);
-    if !budget.add(&value)? {
-        return Ok(None);
-    }
-    Ok(Some(InspectionChange {
+    let item = InspectionChange {
         cursor,
         position: StorePosition {
             namespace: pin.namespace.clone(),
@@ -132,7 +117,8 @@ fn change(
         run_id: RunId::new(run, limits).map_err(StoreError::corrupt)?,
         key,
         sequence,
-    }))
+    };
+    Ok(budget.add(&item.value())?.then_some(item))
 }
 
 fn change_key(row: &Row<'_>, limits: &Limits) -> Result<Option<RecordKey>, StoreError> {

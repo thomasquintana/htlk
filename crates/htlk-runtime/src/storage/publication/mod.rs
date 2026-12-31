@@ -19,6 +19,7 @@ use std::{collections::BTreeMap, time::Instant};
 mod checkpoint;
 pub use checkpoint::CheckpointPolicy;
 mod handoff;
+mod inspection;
 pub(crate) use handoff::Barrier;
 mod late;
 mod references;
@@ -433,7 +434,7 @@ impl Prepared {
                 .insert(Some(root), IndexKey::Origin(fp), origin)
                 .await?;
         }
-        self.manifest.index = root;
+        self.manifest.index = self.index_inspection(store, &index, root, segment).await?;
         Ok(())
     }
 

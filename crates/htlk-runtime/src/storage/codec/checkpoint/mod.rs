@@ -195,7 +195,7 @@ fn check_link(result: &Snapshot, chain: &Chain, through: &Value, ordinal: &Value
     )
 }
 
-fn encode_header(state: &ReplayState) -> Value {
+pub(in crate::storage) fn encode_header(state: &ReplayState) -> Value {
     let header = state.header();
     Array(vec![
         reference(Some(header.fingerprint)),
@@ -209,7 +209,11 @@ fn encode_header(state: &ReplayState) -> Value {
     ])
 }
 
-fn decode_header(stream: &Stream, sequence: i64, value: &Value) -> Result<ReplayState> {
+pub(in crate::storage) fn decode_header(
+    stream: &Stream,
+    sequence: i64,
+    value: &Value,
+) -> Result<ReplayState> {
     let [
         graph,
         Value::Text(root),
