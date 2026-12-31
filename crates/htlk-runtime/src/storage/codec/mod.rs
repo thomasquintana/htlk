@@ -10,6 +10,7 @@ pub use legacy::export_journal;
 mod journal;
 mod manifest;
 pub use index::{Index, IndexKey};
+pub(crate) use journal::kind;
 pub use journal::{Batch, Segment};
 pub use manifest::Manifest;
 

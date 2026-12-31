@@ -308,6 +308,10 @@ impl Store {
         if after < 0 {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            let manifest = self.pinned_manifest(&p.storage, snapshot).await?;
+            return historical::records(&p.storage, &manifest, family, after, page_size).await;
+        }
         let (snapshot, limits) = (snapshot.clone(), self.config.limits.clone());
         self.connection.read(move |db| {
             checked_position(db,Some(&snapshot.position))?;
@@ -330,6 +334,10 @@ impl Store {
         key: &RecordKey,
     ) -> Result<StoredRecord, StoreError> {
         self.check_text(&key.id)?;
+        if let Some(p) = self.partition()? {
+            let manifest = self.pinned_manifest(&p.storage, snapshot).await?;
+            return p.storage.selected_record(&manifest, key).await;
+        }
         let (snapshot, key, limits) = (snapshot.clone(), key.clone(), self.config.limits.clone());
         self.connection.read(move |db| {
             checked_position(db,Some(&snapshot.position))?;
@@ -349,6 +357,14 @@ impl Store {
         after: i64,
         page_size: usize,
     ) -> Result<Vec<JournalEntry>, StoreError> {
+        if let Some(p) = self.partition()? {
+            self.page_size(page_size)?;
+            if after < 0 {
+                return Err(StoreError::Invalid);
+            }
+            let manifest = self.pinned_manifest(&p.storage, snapshot).await?;
+            return historical::journal(&p.storage, &manifest, after, page_size).await;
+        }
         // Verify namespace before the shared bounded journal reader.
         let pin = snapshot.position.clone();
         self.connection

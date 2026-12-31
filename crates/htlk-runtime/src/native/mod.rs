@@ -326,6 +326,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../storage/publication/checkpoint/restore.rs"),
     include_bytes!("../storage/publication/handoff.rs"),
     include_bytes!("../storage/publication/inspection.rs"),
+    include_bytes!("../storage/publication/inspection/records.rs"),
     include_bytes!("../storage/publication/late.rs"),
     include_bytes!("../storage/publication/validation.rs"),
     include_bytes!("../storage/publication/references.rs"),

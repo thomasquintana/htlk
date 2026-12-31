@@ -25,17 +25,9 @@ impl Prepared {
         root: Digest,
         segment: &Segment,
     ) -> Result<Digest> {
-        let mut seen = BTreeSet::new();
-        let mut keys = Vec::new();
-        for entry in &segment.batches[0].entries {
-            for write in validation::writes(entry)? {
-                let (key, _, _) = validation::record(write)?;
-                if seen.insert(key.clone()) {
-                    keys.push(Array(vec![text(key.family.as_str()), text(&key.id)]));
-                }
-            }
-        }
-        require(keys.len() < 1 << 24)?;
+        let changed = changed_keys(segment)?;
+        let root = self.index_records(store, index, root, &changed).await?;
+        let keys = changed.iter().map(|(key, _)| identity(key)).collect();
         let data = Array(vec![
             text("htlk.inspection/0.1"),
             text(&segment.stream.namespace),
@@ -50,6 +42,27 @@ impl Prepared {
             .await
     }
 }
+
+fn changed_keys(segment: &Segment) -> Result<Vec<(RecordKey, bool)>> {
+    let mut seen = BTreeSet::new();
+    let mut keys = Vec::new();
+    for entry in &segment.batches[0].entries {
+        for write in validation::writes(entry)? {
+            let (key, revision, _) = validation::record(write)?;
+            if seen.insert(key.clone()) {
+                keys.push((key, revision == 1));
+            }
+        }
+    }
+    require(keys.len() < 1 << 24)?;
+    Ok(keys)
+}
+
+fn identity(key: &RecordKey) -> Value {
+    Array(vec![text(key.family.as_str()), text(&key.id)])
+}
+
+mod records;
 
 impl PortableStore {
     pub(crate) async fn at_position(&self, run: &RunId, position: i64) -> Result<Boundary> {

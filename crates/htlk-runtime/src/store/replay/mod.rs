@@ -141,7 +141,7 @@ impl ReplayState {
     }
 
     /// Current records in authoritative family and ID order.
-    pub fn records(&self) -> impl Iterator<Item = &StoredRecord> {
+    pub fn records(&self) -> impl ExactSizeIterator<Item = &StoredRecord> {
         self.records.values().map(|(record, _)| record)
     }
 

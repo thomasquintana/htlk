@@ -2,6 +2,86 @@ use super::*;
 use crate::store::InspectionRunFilter;
 
 #[tokio::test]
+async fn historical_records_and_journal_are_isolated_from_later_publications() {
+    let store = partition(&["record"]).await;
+    let run = seed("record").run_id;
+    let lease = store.acquire(&run, "owner".into(), 7, 100).await.unwrap();
+    let initial = write("z", None, false, 4);
+    let key = initial.key.clone();
+    store
+        .commit(&lease, transition("first", vec![initial], 7))
+        .await
+        .unwrap();
+    let old = store.open_inspection_snapshot(&run, None).await.unwrap();
+    let writes = vec![write("a", None, true, 5), write("z", Some(1), true, 6)];
+    store
+        .commit(&lease, transition("second", writes, 7))
+        .await
+        .unwrap();
+    let latest = store.open_inspection_snapshot(&run, None).await.unwrap();
+    let family = RecordFamily::Observation;
+    let first = store
+        .inspection_record_page(&latest, family, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(first[0].record.key, key);
+    assert_eq!(first[0].record.payload, Value::Integer(6));
+    let cursor = first[0].cursor;
+    let tail = store
+        .inspection_record_page(&latest, family, cursor, 5)
+        .await
+        .unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].record.key.id, "a");
+    assert_eq!(
+        store.inspection_record(&old, &tail[0].record.key).await,
+        Err(StoreError::Missing)
+    );
+    assert!(
+        store
+            .inspection_record_page(&old, family, cursor, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .inspection_record_page(&latest, family, i64::MAX, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let storage = &store.partition().unwrap().unwrap().storage;
+    let view = storage.open(run, 8).await.unwrap();
+    storage
+        .blobs()
+        .remove(view.manifest().segment)
+        .await
+        .unwrap();
+    check_replay(&store, &old, &key).await;
+    assert!(store.inspection_journal(&latest, 3, 1).await.is_err());
+    assert_eq!(
+        store.inspection_record(&latest, &key).await.unwrap(),
+        first[0].record
+    );
+}
+
+async fn check_replay(store: &Store, old: &InspectionSnapshot, key: &RecordKey) {
+    let entries = store.inspection_journal(old, 0, 100).await.unwrap();
+    assert_eq!(entries.len(), 3);
+    let limits = Limits::default();
+    let mut state = ReplayState::begin(&entries[0], &limits).unwrap();
+    for entry in &entries[1..] {
+        state.apply(entry, &limits).unwrap();
+    }
+    assert_eq!(state.header(), old.header());
+    assert_eq!(
+        state.record(key).unwrap(),
+        &store.inspection_record(old, key).await.unwrap()
+    );
+}
+
+#[tokio::test]
 async fn frozen_headers_creation_order_and_independent_changes() {
     let store = partition(&["early", "later"]).await;
     let run = seed("early").run_id;

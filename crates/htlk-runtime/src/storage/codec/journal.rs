@@ -218,7 +218,7 @@ fn decode_entry(stream: &Stream, value: &Value, limits: &Limits) -> Result<Journ
     })
 }
 
-fn kind(event: JournalEvent) -> &'static str {
+pub(crate) fn kind(event: JournalEvent) -> &'static str {
     match event {
         JournalEvent::RunCreated => "run_created",
         JournalEvent::RunInitialized => "run_initialized",
