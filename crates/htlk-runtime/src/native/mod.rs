@@ -290,6 +290,8 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../storage/cache/disk.rs"),
     include_bytes!("../storage/cache/downloads.rs"),
     include_bytes!("../storage/cache/resolver.rs"),
+    include_bytes!("../storage/authority/mod.rs"),
+    include_bytes!("../storage/authority/decision.rs"),
     b"aws-sdk-s3=1.168.0",
     b"rusqlite=0.43.0;features=bundled,cache,fallible_uint",
     b"postgres=0.19.14;tokio-postgres=0.7.18;postgres-native-tls=0.5.3;native-tls=0.2.18",

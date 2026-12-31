@@ -1,0 +1,121 @@
+//! Pure arbitration over the locked read set and a trusted time observation.
+use super::{
+    Change, CoordinatorClock, Domain, Head, Key, Lease, Ownership, Publication, Receipt, Request,
+    Result, StoreError, View,
+};
+use std::{collections::BTreeMap, time::Instant};
+
+pub(super) struct Commit {
+    pub receipt: Receipt,
+    pub heads: BTreeMap<Key, Head>,
+}
+
+pub(super) fn reconcile(receipt: Option<Receipt>, request: Request) -> Result<Option<Receipt>> {
+    if receipt.is_some_and(|r| r.request != request) {
+        return Err(StoreError::IdempotencyConflict);
+    }
+    Ok(receipt)
+}
+
+pub(super) fn prepare(
+    view: &View,
+    proposal: &Publication,
+    clock: &dyn CoordinatorClock,
+) -> Result<Commit> {
+    let request = proposal.request;
+    if let Some(receipt) = reconcile(view.receipts.get(&request.id).copied(), request)? {
+        return Ok(Commit {
+            receipt,
+            heads: BTreeMap::new(),
+        });
+    }
+    let time_ms = checked_time(view, proposal, clock)?;
+    let mut heads = BTreeMap::new();
+    for (key, change) in &proposal.changes {
+        if view.heads.get(key) != change.expected.as_ref() {
+            return Err(StoreError::Conflict);
+        }
+        heads.insert(*key, next(change, time_ms)?);
+    }
+    let serial = increment(view.clock.serial)?;
+    let position = if heads.keys().any(|key| key.domain == Domain::Run) {
+        increment(view.clock.position)?
+    } else {
+        view.clock.position
+    };
+    Ok(Commit {
+        receipt: Receipt {
+            request,
+            serial,
+            position,
+            time_ms,
+        },
+        heads,
+    })
+}
+
+fn increment(n: i64) -> Result<i64> {
+    n.checked_add(1).ok_or(StoreError::Invalid)
+}
+
+fn checked_time(view: &View, proposal: &Publication, clock: &dyn CoordinatorClock) -> Result<i64> {
+    let observed = clock.now_ms().map_err(|_| StoreError::Closed)?;
+    let now = observed.max(view.clock.time_ms);
+    if observed < 0 || proposal.observed_ms > now {
+        return Err(StoreError::Invalid);
+    }
+    if proposal.deadline_ms.is_some_and(|deadline| now >= deadline)
+        || proposal
+            .processing
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return Err(StoreError::Fenced);
+    }
+    Ok(now)
+}
+
+fn held(head: &Head, lease: Lease, now: i64) -> Result<()> {
+    if head.owner != Some(lease.owner) || head.fence != lease.fence || now >= head.eligible_ms {
+        return Err(StoreError::Fenced);
+    }
+    Ok(())
+}
+
+fn next(change: &Change, now: i64) -> Result<Head> {
+    let mut head = change.expected.unwrap_or(Head {
+        generation: 0,
+        object: change.object,
+        fence: 0,
+        owner: None,
+        eligible_ms: 0,
+    });
+    head.generation = increment(head.generation)?;
+    head.object = change.object;
+    match change.ownership {
+        Ownership::Unowned if head.owner.is_none() => {},
+        Ownership::Acquire { owner, until_ms } if now >= head.eligible_ms && until_ms > now => {
+            head.fence = increment(head.fence)?;
+            head.owner = Some(owner);
+            head.eligible_ms = until_ms;
+        },
+        ownership => update_lease(&mut head, ownership, now)?,
+    }
+    Ok(head)
+}
+
+fn update_lease(head: &mut Head, ownership: Ownership, now: i64) -> Result<()> {
+    match ownership {
+        Ownership::Held(lease) => held(head, lease, now)?,
+        Ownership::Park(lease, wake) if wake >= now => {
+            held(head, lease, now)?;
+            head.owner = None;
+            head.eligible_ms = wake;
+        },
+        Ownership::Renew(lease, expiry) if expiry >= head.eligible_ms => {
+            held(head, lease, now)?;
+            head.eligible_ms = expiry;
+        },
+        _ => return Err(StoreError::Fenced),
+    }
+    Ok(())
+}

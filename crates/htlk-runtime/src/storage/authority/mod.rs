@@ -1,0 +1,296 @@
+//! Transactional publication of immutable references. This is a trusted
+//! coordination primitive, not a host command API. No value bytes enter it.
+use super::valid_namespace;
+use crate::{clock::CoordinatorClock, store::StoreError};
+use htlk_executable::{
+    cbor::{self, Limits, Value},
+    digest::{Digest, hash_bytes},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+mod decision;
+use decision::{Commit, prepare};
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+/// Disjoint arbitration domains. Identities are opaque digests of canonical keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Domain {
+    /// Execution history, advancing the inspection clock.
+    Run,
+    /// Separately fenced external interaction owner.
+    Owner,
+    /// Executable or provenance reference.
+    Registration,
+    /// Cross-run producer and retention arbitration.
+    Reference,
+    /// Staging or deletion reservation.
+    Object,
+    /// Host command, accounting or other compound coordination reference.
+    Binding,
+}
+
+/// A scoped authority key, never the original protected identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    /// Kind of mutable fact.
+    pub domain: Domain,
+    /// Exact opaque identity within the domain.
+    pub id: Digest,
+}
+
+impl Key {
+    /// Derive a key from the canonical identity encoding.
+    ///
+    /// # Errors
+    /// Returns codec errors for invalid identities or budgets.
+    pub fn new(domain: Domain, identity: &Value, limits: &Limits) -> Result<Self> {
+        Ok(Self {
+            domain,
+            id: hash_bytes(&cbor::encode(identity, limits)?),
+        })
+    }
+}
+
+/// Current lease credentials. The authoritative time excludes the expiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    /// Opaque owner identity.
+    pub owner: Digest,
+    /// Monotonically increasing ownership generation.
+    pub fence: i64,
+}
+
+/// Committed immutable pointer and compact coordination state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    /// Monotonic compare-and-swap revision.
+    pub generation: i64,
+    /// Exact immutable object digest.
+    pub object: Digest,
+    /// Last assigned ownership generation, retained on release.
+    pub fence: i64,
+    /// Current owner if any.
+    pub owner: Option<Digest>,
+    /// Expiry of an owned lease or next eligible time when unowned.
+    pub eligible_ms: i64,
+}
+
+/// Ownership requirement applied inside the acceptance transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    /// Only for a fact without an active lease or a first publication.
+    Unowned,
+    /// Claim eligible work and increment the fence.
+    Acquire {
+        /// New owner.
+        owner: Digest,
+        /// Exclusive expiry.
+        until_ms: i64,
+    },
+    /// Require the live lease.
+    Held(Lease),
+    /// Extend an unexpired lease.
+    Renew(Lease, i64),
+    /// Release and set a trusted wake time.
+    Park(Lease, i64),
+}
+
+/// One independently versioned publication participant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// Current selected head, or absence on creation.
+    pub expected: Option<Head>,
+    /// Lease predicate.
+    pub ownership: Ownership,
+    /// Exact verified replacement reference.
+    pub object: Digest,
+}
+
+/// Stable retry identity and digest of the complete semantic request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Scoped idempotency identity.
+    pub id: Digest,
+    /// Request digest, independent of reconnection and transport retries.
+    pub digest: Digest,
+}
+
+/// Bounded all-or-nothing set of prepared reference changes.
+#[derive(Clone)]
+pub struct Publication {
+    /// Original request identity.
+    pub request: Request,
+    /// Minimum accepted time from validated immutable events.
+    pub observed_ms: i64,
+    /// Exclusive acceptance deadline.
+    pub deadline_ms: Option<i64>,
+    /// Process-local processing deadline, never serialized.
+    pub processing: Option<Instant>,
+    /// Distinct participants.
+    pub changes: BTreeMap<Key, Change>,
+}
+
+/// Evidence of acceptance, returned unchanged on identical retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    /// Request identity as accepted.
+    pub request: Request,
+    /// Partition-local total publication order.
+    pub serial: i64,
+    /// Inspection position after this publication.
+    pub position: i64,
+    /// Nondecreasing acceptance time.
+    pub time_ms: i64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Clock {
+    serial: i64,
+    position: i64,
+    time_ms: i64,
+}
+
+#[derive(Default)]
+struct View {
+    clock: Clock,
+    heads: BTreeMap<Key, Head>,
+    receipts: BTreeMap<Digest, Receipt>,
+}
+
+impl View {
+    fn apply(&mut self, commit: Commit) {
+        if commit.heads.is_empty() {
+            return;
+        }
+        let receipt = commit.receipt;
+        self.clock = Clock {
+            serial: receipt.serial,
+            position: receipt.position,
+            time_ms: receipt.time_ms,
+        };
+        self.heads.extend(commit.heads);
+        self.receipts.insert(receipt.request.id, receipt);
+    }
+}
+
+trait Backend: Send + Sync {
+    fn head(&self, key: Key) -> Result<Option<Head>>;
+
+    fn receipt(&self, id: Digest) -> Result<Option<Receipt>>;
+
+    fn publish(&self, proposal: Publication, clock: &dyn CoordinatorClock) -> Result<Receipt>;
+}
+
+/// Trusted authority for one atomic workload partition. Blocking storage calls
+/// run off the async worker. A cancelled publication may still commit.
+#[derive(Clone)]
+pub struct ExecutionAuthority {
+    namespace: Arc<str>,
+    backend: Arc<dyn Backend>,
+    clock: Arc<dyn CoordinatorClock>,
+}
+
+impl ExecutionAuthority {
+    /// Create an ephemeral coordination domain for tests.
+    ///
+    /// # Errors
+    /// Returns invalid for a nonportable namespace.
+    pub fn ephemeral(namespace: &str, clock: Arc<dyn CoordinatorClock>) -> Result<Self> {
+        Self::bind(namespace, Arc::new(Mutex::<View>::default()), clock)
+    }
+
+    fn bind(
+        namespace: &str,
+        backend: Arc<dyn Backend>,
+        clock: Arc<dyn CoordinatorClock>,
+    ) -> Result<Self> {
+        if !valid_namespace(namespace) {
+            return Err(StoreError::Invalid);
+        }
+        Ok(Self {
+            namespace: namespace.into(),
+            backend,
+            clock,
+        })
+    }
+
+    /// Persistent partition name.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Read the current committed pointer.
+    ///
+    /// # Errors
+    /// Returns provider and integrity failures.
+    pub async fn head(&self, key: Key) -> Result<Option<Head>> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || backend.head(key))
+            .await
+            .map_err(|_| StoreError::Closed)?
+    }
+
+    /// Look up a potentially ambiguous publication without dispatching effects.
+    ///
+    /// # Errors
+    /// Rejects changed semantics under an existing request identity.
+    pub async fn reconcile(&self, request: Request) -> Result<Option<Receipt>> {
+        let backend = self.backend.clone();
+        let receipt = tokio::task::spawn_blocking(move || backend.receipt(request.id))
+            .await
+            .map_err(|_| StoreError::Closed)??;
+        decision::reconcile(receipt, request)
+    }
+
+    /// Compare and publish verified references, never raw payloads. Callers
+    /// must preserve staging protection through reconciliation on uncertainty.
+    ///
+    /// # Errors
+    /// Invalid, raced, fenced, expired or ambiguous publications fail closed.
+    pub async fn publish(&self, proposal: Publication) -> Result<Receipt> {
+        if proposal.changes.is_empty() || proposal.changes.len() > 4096 || proposal.observed_ms < 0
+        {
+            return Err(StoreError::Invalid);
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.backend.publish(proposal, &*this.clock))
+            .await
+            .map_err(|_| StoreError::CommitUnknown)?
+    }
+}
+
+impl Backend for Mutex<View> {
+    fn head(&self, key: Key) -> Result<Option<Head>> {
+        Ok(self
+            .lock()
+            .map_err(|_| StoreError::Closed)?
+            .heads
+            .get(&key)
+            .copied())
+    }
+
+    fn receipt(&self, id: Digest) -> Result<Option<Receipt>> {
+        Ok(self
+            .lock()
+            .map_err(|_| StoreError::Closed)?
+            .receipts
+            .get(&id)
+            .copied())
+    }
+
+    fn publish(&self, proposal: Publication, clock: &dyn CoordinatorClock) -> Result<Receipt> {
+        let mut view = self.lock().map_err(|_| StoreError::Closed)?;
+        let commit = prepare(&view, &proposal, clock)?;
+        let receipt = commit.receipt;
+        view.apply(commit);
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests;

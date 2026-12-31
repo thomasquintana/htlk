@@ -8,6 +8,7 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Introduce transactional execution authority for portable manifest publication.
 - Add bounded, disposable caches and selective reads of verified execution objects.
 - Add portable execution history codecs and capability-free reconstruction.
 - Add bounded, namespace-scoped immutable object storage to `htlk-runtime`.
