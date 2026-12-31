@@ -23,6 +23,87 @@ impl Catalog for Reports {
 }
 
 #[tokio::test]
+async fn a_stopped_worker_and_a_catalog_ahead_of_the_source_never_acknowledge_work() {
+    let source = store();
+    start(&source).await;
+    let id = hash_bytes(b"lag");
+    let mut reports = Reports::default();
+    let mut worker = CatalogWorker::new(source.clone(), reports.clone(), id);
+    let (_stop, rx) = tokio::sync::watch::channel(true);
+    worker.run(1, Duration::from_secs(1), rx).await.unwrap();
+    assert_eq!(worker.progress().await.unwrap().lag(), 2);
+    let foreign = store();
+    start(&foreign).await;
+    foreign
+        .register(hash_bytes(b"new"), Some(vec![1]), vec![2])
+        .await
+        .unwrap();
+    for n in 1..=3 {
+        reports
+            .apply(&foreign.catalog_event(n).await.unwrap().unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(worker.step(1).await, Err(StoreError::Corrupt));
+    assert_eq!(source.authority().offset(id, None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn malformed_registration_inventory_blocks_delivery_without_skipping_the_event() {
+    use crate::storage::{
+        authority::{Change, Domain, Key, Ownership, Publication, Request},
+        codec::{reference, text},
+    };
+    use htlk_executable::cbor::{self, Value};
+    for items in [vec![], vec![reference(Some(hash_bytes(b"origin"))); 2]] {
+        let source = store();
+        let fp = reference(Some(hash_bytes(b"graph")));
+        let key = Key::new(Domain::Registration, &fp, source.limits()).unwrap();
+        let inventory = Value::Array(vec![
+            text("htlk.registration/0.1"),
+            fp,
+            reference(Some(hash_bytes(b"envelope"))),
+            Value::Array(items),
+        ]);
+        let object = source
+            .blobs()
+            .put(cbor::encode(&inventory, source.limits()).unwrap())
+            .await
+            .unwrap();
+        let change = Change {
+            expected: None,
+            ownership: Ownership::Unowned,
+            object,
+        };
+        source
+            .authority()
+            .publish(Publication {
+                request: Request {
+                    id: object,
+                    digest: object,
+                },
+                observed_ms: 0,
+                deadline_ms: None,
+                processing: None,
+                changes: [(key, change)].into(),
+            })
+            .await
+            .unwrap();
+        let id = hash_bytes(b"consumer");
+        let mut worker = CatalogWorker::new(source.clone(), Reports::default(), id);
+        assert_eq!(worker.step(2).await, Err(StoreError::Corrupt));
+        assert_eq!(
+            worker.progress().await.unwrap(),
+            Progress {
+                available: 1,
+                projected: 0,
+                acknowledged: 0
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn independent_offsets_recover_unacknowledged_delivery_and_rebuild_from_empty() {
     let source = store();
     let run = start(&source).await;
