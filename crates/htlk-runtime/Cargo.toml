@@ -61,5 +61,10 @@ postgres = ["dep:postgres", "dep:tokio-postgres", "dep:postgres-native-tls", "de
 name = "mcp_url_interactions"
 required-features = ["sqlite"]
 
+[[example]]
+name = "legacy_archive"
+required-features = ["sqlite", "postgres"]
+test = true
+
 [lints]
 workspace = true
