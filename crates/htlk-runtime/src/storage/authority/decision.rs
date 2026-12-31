@@ -25,16 +25,7 @@ pub(super) fn prepare(
         });
     }
     let time_ms = checked_time(view, proposal, clock)?;
-    let mut heads = BTreeMap::new();
-    for (key, change) in &proposal.changes {
-        if view.heads.get(key) != change.expected.as_ref() {
-            return Err(StoreError::Conflict);
-        }
-        if matches!(change.ownership,Ownership::Park(_,wake) if wake<proposal.observed_ms) {
-            return Err(StoreError::Fenced);
-        }
-        heads.insert(*key, next(change, time_ms)?);
-    }
+    let heads = validate_heads(view, proposal, time_ms)?;
     let serial = increment(view.clock.serial)?;
     let position = if heads.keys().any(|key| key.domain == Domain::Run) {
         increment(view.clock.position)?
@@ -50,6 +41,24 @@ pub(super) fn prepare(
         },
         heads,
     })
+}
+
+fn validate_heads(
+    view: &View,
+    proposal: &Publication,
+    time_ms: i64,
+) -> Result<BTreeMap<super::Key, Head>> {
+    let mut heads = BTreeMap::new();
+    for (key, change) in &proposal.changes {
+        if view.heads.get(key) != change.expected.as_ref() {
+            return Err(StoreError::Conflict);
+        }
+        if matches!(change.ownership,Ownership::Park(_,wake) if wake<proposal.observed_ms) {
+            return Err(StoreError::Fenced);
+        }
+        heads.insert(*key, next(change, time_ms)?);
+    }
+    Ok(heads)
 }
 
 fn increment(n: i64) -> Result<i64> {
