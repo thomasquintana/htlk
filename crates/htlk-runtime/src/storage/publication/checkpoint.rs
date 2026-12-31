@@ -140,6 +140,28 @@ impl Inventory {
 }
 
 impl PortableStore {
+    pub(crate) async fn checkpoint_bytes(&self) -> Result<(u64, u64)> {
+        use crate::storage::authority::History;
+        let position = self.authority.watermark().await?.1;
+        let mut after = 0;
+        let mut totals = Sizes::default();
+        loop {
+            let rows = self
+                .authority
+                .history(History::Created(after), position)
+                .await?;
+            if rows.is_empty() {
+                return Ok((totals.stored, totals.referenced));
+            }
+            for row in rows {
+                let current = self.historical(row.key, position).await?;
+                let m = self.identify(row.key, current.head).await?;
+                totals.add(self, m).await?;
+                after = row.ordinal;
+            }
+        }
+    }
+
     /// Select automatic checkpoint barriers for new views of this partition.
     #[must_use]
     pub fn with_checkpoint_policy(mut self, policy: CheckpointPolicy) -> Self {
@@ -242,6 +264,61 @@ impl PortableStore {
                     .insert((kind.into(), key.id.to_string()), object);
             }
         }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Sizes {
+    stored: u64,
+    referenced: u64,
+}
+
+impl Sizes {
+    // Stream identity and ordinal distinguish chunks across runs and within
+    // a chain. Only the latest chain has a retention pin; earlier manifests
+    // can still name it until the preceding checkpoint boundary.
+    async fn add(&mut self, store: &PortableStore, m: Manifest) -> Result<()> {
+        let Some(root) = m.checkpoint else {
+            return Ok(());
+        };
+        let mut bytes = 0u64;
+        Checkpoint::new(&m.stream, &store.blobs, &store.limits, 4096, 65536)?
+            .visit_chain(root, |_, len| {
+                bytes = bytes.checked_add(len as u64).ok_or(StoreError::Invalid)?;
+                Ok(())
+            })
+            .await?;
+        self.stored = self.stored.checked_add(bytes).ok_or(StoreError::Invalid)?;
+        self.reference(bytes)?;
+        self.manifests(store, m, root, bytes).await
+    }
+
+    async fn manifests(
+        &mut self,
+        store: &PortableStore,
+        mut m: Manifest,
+        root: Digest,
+        bytes: u64,
+    ) -> Result<()> {
+        while m.checkpoint == Some(root) {
+            self.reference(bytes)?;
+            let Some(id) = m.previous else {
+                break;
+            };
+            let data = store.blobs.get(id, None).await?;
+            let prior = Manifest::decode(&m.stream, &data, &store.limits)?;
+            require(prior.generation == m.generation - 1)?;
+            m = prior;
+        }
+        Ok(())
+    }
+
+    fn reference(&mut self, bytes: u64) -> Result<()> {
+        self.referenced = self
+            .referenced
+            .checked_add(bytes)
+            .ok_or(StoreError::Invalid)?;
         Ok(())
     }
 }

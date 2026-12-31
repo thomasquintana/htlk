@@ -153,33 +153,41 @@ impl<'a> Checkpoint<'a> {
 
     /// Trace only structural links, one verified chunk at a time. Artifact
     /// grants are evaluated separately against current producer references.
-    pub(crate) async fn retain_chain(
+    pub(crate) async fn visit_chain(
         &self,
         root: Digest,
-        candidates: &mut std::collections::BTreeSet<Digest>,
+        mut visit: impl FnMut(Digest, usize) -> Result<()>,
     ) -> Result<()> {
-        candidates.remove(&root);
-        let value = self.load(root).await?;
+        let value = self.visit_object(root, &mut visit).await?;
         let [through, _, _, first, count] = self.stream.fields("htlk.checkpoint", &value)?;
         let count = positive(count)?;
         require(count <= self.max_pages)?;
         let mut next = Some(digest(first)?);
         for ordinal in (1..=count).rev() {
             let id = next.ok_or(INVALID)?;
-            candidates.remove(&id);
-            next = self.previous_chunk(id, through, ordinal).await?;
+            let page = self.visit_object(id, &mut visit).await?;
+            next = self.previous_chunk(&page, through, ordinal)?;
         }
         require(next.is_none())
     }
 
-    async fn previous_chunk(
+    async fn visit_object(
         &self,
         id: Digest,
+        visit: &mut impl FnMut(Digest, usize) -> Result<()>,
+    ) -> Result<Value> {
+        let data = self.blobs.get(id, None).await?;
+        visit(id, data.len())?;
+        Ok(cbor::decode(&data, self.limits)?)
+    }
+
+    fn previous_chunk(
+        &self,
+        page: &Value,
         through: &Value,
         ordinal: i64,
     ) -> Result<Option<Digest>> {
-        let page = self.load(id).await?;
-        let [end, n, next, _] = self.stream.fields("htlk.chunk", &page)?;
+        let [end, n, next, _] = self.stream.fields("htlk.chunk", page)?;
         require(end == through && positive(n)? == ordinal)?;
         optional(next, digest)
     }

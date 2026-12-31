@@ -84,6 +84,7 @@ async fn forced_checkpoint_shares_one_position_and_cannot_change_on_duplicate_pu
     let run = lease.run_id();
     let view = storage.open(run.clone(), 128).await.unwrap();
     assert!(view.manifest().checkpoint.is_none());
+    assert_eq!(rt.store.checkpoint_payload_bytes().await.unwrap(), (0, 0));
     let batch = renewal(&view, &lease);
     let before = storage.authority().watermark().await.unwrap();
     let commit = || {
@@ -99,7 +100,26 @@ async fn forced_checkpoint_shares_one_position_and_cannot_change_on_duplicate_pu
         Err(StoreError::IdempotencyConflict)
     ));
     check_boundary(&storage, &accepted).await;
+    let blobs = storage.blobs();
+    let root = blobs
+        .get(accepted.manifest().checkpoint.unwrap(), None)
+        .await
+        .unwrap();
+    let Value::Array(parts) = cbor::decode(&root, storage.limits()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(parts[8], Value::Integer(1));
+    let chunk = crate::storage::codec::digest(&parts[7]).unwrap();
+    let bytes = (root.len() + blobs.get(chunk, None).await.unwrap().len()) as u64;
+    assert_eq!(
+        rt.store.checkpoint_payload_bytes().await.unwrap(),
+        (bytes, 2 * bytes)
+    );
     rt.store.renew(&lease, 1000, 13000).await.unwrap();
+    assert_eq!(
+        rt.store.checkpoint_payload_bytes().await.unwrap(),
+        (bytes, 3 * bytes)
+    );
     assert!(storage.open(run.clone(), 1).await.is_err());
     let newer = storage.open(run.clone(), 2).await.unwrap();
     assert_eq!(newer.state().header().expires_at_ms, Some(13000));
@@ -196,6 +216,9 @@ async fn collection_reclaims_only_superseded_recovery_pages_and_keeps_full_histo
     rt.store.renew(&lease, 1000, 13000).await.unwrap();
     let current = storage.open(run.clone(), 1).await.unwrap();
     assert_ne!(current.manifest().checkpoint, Some(root));
+    let retained = rt.store.checkpoint_payload_bytes().await.unwrap();
+    assert!(retained.0 > 0);
+    assert_eq!(retained.1, 2 * retained.0);
     let mut after = None;
     loop {
         let page = storage.collect(after, 128).await.unwrap();
@@ -211,6 +234,7 @@ async fn collection_reclaims_only_superseded_recovery_pages_and_keeps_full_histo
         );
     }
     check_boundary(&storage, &current).await;
+    assert_eq!(rt.store.checkpoint_payload_bytes().await.unwrap(), retained);
     accept_reply(&rt, &actor, &lease, wait).await;
     assert_completed_reply(rt, actor, lease, wait).await;
 }

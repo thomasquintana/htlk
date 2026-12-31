@@ -161,11 +161,17 @@ pub struct InspectionChange {
 impl Store {
     /// Measures the stored canonical checkpoint bytes and the sum of their sizes
     /// over live and historical references. Excludes the journal, keys, indexes,
-    /// and separately stored artifact bytes. Intended for offline measurement.
+    /// and separately stored artifact bytes. Portable stores count the retained
+    /// root and chunks per run, once for the live head and once per committed
+    /// manifest referring to that chain. Superseded chains may be collected.
+    /// Intended for offline measurement with writers and collection paused.
     ///
     /// # Errors
     /// Returns a storage failure or a count outside the supported integer range.
     pub async fn checkpoint_payload_bytes(&self) -> Result<(u64, u64), StoreError> {
+        if let Some(p) = self.partition()? {
+            return p.storage.checkpoint_bytes().await;
+        }
         self.connection.read(|db| {
             Ok(db.query_row("SELECT (SELECT coalesce(sum(length(payload)),0) FROM checkpoint_payloads),(SELECT coalesce(sum(length(p.payload)),0) FROM record_heads h JOIN checkpoint_payloads p USING(payload_digest))+(SELECT coalesce(sum(length(p.payload)),0) FROM inspection_changes v JOIN checkpoint_payloads p USING(payload_digest))", [], |row| Ok((row.get(0)?, row.get(1)?)))?)
         }).await.map_err(StoreError::from_worker)

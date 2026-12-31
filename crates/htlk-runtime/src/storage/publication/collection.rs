@@ -138,7 +138,10 @@ impl PortableStore {
         let m = self.identify(key, head).await?;
         if let Some(root) = m.checkpoint {
             Checkpoint::new(&m.stream, &self.blobs, &self.limits, 4096, 65536)?
-                .retain_chain(root, candidates)
+                .visit_chain(root, |id, _| {
+                    candidates.remove(&id);
+                    Ok(())
+                })
                 .await?;
         }
         Ok(())

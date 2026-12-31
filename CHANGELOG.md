@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Count retained portable checkpoint roots, chunks and references in offline
+  storage statistics, including manifests that reuse a checkpoint.
+
 - Deliver pending journal hints on portable partitions with durable, independent
   acknowledgments for each decision in a batch.
 
