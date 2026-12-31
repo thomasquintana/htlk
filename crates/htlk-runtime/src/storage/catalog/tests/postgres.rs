@@ -139,12 +139,20 @@ async fn invalid_partition_or_regressing_progress_cannot_overwrite_a_catalog() {
         .await
         .unwrap();
     assert!(matches!(
+        PostgresCatalog::open(connect(&schema, false).await, "").await,
+        Err(StoreError::Schema)
+    ));
+    assert!(matches!(
         PostgresCatalog::open(connect(&schema, false).await, "foreign").await,
         Err(StoreError::Schema)
     ));
     let source = store();
     start(&source).await;
     let mut first = source.catalog_event(1).await.unwrap().unwrap();
+    let mut oversized = first.clone();
+    oversized.updates.resize(4097, first.updates[0].clone());
+    assert_eq!(sink.apply(&oversized).await, Err(StoreError::Invalid));
+    assert_eq!(sink.through("reports").await.unwrap(), 0);
     sink.apply(&first).await.unwrap();
     first.serial = 0;
     assert_eq!(sink.apply(&first).await, Err(StoreError::Invalid));
