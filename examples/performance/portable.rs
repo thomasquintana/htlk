@@ -69,6 +69,14 @@ impl Partition {
     }
 
     pub async fn report(&self) -> Result<()> {
+        if self.root.is_some() {
+            let started = std::time::Instant::now();
+            self.meter.flush().await?;
+            println!(
+                "metadata,materialization_drain_us,{}",
+                started.elapsed().as_micros()
+            );
+        }
         let (serial, position) = self.authority.watermark().await?;
         println!("metadata,authority_publications,{serial}");
         println!("metadata,run_publications,{position}");
@@ -103,10 +111,7 @@ async fn local(path: &Path, id: &str) -> Result<(ExecutionAuthority, Arc<dyn Blo
     std::fs::create_dir(path)?;
     let objects = path.join("objects");
     std::fs::create_dir(&objects)?;
-    let provider = htlk::runtime::storage::FileBlobs::open(objects).await?;
-    let authority =
-        ExecutionAuthority::create_local(path.join("authority"), id, Arc::new(SystemClock)).await?;
-    Ok((authority, Arc::new(provider)))
+    Ok(ExecutionAuthority::create_logged(path, id, Arc::new(SystemClock)).await?)
 }
 
 #[cfg(not(unix))]
@@ -214,6 +219,10 @@ impl Meter {
 }
 
 impl BlobProvider for Meter {
+    fn shares_log(&self, authority: &ExecutionAuthority) -> bool {
+        self.provider.shares_log(authority)
+    }
+
     fn durability(&self) -> Durability {
         self.provider.durability()
     }

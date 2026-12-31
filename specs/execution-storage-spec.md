@@ -29,11 +29,12 @@ multipart and conditional write support are optional. Fallbacks obey the same
 byte and access limits; no listing is authoritative. Untrusted bytes cannot be
 served on the strength of a matching key alone.
 
-A provider may group media flushes for prepared immutable dependencies. Finish
-the durability barrier for all such writes, including reused bytes and inventory
-pages, before attempting the authority transaction. Failed or interrupted
-flushes grant no publication rights. Standalone writes remain individually
-durable.
+A provider may group media flushes for prepared immutable dependencies. For
+separate stores, finish the durability barrier for all such writes, including
+reused bytes and inventory pages, before attempting the authority transaction.
+Only the [paired local log](#paired-local-log) may commit dependencies and
+authority together. Failed or interrupted flushes grant no publication rights.
+Standalone writes remain individually durable.
 
 ## Manifests and indexes
 
@@ -118,6 +119,43 @@ idempotently and in arbitrary order. A contiguous physical cursor may skip a
 publication only after all its run hints have been acknowledged. Keep both
 forms of progress disjoint from application consumer offsets. Neither changes
 the inspection position, emits a notification or grants execution rights.
+
+### Paired local log
+
+One exclusive Unix owner may pair its object directory with a segmented
+transaction log. A distinct `htlk.logged/0.1` HEAD selects a hash-linked
+prefix. Each serial has a four-byte big-endian descriptor length, a
+deterministic CBOR descriptor and one deterministic CBOR tail:
+
+```cddl
+descriptor = ["htlk.local/0.1", control: bstr, redo: digest / null]
+tail = ["htlk.redo/0.1", [+ bstr]] / ["htlk.materialized/0.1", digest / null]
+```
+
+`control` is the ordinary authority record. Hash the descriptor for the
+predecessor link and HEAD. A nonempty redo tail contains exact object bodies
+in strictly increasing digest order. Its digest must equal `redo`. A bounded
+group may put all pending bodies in its first record. Extra unreferenced
+bodies confer no rights. Never split a group across HEAD updates. An empty
+record uses the materialized form with null. The materialized form repeats
+the descriptor's redo digest; a missing or truncated tail is not this marker.
+
+Keep pending and undrained bodies bounded. Spill excess writes durably before
+publication. Prepare the complete log prefix, order file and directory writes
+before replacing HEAD, then flush through stable media before exposing a
+receipt or head. Reconcile uncertain replacement by reopening. Ignore files
+beyond HEAD. Reads of pending or logged content still require exact digest
+and length verification and the ordinary authority and access checks.
+
+Materialization copies the immutable bytes to their ordinary addresses. Reuse
+requires byte verification. Only after those files and directory entries are
+durable may the writer atomically replace a segment with its unchanged
+descriptor and materialized marker. Make the replacements durable before
+deleting any object they could restore. Replay outstanding tails before
+reopening for work. A crash during copying may repeat an immutable write;
+it cannot repeat an execution decision or dispatch. Reject damaged committed
+records, mismatched roots and attempts to open a paired log as a separate
+authority. Neither the shared authority nor its notifications carry redo bytes.
 
 ## Expiry and collection
 

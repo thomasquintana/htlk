@@ -71,7 +71,7 @@ impl Publication {
     async fn staged(&self, store: &Store, now: i64) -> Result<(), StoreError> {
         let mut staged = std::collections::BTreeMap::new();
         for artifact in &self.prepared.artifacts {
-            store.stage_artifact(artifact).await?;
+            store.propose_artifact(artifact).await?;
             staged.insert(
                 artifact.metadata().artifact_id(),
                 artifact.metadata_at(now).map_err(StoreError::invalid)?,

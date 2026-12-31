@@ -23,7 +23,7 @@ impl PreparedTransition {
         check_processing(processing)?;
         let entry = self.entry(header, header.sequence, now, &store.config.limits)?;
         for blob in &self.blobs {
-            store.stage_artifact(blob).await?;
+            store.propose_artifact(blob).await?;
         }
         let window = PublicationWindow {
             deadline_ms: self.mount_deadline()?,

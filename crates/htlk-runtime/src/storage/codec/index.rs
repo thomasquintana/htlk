@@ -289,23 +289,22 @@ impl<'a> Index<'a> {
     ) -> Result<Vec<(String, Digest)>> {
         let (mut lower, upper) = self.evidence_bounds(domain, first, last, count)?;
         let mut result = Vec::new();
-        while lower <= upper {
+        // Every descent must yield at least one new item or end the scan.
+        // Beyond the final separator path() returns the rightmost leaf.
+        for _ in 0..count {
             let (page, _) = self.path(root, &lower).await?;
-            let mut next = page.slots.last().ok_or(INVALID)?.0.clone();
-            if next < lower {
-                break;
-            }
-            let slots = page
-                .slots
-                .into_iter()
-                .filter(|(key, _)| key >= &lower && key <= &upper)
-                .take(count - result.len());
-            for (key, target) in slots {
+            let range = &lower..=&upper;
+            let mut next = None;
+            for (key, target) in page.slots.into_iter().filter(|(k, _)| range.contains(&k)) {
                 result.push((self.evidence_id(domain, &key)?, target));
+                if result.len() == count || key == upper {
+                    return Ok(result);
+                }
+                next = Some(key);
             }
-            if result.len() == count {
+            let Some(mut next) = next else {
                 break;
-            }
+            };
             next.push(0);
             lower = next;
         }

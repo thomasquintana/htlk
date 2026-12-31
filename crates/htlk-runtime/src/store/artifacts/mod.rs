@@ -16,13 +16,7 @@ impl SqliteStore {
     /// # Errors
     /// Returns representation or integrity mismatch and database failures.
     pub async fn stage_artifact(&self, artifact: &PreparedArtifact) -> Result<Digest, StoreError> {
-        if artifact.bytes().len() > self.config.limits.max_document_bytes {
-            return Err(StoreError::Invalid);
-        }
-        artifact
-            .metadata()
-            .verify_value(artifact.bytes(), &self.config.limits)
-            .map_err(artifact_error)?;
+        self.verify_staging(artifact)?;
         let reference = artifact.metadata().storage_reference();
         let bytes = artifact.bytes().to_vec();
         if let Some(p) = self.partition()? {
@@ -37,6 +31,30 @@ impl SqliteStore {
             })
             .await
             .map_err(StoreError::from_worker)
+    }
+
+    fn verify_staging(&self, artifact: &PreparedArtifact) -> Result<(), StoreError> {
+        if artifact.bytes().len() > self.config.limits.max_document_bytes {
+            return Err(StoreError::Invalid);
+        }
+        artifact
+            .metadata()
+            .verify_value(artifact.bytes(), &self.config.limits)
+            .map_err(artifact_error)?;
+        Ok(())
+    }
+
+    pub(super) async fn propose_artifact(
+        &self,
+        artifact: &PreparedArtifact,
+    ) -> Result<(), StoreError> {
+        self.verify_staging(artifact)?;
+        let p = self.partition()?.ok_or(StoreError::Invalid)?;
+        let digest = p.storage.blobs().propose(artifact.bytes().to_vec()).await?;
+        if digest != artifact.metadata().storage_reference() {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(())
     }
 
     pub(crate) async fn artifact_metadata(

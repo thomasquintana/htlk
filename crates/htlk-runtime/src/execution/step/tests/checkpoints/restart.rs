@@ -1,7 +1,7 @@
 //! Cross a real process boundary with only the private partition directory.
 use super::*;
 use crate::storage::{
-    BlobError, BlobKey, BlobProvider, BlobSink, Blobs, Creation, Durability, FileBlobs, Transfer,
+    BlobError, BlobKey, BlobProvider, BlobSink, Blobs, Creation, Durability, Transfer,
     authority::ExecutionAuthority,
 };
 use std::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 struct Interrupt {
-    files: FileBlobs,
+    files: Arc<dyn BlobProvider>,
     fail: AtomicBool,
 }
 
@@ -20,13 +20,25 @@ impl BlobProvider for Interrupt {
     }
 
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        self.files.create(key, bytes)
+    }
+
+    fn shares_log(&self, authority: &ExecutionAuthority) -> bool {
+        self.files.shares_log(authority)
+    }
+
+    fn flush(&self) -> Transfer<'_, ()> {
+        self.files.flush()
+    }
+
+    fn prepare<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
         let checkpoint = b"htlk.checkpoint";
         if bytes.get(2..2 + checkpoint.len()) == Some(checkpoint)
             && self.fail.swap(false, Ordering::SeqCst)
         {
             return Box::pin(async { Err(BlobError::Unavailable) });
         }
-        self.files.create(key, bytes)
+        self.files.prepare(key, bytes)
     }
 
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
@@ -50,19 +62,95 @@ impl Drop for Directory {
     }
 }
 
+fn echo() -> Scope {
+    let limits = Limits::default();
+    let mut fields = review_scope(&limits).fields().clone();
+    let (mut node, _) = review_nodes(&limits);
+    node.operation = Operation::Eval(
+        Expression::new(
+            ExpressionKind::Ref {
+                source: ValueReference::Input("request".parse().unwrap()),
+                path: vec![],
+            },
+            &limits,
+        )
+        .unwrap(),
+    );
+    node.outputs = ports("value", BuiltinType::Json);
+    fields.outputs = ports("result", BuiltinType::Json);
+    fields.nodes = vec![Node::new(node, &limits).unwrap()];
+    fields
+        .edges
+        .retain(|edge| matches!(edge.source(), EdgeSource::Input(_)));
+    fields.edges.push(Edge::new(
+        "result".parse().unwrap(),
+        EdgeSource::Output {
+            node: "review".parse().unwrap(),
+            port: "value".parse().unwrap(),
+        },
+        EdgeDestination::Output("result".parse().unwrap()),
+    ));
+    Scope::new(fields, &limits).unwrap()
+}
+
+#[actix::test]
+async fn logged_scope_stops_at_cold_input_and_replays_every_decision_after_terminal_flush() {
+    let dir =
+        Directory(std::env::temp_dir().join(format!("htlk-echo-{}", getrandom::u64().unwrap())));
+    std::fs::create_dir_all(dir.0.join("objects")).unwrap();
+    let (authority, provider) =
+        ExecutionAuthority::create_logged(&dir.0, "restart", Arc::new(Clock(1000)))
+            .await
+            .unwrap();
+    let limits = Limits::default();
+    let blobs = Blobs::new("restart", provider, limits.max_document_bytes).unwrap();
+    let storage = PortableStore::new(authority, blobs, limits).unwrap();
+    let (rt, _, lease) = STORAGE
+        .scope(
+            storage.clone(),
+            PARTITION.scope(
+                || STORAGE.with(Clone::clone),
+                start_graph(echo(), vec![], Value::Integer(73), 65536),
+            ),
+        )
+        .await;
+    let run = lease.run_id().clone();
+    let before = storage.authority().watermark().await.unwrap().1;
+    tick(rt.clone(), lease.clone(), 8).await.unwrap();
+    let cut = storage.open(run.clone(), 16).await.unwrap();
+    assert_eq!(cut.manifest().through, 6);
+    assert!(!cut.manifest().status.is_terminal());
+    assert_eq!(
+        cut.state()
+            .records()
+            .filter(|r| r.key.family == RecordFamily::Artifact)
+            .count(),
+        1
+    );
+    drop(cut);
+    tick(rt.clone(), lease, 8).await.unwrap();
+    assert_eq!(storage.authority().watermark().await.unwrap().1, before + 2);
+    drop(rt);
+    drop(storage);
+    let reopened = open(&dir.0, false).await;
+    let done = reopened.open(run, 1).await.unwrap();
+    assert_eq!(done.manifest().through, 10);
+    assert_eq!(done.manifest().status, RunStatus::Succeeded);
+    check_boundary(&reopened, &done).await;
+}
+
 async fn open(root: &Path, create: bool) -> PortableStore {
     let clock = Arc::new(Clock(1000));
-    let control = root.join("control");
     let objects = root.join("objects");
-    let authority = if create {
+    let (authority, files) = if create {
         std::fs::create_dir(&objects).unwrap();
-        ExecutionAuthority::create_local(control, "restart", clock).await
+        ExecutionAuthority::create_logged(root, "restart", clock).await
     } else {
-        ExecutionAuthority::open_local(control, "restart", clock).await
+        ExecutionAuthority::open_logged(root, "restart", clock).await
     }
     .unwrap();
     let provider = Interrupt {
-        files: FileBlobs::open(objects).await.unwrap(),
+        files,
         fail: AtomicBool::new(create),
     };
     let limits = Limits::default();

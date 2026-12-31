@@ -403,6 +403,46 @@ does not request the same device flush. SQLite used WAL `synchronous=FULL`
 without enabling Apple's separate `fullfsync` pragma. These timings describe
 the tested device and protocol, not a lower bound on other storage systems.
 
+### Paired local log: `5039754`
+
+The paired log improved local throughput on every workload, but **none of
+the nine local workloads met the retirement gate**. Shared execution beat
+both the original and paired PostgreSQL results on throughput and p95 for
+all nine. Keep SQL execution available.
+
+These 60 trials repeat the `70eadca` comparison with the same settings,
+host and aggregation. Each cell is **runs/s / p95 ms**. Raw CSV checks
+recomputed throughput and nearest-rank latency, and checked logical decision
+and run publication counts for every primary trial.
+
+| Workload | SQLite | Paired log | PostgreSQL | S3 + PostgreSQL |
+| --- | ---: | ---: | ---: | ---: |
+| serial | 81.21 / 13.2 | 31.96 / 44.1 | 7.69 / 145.8 | 11.41 / 101.2 |
+| chain_8 | 130.13 / 92.2 | 24.13 / 497.3 | 3.73 / 547.5 | 9.86 / 255.2 |
+| artifact_16k | 259.32 / 46.2 | 62.34 / 192.5 | 7.96 / 271.9 | 16.47 / 134.5 |
+| guards_8 | 71.06 / 56.3 | 13.49 / 296.6 | 2.60 / 792.6 | 6.89 / 320.6 |
+| wide_8 | 71.08 / 56.3 | 17.54 / 228.1 | 1.88 / 1,096.8 | 4.72 / 436.3 |
+| loop_3 | 58.98 / 67.8 | 4.21 / 950.0 | 1.76 / 1,150.1 | 3.35 / 735.0 |
+| wait | 120.09 / 33.3 | 15.23 / 262.7 | 4.57 / 652.6 | 9.28 / 252.2 |
+| http_0ms | 88.36 / 45.3 | 14.97 / 267.1 | 3.46 / 1,155.1 | 7.78 / 514.1 |
+| mixed_reads | 187.34 / 21.3 | 48.01 / 83.3 | 7.23 / 553.0 | 17.71 / 225.8 |
+
+The filesystem benchmark now commits prepared bytes and authority together
+with one full device flush per group. Serial and artifact runs retained ten
+logical decisions in four publications each. The chain retained 38 decisions
+in seven publications. Shared counts stayed at eight and eleven publications,
+respectively. The serial run still crosses four separate barriers: start,
+acquisition, the cut before a cold input read, and terminal publication.
+Even the four-flush device probe above exceeded the serial target before
+including execution and scheduling.
+
+Acknowledgment waits for durable redo. Copying the bytes to individual
+immutable objects continues in the background. The separately timed final
+drain (`materialization_drain_us`) took a median 283 ms for serial, 988 ms
+for the chain and 338 ms for the artifact workload **per trial**, outside
+the completion interval. These short trials do not establish sustained
+throughput once the bounded redo buffer fills.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.

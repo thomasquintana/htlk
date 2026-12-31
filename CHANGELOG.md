@@ -17,6 +17,21 @@ User-visible changes and compatibility boundaries are recorded here, following
   import into an indexed, read-only history and independently verify replay
   against the original projections without granting execution authority.
 
+- Group materialization directory syncs per shard while retaining exact
+  collision verification before retiring any local redo data.
+
+- Batch local scope instantiation and ordinary completion with adjacent
+  pure decisions, retaining each logical revision and the terminal checkpoint.
+
+- Prepare proposed run values at the portable publication barrier. Explicit
+  standalone artifact staging still completes its own durable write.
+
+- Commit prepared immutable dependencies and local authority changes with
+  one full media flush when both handles share the same transaction log.
+
+- Add a paired Unix transaction log with bounded, verified redo, background
+  materialization and an exclusive recovery boundary for collection.
+
 - Reuse a newly admitted portable run for lease and header reads while its
   committed head still matches the execution authority.
 
@@ -83,6 +98,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   fenced recovery of a response saved by the host.
 - Store MCP owner leases and session histories in immutable, indexed CBOR with
   atomic checks against the current owner or run fence.
+- Bound owner evidence scans by the requested item count, stopping on an
+  empty range or a partial final page.
 - Preserve original MCP callback bytes and protection across portable store
   restarts, with independent lookups for identifiers and control state.
 - Fence host and native callback dispatch behind a single durable work claim.
