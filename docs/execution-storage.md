@@ -25,6 +25,24 @@ replies, provider payloads or artifact values. Only explicitly selected summarie
 cross that boundary. Its outage delays reporting. Losing access to the authority
 instead stops progress at required barriers, even when both roles share a server.
 
+### Optional reporting
+
+Reporting is off unless the host starts a `storage::catalog::CatalogWorker`.
+Use a dedicated reporting database connection with a private schema and search
+path. Initialize `PostgresCatalog::create` once, or use `PostgresCatalog::open`
+to reconnect. Use the authority namespace and a stable, distinct consumer digest.
+Drive `step` for a finite batch or run `run` on a separate task with a stop
+channel. A failed delivery stops the consumer; reconnect and restart it.
+
+`htlk_catalog_runs` stores opaque run keys, graph fingerprints, lifecycle,
+committed counts, time, position and manifest/checkpoint references.
+`htlk_catalog_registrations` stores fingerprints, inventory references and
+source counts. Read `htlk_catalog_totals` for per-graph lifecycle counts and
+`htlk_catalog_progress` for the reporting watermark. Compare its serial with
+the authority serial, not the inspection position. A rebuild uses an empty
+schema and replays the outbox from the beginning, even if the old consumer
+had acknowledged later serials. Switch reporting readers after catch-up.
+
 ## Provider selection
 
 Use a host-supplied immutable byte interface. Require bounded put, get, metadata
