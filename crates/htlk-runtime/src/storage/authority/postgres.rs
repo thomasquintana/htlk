@@ -1,0 +1,225 @@
+//! Partition-local control transactions. The namespace row serializes acceptance
+//! only; no object I/O or application callback is performed under its lock.
+use super::{
+    Backend, Clock, Commit, ExecutionAuthority, Head, Key, Publication, Receipt, Result,
+    StoreError, View, format, prepare,
+};
+use crate::{
+    clock::CoordinatorClock,
+    storage::{codec::require, valid_namespace},
+};
+use htlk_executable::{
+    cbor::{self, Limits},
+    digest::Digest,
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use tokio::runtime::Handle;
+use tokio_postgres::{Client, GenericClient, Transaction};
+
+struct Shared {
+    namespace: String,
+    client: Mutex<Client>,
+}
+
+impl ExecutionAuthority {
+    /// Install control tables in a fresh private schema and bind its partition.
+    /// The host drives the connection and configures TLS, timeouts, failover,
+    /// trusted search path and replication requirements.
+    ///
+    /// # Errors
+    /// Invalid identity, existing schema, database or uncertain commit.
+    pub async fn create_postgres(
+        mut client: Client,
+        namespace: &str,
+        clock: Arc<dyn CoordinatorClock>,
+    ) -> Result<Self> {
+        if !valid_namespace(namespace) {
+            return Err(StoreError::Invalid);
+        }
+        let tx = client.transaction().await.map_err(database)?;
+        tx.batch_execute(include_str!("schema.sql"))
+            .await
+            .map_err(database)?;
+        tx.execute(
+            "INSERT INTO htlk_authority VALUES($1,'0.1',0,0,0)",
+            &[&namespace],
+        )
+        .await
+        .map_err(database)?;
+        tx.commit().await.map_err(|_| StoreError::CommitUnknown)?;
+        Self::open_postgres(client, namespace, clock).await
+    }
+
+    /// Bind a dedicated client to an initialized shared authority. Use separate
+    /// clients for independent coordinators, all pointing to the writable primary.
+    ///
+    /// # Errors
+    /// Missing authority or incompatible namespace and layout.
+    pub async fn open_postgres(
+        client: Client,
+        namespace: &str,
+        clock: Arc<dyn CoordinatorClock>,
+    ) -> Result<Self> {
+        let found = client
+            .query_opt(
+                "SELECT 1 FROM htlk_authority WHERE namespace=$1 AND version='0.1'",
+                &[&namespace],
+            )
+            .await
+            .map_err(database)?;
+        if found.is_none() {
+            return Err(StoreError::Schema);
+        }
+        let shared = Shared {
+            namespace: namespace.into(),
+            client: Mutex::new(client),
+        };
+        Self::bind(namespace, Arc::new(shared), clock)
+    }
+}
+
+fn database(_: tokio_postgres::Error) -> StoreError {
+    StoreError::Database
+}
+
+fn identity(key: Key) -> String {
+    format!("{}:{}", format::domain(key.domain), key.id)
+}
+
+async fn current(
+    db: &impl GenericClient,
+    ns: &str,
+    keys: impl Iterator<Item = Key>,
+) -> Result<BTreeMap<Key, Head>> {
+    let names: BTreeMap<_, _> = keys.map(|key| (identity(key), key)).collect();
+    let ids: Vec<_> = names.keys().collect();
+    let rows = db.query("SELECT identity,head FROM htlk_authority_heads WHERE namespace=$1 AND identity=ANY($2)", &[&ns,&ids]).await.map_err(database)?;
+    let mut heads = BTreeMap::new();
+    for row in rows {
+        let name: &str = row.try_get(0).map_err(database)?;
+        let bytes: &[u8] = row.try_get(1).map_err(database)?;
+        let key = names.get(name).ok_or(StoreError::Corrupt)?;
+        heads.insert(
+            *key,
+            format::decode_head(&cbor::decode(bytes, &Limits::default())?)?,
+        );
+    }
+    Ok(heads)
+}
+
+async fn lookup(db: &impl GenericClient, ns: &str, id: Digest) -> Result<Option<Receipt>> {
+    let row = db
+        .query_opt(
+            "SELECT control FROM htlk_authority_commits WHERE namespace=$1 AND request_id=$2",
+            &[&ns, &id.to_string()],
+        )
+        .await
+        .map_err(database)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let commit = format::decode(ns, None, row.try_get(0).map_err(database)?)?;
+    require(commit.receipt.request.id == id)?;
+    Ok(Some(commit.receipt))
+}
+
+async fn lock(tx: &Transaction<'_>, ns: &str) -> Result<Clock> {
+    tx.batch_execute("SET LOCAL synchronous_commit = on")
+        .await
+        .map_err(database)?;
+    let row = tx
+        .query_one(
+            "SELECT serial,position,time_ms FROM htlk_authority WHERE namespace=$1 FOR UPDATE",
+            &[&ns],
+        )
+        .await
+        .map_err(database)?;
+    Ok(Clock {
+        serial: row.try_get(0).map_err(database)?,
+        position: row.try_get(1).map_err(database)?,
+        time_ms: row.try_get(2).map_err(database)?,
+    })
+}
+
+async fn accept(
+    client: &mut Client,
+    ns: &str,
+    p: Publication,
+    clock: &dyn CoordinatorClock,
+) -> Result<Receipt> {
+    let tx = client.transaction().await.map_err(database)?;
+    let watermark = lock(&tx, ns).await?;
+    if let Some(receipt) = lookup(&tx, ns, p.request.id).await? {
+        return super::decision::reconcile(Some(receipt), p.request)?.ok_or(StoreError::Corrupt);
+    }
+    let heads = current(&tx, ns, p.changes.keys().copied()).await?;
+    let view = View {
+        clock: watermark,
+        heads,
+        receipts: BTreeMap::new(),
+    };
+    let commit = prepare(&view, &p, clock)?;
+    write(&tx, ns, &commit).await?;
+    tx.commit().await.map_err(|_| StoreError::CommitUnknown)?;
+    Ok(commit.receipt)
+}
+
+async fn write(tx: &Transaction<'_>, ns: &str, commit: &Commit) -> Result<()> {
+    let mut keys = Vec::new();
+    let mut heads = Vec::new();
+    let mut times = Vec::new();
+    for (key, head) in &commit.heads {
+        keys.push(identity(*key));
+        heads.push(cbor::encode(
+            &format::encode_head(*head),
+            &Limits::default(),
+        )?);
+        times.push(head.eligible_ms);
+    }
+    tx.execute("INSERT INTO htlk_authority_heads SELECT $1,* FROM unnest($2::text[],$3::bytea[],$4::bigint[])
+        ON CONFLICT(namespace,identity) DO UPDATE SET head=excluded.head,eligible_ms=excluded.eligible_ms",
+        &[&ns,&keys,&heads,&times]).await.map_err(database)?;
+    let r = commit.receipt;
+    let control = format::encode(ns, None, commit)?;
+    tx.execute(
+        "INSERT INTO htlk_authority_commits VALUES($1,$2,$3,$4,$5)",
+        &[
+            &ns,
+            &r.serial,
+            &r.position,
+            &r.request.id.to_string(),
+            &control,
+        ],
+    )
+    .await
+    .map_err(database)?;
+    tx.execute(
+        "UPDATE htlk_authority SET serial=$2,position=$3,time_ms=$4 WHERE namespace=$1",
+        &[&ns, &r.serial, &r.position, &r.time_ms],
+    )
+    .await
+    .map_err(database)?;
+    Ok(())
+}
+
+impl Backend for Shared {
+    fn head(&self, key: Key) -> Result<Option<Head>> {
+        let client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        Ok(Handle::current()
+            .block_on(current(&*client, &self.namespace, std::iter::once(key)))?
+            .remove(&key))
+    }
+
+    fn receipt(&self, id: Digest) -> Result<Option<Receipt>> {
+        let client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        Handle::current().block_on(lookup(&*client, &self.namespace, id))
+    }
+
+    fn publish(&self, proposal: Publication, clock: &dyn CoordinatorClock) -> Result<Receipt> {
+        let mut client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        Handle::current().block_on(accept(&mut client, &self.namespace, proposal, clock))
+    }
+}

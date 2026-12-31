@@ -16,6 +16,8 @@ mod decision;
 mod format;
 #[cfg(unix)]
 mod local;
+#[cfg(feature = "postgres")]
+mod postgres;
 use decision::{Commit, prepare};
 
 type Result<T> = std::result::Result<T, StoreError>;

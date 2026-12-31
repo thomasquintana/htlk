@@ -1,5 +1,63 @@
 use super::*;
 
+#[cfg(feature = "postgres")]
+async fn connect() -> tokio_postgres::Client {
+    let url = std::env::var("HTLK_TEST_POSTGRES_URL").unwrap();
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        connection.await.unwrap();
+    });
+    client
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_clients_observe_one_owner_and_one_winning_publication() {
+    let schema = format!(
+        "authority_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let first = connect().await;
+    let second = connect().await;
+    let set = format!("SET search_path TO {schema}");
+    first
+        .batch_execute(&format!("CREATE SCHEMA {schema}; {set}"))
+        .await
+        .unwrap();
+    second.batch_execute(&set).await.unwrap();
+    let clock = Arc::new(Time::default());
+    let a = ExecutionAuthority::create_postgres(first, "ns", clock.clone())
+        .await
+        .unwrap();
+    let b = ExecutionAuthority::open_postgres(second, "ns", clock.clone())
+        .await
+        .unwrap();
+    conformance(&a, &clock).await;
+    let current = b.head(run()).await.unwrap();
+    assert_eq!(current, a.head(run()).await.unwrap());
+    let held = Ownership::Held(Lease { owner: id(44), fence: 2 });
+    let (left, right) = tokio::join!(
+        a.publish(publication(4, current, held)),
+        b.publish(publication(5, current, held))
+    );
+    assert!(matches!(
+        (left, right),
+        (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
+    ));
+    assert_eq!(a.head(run()).await.unwrap(), b.head(run()).await.unwrap());
+    connect()
+        .await
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn reopening_recovers_only_the_durable_prefix_and_rejects_damage() {
