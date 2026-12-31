@@ -111,7 +111,7 @@ async fn logged() -> (Directory, PortableStore) {
 async fn supervised_start_delivers_one_confirmed_fence_and_only_for_store_wide_execution() {
     use crate::execution::{ExecutionConfig, ExecutionEngine, ExecutionScope};
     for scope in [ExecutionScope::Attached, ExecutionScope::All] {
-        let (_dir, storage) = logged().await;
+        let (dir, storage) = logged().await;
         let limits = Limits::default();
         let (registry, bytes) = test_graph(&limits, echo(), vec![], 65536);
         let store =
@@ -129,7 +129,7 @@ async fn supervised_start_delivers_one_confirmed_fence_and_only_for_store_wide_e
         let config = ExecutionConfig {
             scope,
             pure_batch_steps: 8,
-            max_runs: 1,
+            max_runs: 2,
             ..Default::default()
         };
         let engine = ExecutionEngine::launch(runtime.clone(), config).unwrap();
@@ -140,27 +140,38 @@ async fn supervised_start_delivers_one_confirmed_fence_and_only_for_store_wide_e
             InputValue::Inline(Value::Integer(73)),
         )]);
         let start = || runtime.start_run(&context, graph.fingerprint, &input, "once", None);
-        let first = start().await.unwrap().run_id;
-        assert_eq!(start().await.unwrap().run_id, first);
+        let (first, retry) = tokio::join!(start(), start());
+        let first = first.unwrap().run_id;
+        assert_eq!(retry.unwrap().run_id, first);
         let head = storage.at_position(&first, 1).await.unwrap().head;
         let initial = storage.open_at(first.clone(), head, 1).await.unwrap();
         let header = initial.state().header();
+        let supervised = scope == ExecutionScope::All;
         assert_eq!(
             header.sequence,
-            if scope == ExecutionScope::All {
+            if supervised {
                 3
             } else {
                 2
             }
         );
-        assert_eq!(header.fence, i64::from(scope == ExecutionScope::All));
-        assert_eq!(header.owner.is_some(), scope == ExecutionScope::All);
-        if scope == ExecutionScope::All {
-            check_supervised_completion(&storage, first).await;
+        assert_eq!(header.fence, i64::from(supervised));
+        assert_eq!(header.owner.is_some(), supervised);
+        drop(initial);
+        if supervised {
+            check_supervised_completion(&storage, first.clone()).await;
         } else {
             assert_eq!(storage.authority().watermark().await.unwrap().1, 1);
         }
         engine.shutdown_and_confirm().await;
+        drop(runtime);
+        drop(storage);
+        let reopened = open(&dir.0, false).await;
+        if supervised {
+            check_supervised_completion(&reopened, first).await;
+        } else {
+            assert_eq!(reopened.open(first, 1).await.unwrap().manifest().through, 2);
+        }
     }
 }
 
@@ -172,6 +183,7 @@ async fn check_supervised_completion(storage: &PortableStore, run: crate::identi
     })
     .await
     .unwrap();
+    assert_eq!(storage.authority().watermark().await.unwrap().1, 2);
     let view = storage.open(run, 1).await.unwrap();
     assert_eq!(view.manifest().through, 10);
     assert_eq!(view.manifest().status, RunStatus::Succeeded);
