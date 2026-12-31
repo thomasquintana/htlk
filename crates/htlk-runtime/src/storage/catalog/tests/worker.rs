@@ -30,7 +30,14 @@ async fn a_stopped_worker_and_a_catalog_ahead_of_the_source_never_acknowledge_wo
     let mut reports = Reports::default();
     let mut worker = CatalogWorker::new(source.clone(), reports.clone(), id);
     let (_stop, rx) = tokio::sync::watch::channel(true);
-    worker.run(1, Duration::from_secs(1), rx).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        worker.run(1, Duration::from_secs(60), rx),
+    )
+    .await
+    .expect("an already stopped worker must return before its idle timer")
+    .unwrap();
+    assert!(reports.0.lock().unwrap().is_empty());
     assert_eq!(worker.progress().await.unwrap().lag(), 2);
     let foreign = store();
     start(&foreign).await;
@@ -184,5 +191,11 @@ async fn a_host_can_stop_delivery_while_idle_and_restart_with_the_same_cursor() 
     let (stop, rx) = tokio::sync::watch::channel(false);
     drop(stop);
     let mut next = CatalogWorker::new(source, sink, id);
-    next.run(1, Duration::from_secs(3600), rx).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        next.run(1, Duration::from_secs(3600), rx),
+    )
+    .await
+    .expect("a closed stop channel must not wait for the next poll")
+    .unwrap();
 }
