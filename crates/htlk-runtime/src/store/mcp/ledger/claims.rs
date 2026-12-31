@@ -45,7 +45,7 @@ impl Ledger<'_> {
     }
 
     async fn reserve(&mut self, r: &mut McpStoredInteraction, totals: McpOwnerUsage) -> Result<()> {
-        host_owner(self.owner)?;
+        self.accounting(r, true).await?;
         let calls = totals.calls_spent + 1;
         self.totals(calls, totals.outstanding + 1).await?;
         r.state = McpWorkState::Intent;
@@ -63,7 +63,7 @@ impl Ledger<'_> {
         wrong_state: StoreError,
     ) -> Result<McpStoredInteraction> {
         let r = self.record(id).await?;
-        self.open_session(r.session).await?;
+        let session = self.open_session(r.session).await?;
         if self.generation != r.generation {
             return Err(StoreError::Fenced);
         }
@@ -72,11 +72,11 @@ impl Ledger<'_> {
         }
         self.until(r.deadline_ms)?;
         self.check_charge().await?;
+        self.check_origin(&r, &session)?;
         Ok(r)
     }
 
     async fn check_charge(&self) -> Result<()> {
-        host_owner(self.owner)?;
         require(self.usage().await?.outstanding > 0)
     }
 

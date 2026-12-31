@@ -7,11 +7,44 @@ use std::collections::BTreeSet;
 mod accounting;
 mod admission;
 mod recovery;
-pub(super) use accounting::{release, reserve};
-pub(super) use admission::{Admission, admit};
+pub(super) use accounting::{changes, release, reserve};
+pub(super) use admission::{Admission, admit, admit_from};
 pub(super) use recovery::validate;
 
+#[derive(Clone, Copy)]
+pub(super) enum Source<'a> {
+    Sql(&'a Db),
+    Pinned(&'a ReplayState, &'a McpStoredSession),
+}
+
+impl Source<'_> {
+    fn header(self, run: &RunId) -> Result<RunHeader, StoreError> {
+        match self {
+            Self::Sql(db) => load_header(db, run),
+            Self::Pinned(state, _) if &state.header().run_id == run => Ok(state.header().clone()),
+            _ => Err(StoreError::Corrupt),
+        }
+    }
+}
+
 fn record(
+    db: Source<'_>,
+    run: &RunId,
+    family: RecordFamily,
+    id: &str,
+    limits: &Limits,
+) -> Result<StoredRecord, StoreError> {
+    match db {
+        Source::Sql(db) => sql_record(db, run, family, id, limits),
+        Source::Pinned(state, _) if &state.header().run_id == run => state
+            .record(&RecordKey { family, id: id.into() })
+            .cloned()
+            .ok_or(StoreError::Missing),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn sql_record(
     db: &Db,
     run: &RunId,
     family: RecordFamily,
@@ -58,7 +91,7 @@ fn protection(value: &Value, limits: &Limits) -> Result<SecurityLabels, StoreErr
 }
 
 fn parent(
-    db: &Db,
+    db: Source<'_>,
     run: &RunId,
     scope: &StoredRecord,
     limits: &Limits,
@@ -72,12 +105,20 @@ fn parent(
     })
 }
 
-fn server_matches(db: &Db, session: Digest, attempt: &StoredRecord) -> Result<(), StoreError> {
-    let server: String = db.query_row(
-        "SELECT server_digest FROM mcp_epochs WHERE session_id=?1",
-        [session.to_string()],
-        |row| row.get(0),
-    )?;
+fn server_matches(
+    db: Source<'_>,
+    session: Digest,
+    attempt: &StoredRecord,
+) -> Result<(), StoreError> {
+    let server: String = match db {
+        Source::Pinned(_, s) if session == s.id => s.server.to_string(),
+        Source::Pinned(..) => return Err(StoreError::Corrupt),
+        Source::Sql(db) => db.query_row(
+            "SELECT server_digest FROM mcp_epochs WHERE session_id=?1",
+            [session.to_string()],
+            |row| row.get(0),
+        )?,
+    };
     if text(&attempt.payload, "server_digest")? != server {
         return Err(StoreError::Corrupt);
     }

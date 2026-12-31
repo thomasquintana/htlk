@@ -13,6 +13,23 @@ async fn rejected(r: &Run, error: StoreError) {
 }
 
 #[actix::test]
+async fn portable_ancestry_or_budget_failure_keeps_both_heads_unchanged() {
+    let r = Run::portable(|rows| {
+        edit(
+            &mut rows[3],
+            "usage_keys",
+            Value::Array(vec![Value::Text("run".into())]),
+        )
+    })
+    .await;
+    rejected(&r, StoreError::Corrupt).await;
+    let r = Run::portable(|rows| edit(&mut rows[6], "calls_spent", Value::Integer(3))).await;
+    rejected(&r, StoreError::Budget).await;
+    let r = Run::portable(|rows| edit(&mut rows[2], "owner_fence", Value::Integer(7))).await;
+    assert_eq!(r.sample().await.unwrap_err(), StoreError::Fenced);
+}
+
+#[actix::test]
 async fn reservation_must_cover_each_authoritative_usage_row_once() {
     for value in [
         Value::Null,

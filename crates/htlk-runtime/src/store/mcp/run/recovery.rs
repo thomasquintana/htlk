@@ -8,6 +8,15 @@ pub(in crate::store::mcp) fn validate(
     limits: &Limits,
 ) -> Result<(), StoreError> {
     check_parent(db, owner, interaction, limits)?;
+    validate_from(Source::Sql(db), owner, interaction, limits)
+}
+
+pub(in crate::store::mcp) fn validate_from(
+    db: Source<'_>,
+    owner: &McpOwner,
+    interaction: &McpStoredInteraction,
+    limits: &Limits,
+) -> Result<(), StoreError> {
     let McpOwnerScope::Run(run) = owner.scope() else {
         return Err(StoreError::Invalid);
     };
@@ -50,7 +59,7 @@ fn check_parent(
 }
 
 fn check_attempt(
-    db: &Db,
+    db: Source<'_>,
     run: &RunId,
     interaction: &McpStoredInteraction,
     origin: &McpOperationOrigin,
@@ -64,7 +73,7 @@ fn check_attempt(
         limits,
     )?;
     check_identity(&attempt, origin, limits)?;
-    if interaction.generation > load_header(db, run)?.fence {
+    if interaction.generation > db.header(run)?.fence {
         return Err(StoreError::Corrupt);
     }
     server_matches(db, interaction.session, &attempt)
@@ -90,7 +99,7 @@ fn check_identity(
 }
 
 fn check_reservation(
-    db: &Db,
+    db: Source<'_>,
     run: &RunId,
     interaction: &McpStoredInteraction,
     origin: &McpOperationOrigin,

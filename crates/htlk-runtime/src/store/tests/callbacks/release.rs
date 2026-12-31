@@ -1,6 +1,44 @@
 use super::*;
 use crate::mcp::client::McpWorkDelivery;
 
+#[actix::test]
+async fn portable_intent_and_release_each_publish_one_owner_and_graph_commit() {
+    let r = Run::portable(|_| {}).await;
+    let sample = r.sample().await.unwrap();
+    assert_eq!(sample.labels.as_slice(), &["ancestor"]);
+    assert_eq!(sample.deadline_ms, 70);
+    let authority = r.db.partition().unwrap().unwrap().storage.authority();
+    let (serial, position) = authority.watermark().await.unwrap();
+    let id = sample.id;
+    let begin = async || r.db.begin_mcp_work(&r.owner, id, 5, 8, 8).await.unwrap();
+    let (a, b) = tokio::join!(begin(), begin());
+    assert!(matches!(
+        (a, b),
+        (McpWorkClaim::Started(_), McpWorkClaim::Existing(_))
+            | (McpWorkClaim::Existing(_), McpWorkClaim::Started(_))
+    ));
+    r.check_charges(2).await;
+    assert_eq!(
+        authority.watermark().await.unwrap(),
+        (serial + 1, position + 1)
+    );
+    let saved = r.finish(id).await.unwrap();
+    assert!(!saved.outstanding);
+    assert_eq!(r.finish(id).await.unwrap().revision, saved.revision);
+    assert_eq!(
+        authority.watermark().await.unwrap(),
+        (serial + 2, position + 2)
+    );
+    r.check_charges(1).await;
+    let key = RecordKey {
+        family: RecordFamily::Reservation,
+        id: format!("client:{id}"),
+    };
+    let reservation = r.db.record(&r.origin.run_id, &key).await.unwrap();
+    assert!(reservation.final_record);
+    assert_eq!(reservation.revision, 2);
+}
+
 impl Run {
     async fn finish(&self, id: Digest) -> Result<McpStoredInteraction, StoreError> {
         let submission = McpReplySubmission {

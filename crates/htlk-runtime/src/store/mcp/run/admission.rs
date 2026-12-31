@@ -18,6 +18,16 @@ pub(in crate::store::mcp) fn admit(
     now: i64,
     limits: &Limits,
 ) -> Bounds {
+    admit_from(Source::Sql(db), owner, input, now, limits)
+}
+
+pub(in crate::store::mcp) fn admit_from(
+    db: Source<'_>,
+    owner: &McpOwner,
+    input: Admission<'_>,
+    now: i64,
+    limits: &Limits,
+) -> Bounds {
     let Admission {
         session,
         origin,
@@ -51,14 +61,14 @@ pub(in crate::store::mcp) fn admit(
 }
 
 fn roots(
-    db: &Db,
+    db: Source<'_>,
     run: &RunId,
     mut labels: SecurityLabels,
     mut deadline: i64,
     now: i64,
     limits: &Limits,
 ) -> Bounds {
-    let header = load_header(db, run)?;
+    let header = db.header(run)?;
     let scope = record(
         db,
         run,
@@ -77,7 +87,7 @@ fn roots(
 }
 
 struct Ancestry<'a> {
-    db: &'a Db,
+    db: Source<'a>,
     owner: &'a McpOwner,
     run: &'a RunId,
     limits: &'a Limits,

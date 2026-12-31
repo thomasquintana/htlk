@@ -54,6 +54,40 @@ pub struct RunView {
 }
 
 impl RunView {
+    /// Upgrade the exact read-only lease predicate into one fenced run write
+    /// in the same publication as its owner journal. All dependencies are
+    /// uploaded before either head can become visible.
+    pub(crate) async fn couple(
+        self,
+        entry: crate::store::JournalEntry,
+        mut owner: Publication,
+    ) -> Result<Publication> {
+        let batch = Batch {
+            id: owner.request.id.to_string(),
+            entries: vec![entry],
+        };
+        let window = PublicationWindow {
+            deadline_ms: owner.deadline_ms,
+            processing: owner.processing,
+        };
+        let stream = self.manifest.stream.clone();
+        let (mut run, object) = self
+            .store
+            .prepare(
+                stream,
+                Some((self.head, self.manifest, self.state)),
+                batch,
+                window,
+            )
+            .await?;
+        let check = owner.changes.remove(&run.key).ok_or(StoreError::Invalid)?;
+        require(check.expected == Some(self.head) && check.object == self.head.object)?;
+        require(
+            matches!((check.ownership,run.ownership),(Ownership::Verify(a),Ownership::Held(b)) if a==b),
+        )?;
+        run.combine(owner, object)
+    }
+
     pub(crate) fn head(&self) -> Head {
         self.head
     }
@@ -243,6 +277,17 @@ impl PortableStore {
         batch: Batch,
         window: PublicationWindow,
     ) -> Result<(RunView, Receipt)> {
+        let (prepared, object) = self.prepare(stream, base, batch, window).await?;
+        prepared.accept(self, object).await
+    }
+
+    async fn prepare(
+        &self,
+        stream: Stream,
+        base: Option<(Head, Manifest, ReplayState)>,
+        batch: Batch,
+        window: PublicationWindow,
+    ) -> Result<(Prepared, Digest)> {
         let previous = base.as_ref().map(|(_, m, _)| m.segment);
         let segment = Segment {
             stream,
@@ -260,7 +305,7 @@ impl PortableStore {
             .blobs
             .put(prepared.manifest.encode(&self.limits)?)
             .await?;
-        prepared.accept(self, object).await
+        Ok((prepared, object))
     }
 }
 
@@ -354,13 +399,31 @@ impl Prepared {
             && (self.expected.is_none() || validation::replaces_root(&segment.batches[0])?))
     }
 
-    async fn accept(mut self, store: &PortableStore, object: Digest) -> Result<(RunView, Receipt)> {
+    fn combine(&mut self, mut owner: Publication, object: Digest) -> Result<Publication> {
+        self.bind_run(object);
+        for (key, change) in &self.proposal.changes {
+            require(owner.changes.insert(*key, *change).is_none())?;
+        }
+        owner.deadline_ms = self.proposal.deadline_ms;
+        let digest = format!(
+            "htlk.callback/0.1:{}:{}",
+            owner.request.digest, self.proposal.request.digest
+        );
+        owner.request.digest = hash_bytes(digest.as_bytes());
+        Ok(owner)
+    }
+
+    fn bind_run(&mut self, object: Digest) {
         let change = Change {
             expected: self.expected,
             ownership: self.ownership,
             object,
         };
         self.proposal.changes.insert(self.key, change);
+    }
+
+    async fn accept(mut self, store: &PortableStore, object: Digest) -> Result<(RunView, Receipt)> {
+        self.bind_run(object);
         let request = self.proposal.request;
         let receipt = match store.authority.publish(self.proposal).await {
             Err(StoreError::CommitUnknown) => store

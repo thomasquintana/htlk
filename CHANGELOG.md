@@ -17,6 +17,8 @@ User-visible changes and compatibility boundaries are recorded here, following
 - Fence host and native callback dispatch behind a single durable work claim.
 - Recover saved callback replies, acknowledgements and protected late evidence.
   Settling an uncertain call releases concurrency without refunding the call.
+- Commit run-owned callback intent and completion together with the run, scope
+  and invocation budgets they affect.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Keep dependent pure decisions in a bounded private scheduling context until publication.
 - Introduce transactional execution authority for portable manifest publication.

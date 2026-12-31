@@ -90,7 +90,7 @@ impl PreparedTransition {
         Ok(None)
     }
 
-    pub(super) fn entry(
+    pub(in crate::store) fn entry(
         &self,
         header: &RunHeader,
         after: i64,

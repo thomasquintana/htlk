@@ -22,7 +22,7 @@ impl Ledger<'_> {
         if !r.outstanding {
             return Ok(());
         }
-        host_owner(self.owner)?;
+        self.accounting(r, false).await?;
         let usage = self.usage().await?;
         let remaining = usage
             .outstanding

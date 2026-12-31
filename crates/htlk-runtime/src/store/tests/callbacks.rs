@@ -114,6 +114,57 @@ fn accounting(seed: &RunSeed, origin: &McpOperationOrigin) -> Vec<RecordWrite> {
 }
 
 impl Run {
+    async fn portable(change: impl FnOnce(&mut Vec<RecordWrite>)) -> Self {
+        use crate::storage::{PortableStore, codec::Batch};
+        struct Clock;
+        impl crate::clock::CoordinatorClock for Clock {
+            fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+                Ok(10)
+            }
+        }
+        let Self { db, owner, origin, .. } = Self::new(change).await;
+        let storage =
+            PortableStore::ephemeral("callbacks", std::sync::Arc::new(Clock), Limits::default())
+                .unwrap();
+        let mut entries = vec![];
+        for after in 0..3 {
+            entries.extend(db.journal(&origin.run_id, after, 1).await.unwrap());
+        }
+        let mut rows = entries.into_iter();
+        let mut batch = |name: &str| Batch {
+            id: name.into(),
+            entries: vec![rows.next().unwrap()],
+        };
+        let (view, _) = storage
+            .create(origin.run_id.clone(), batch("start"), Default::default())
+            .await
+            .unwrap();
+        let (view, _) = view
+            .append(batch("claim"), Default::default())
+            .await
+            .unwrap();
+        view.append(batch("dispatch"), Default::default())
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let config = StoreConfig {
+            max_page_size: 1,
+            ..Default::default()
+        };
+        let db = Store::portable(storage, config, Default::default()).unwrap();
+        let session = db
+            .open_mcp_epoch(&owner, hash_bytes(b"server"), 3)
+            .await
+            .unwrap()
+            .id;
+        Self {
+            db,
+            owner,
+            origin,
+            session,
+        }
+    }
+
     async fn new(change: impl FnOnce(&mut Vec<RecordWrite>)) -> Self {
         Self::with_limits(Limits::default(), change).await
     }

@@ -28,13 +28,30 @@ pub(in crate::store::mcp) fn reserve(
     now: i64,
     limits: &Limits,
 ) -> Result<(), StoreError> {
+    if let Some(change) = changes(Source::Sql(tx), owner, interaction, now, limits, true)? {
+        change.commit(tx, owner, now, limits)?;
+    }
+    Ok(())
+}
+
+pub(in crate::store::mcp) fn changes(
+    tx: Source<'_>,
+    owner: &McpOwner,
+    interaction: &McpStoredInteraction,
+    now: i64,
+    limits: &Limits,
+    acquiring: bool,
+) -> Result<Option<Change>, StoreError> {
     let Some(origin) = &interaction.origin else {
-        return Ok(());
+        return Ok(None);
     };
     let request = JsonDocument::new(&interaction.request, limits).map_err(StoreError::corrupt)?;
     let method = text(request.value(), "method")?;
     if method == "roots/list" {
-        return Ok(());
+        return Ok(None);
+    }
+    if !acquiring {
+        return release_writes(tx, origin, interaction, limits).map(Some);
     }
     let input = Admission {
         session: interaction.session,
@@ -64,23 +81,22 @@ pub(in crate::store::mcp) fn reserve(
         final_record: false,
         payload,
     });
-    Change {
+    Ok(Some(Change {
         id: interaction.id,
         action: "client_intent",
         writes,
-    }
-    .commit(tx, owner, now, limits)
+    }))
 }
 
 fn check_admission(
-    tx: &Db,
+    tx: Source<'_>,
     owner: &McpOwner,
     interaction: &McpStoredInteraction,
     input: Admission<'_>,
     now: i64,
     limits: &Limits,
 ) -> Result<(), StoreError> {
-    let (labels, deadline) = admit(tx, owner, input, now, limits)?;
+    let (labels, deadline) = admit_from(tx, owner, input, now, limits)?;
     if labels != interaction.labels || deadline != interaction.deadline_ms {
         return Err(StoreError::Conflict);
     }
@@ -88,7 +104,7 @@ fn check_admission(
 }
 
 fn reservation_keys(
-    tx: &Db,
+    tx: Source<'_>,
     origin: &McpOperationOrigin,
     limits: &Limits,
 ) -> Result<Vec<Value>, StoreError> {
@@ -111,7 +127,7 @@ fn reservation_keys(
 }
 
 fn charges(
-    tx: &Db,
+    tx: Source<'_>,
     origin: &McpOperationOrigin,
     keys: &[Value],
     limits: &Limits,
@@ -126,7 +142,7 @@ fn charges(
 }
 
 fn checked_keys<'a>(
-    tx: &Db,
+    tx: Source<'_>,
     origin: &McpOperationOrigin,
     keys: &'a [Value],
     limits: &Limits,
@@ -196,13 +212,18 @@ pub(in crate::store::mcp) fn release(
     now: i64,
     limits: &Limits,
 ) -> Result<(), StoreError> {
-    let Some(origin) = &interaction.origin else {
-        return Ok(());
-    };
-    let request = JsonDocument::new(&interaction.request, limits).map_err(StoreError::corrupt)?;
-    if text(request.value(), "method")? == "roots/list" {
-        return Ok(());
+    if let Some(change) = changes(Source::Sql(tx), owner, interaction, now, limits, false)? {
+        change.commit(tx, owner, now, limits)?;
     }
+    Ok(())
+}
+
+fn release_writes(
+    tx: Source<'_>,
+    origin: &McpOperationOrigin,
+    interaction: &McpStoredInteraction,
+    limits: &Limits,
+) -> Result<Change, StoreError> {
     let reservation = record(
         tx,
         &origin.run_id,
@@ -224,16 +245,15 @@ pub(in crate::store::mcp) fn release(
         )?,
         true,
     ));
-    Change {
+    Ok(Change {
         id: interaction.id,
         action: "client_release",
         writes,
-    }
-    .commit(tx, owner, now, limits)
+    })
 }
 
 pub(super) fn outstanding_keys<'a>(
-    tx: &Db,
+    tx: Source<'_>,
     origin: &McpOperationOrigin,
     reservation: &'a StoredRecord,
     limits: &Limits,
@@ -266,7 +286,7 @@ fn release_one(usage: &StoredRecord) -> Result<RecordWrite, StoreError> {
     ))
 }
 
-struct Change {
+pub(in crate::store::mcp) struct Change {
     id: Digest,
     action: &'static str,
     writes: Vec<RecordWrite>,
@@ -280,14 +300,37 @@ impl Change {
         now: i64,
         limits: &Limits,
     ) -> Result<(), StoreError> {
-        let Self { id, action, writes } = self;
         let McpOwnerScope::Run(run) = owner.scope() else {
             return Err(StoreError::Invalid);
         };
         let header = load_header(tx, run)?;
+        let (lease, prepared) = self.prepare(&header, owner, now, limits)?;
+        prepared.apply(tx, &lease, limits)?;
+        Ok(())
+    }
+
+    pub(in crate::store::mcp) fn entry(
+        self,
+        header: &RunHeader,
+        owner: &McpOwner,
+        now: i64,
+        limits: &Limits,
+    ) -> Result<JournalEntry, StoreError> {
+        let (_, prepared) = self.prepare(header, owner, now, limits)?;
+        prepared.entry(header, header.sequence, now, limits)
+    }
+
+    fn prepare(
+        self,
+        header: &RunHeader,
+        owner: &McpOwner,
+        now: i64,
+        limits: &Limits,
+    ) -> Result<(RunLease, transitions::PreparedTransition), StoreError> {
+        let Self { id, action, writes } = self;
         let lease = RunLease {
-            run_id: run.clone(),
-            owner: header.owner.ok_or(StoreError::Fenced)?,
+            run_id: header.run_id.clone(),
+            owner: header.owner.clone().ok_or(StoreError::Fenced)?,
             fence: owner.generation(),
         };
         let transition = Transition {
@@ -302,14 +345,13 @@ impl Change {
             root: None,
             expected_fingerprint: Some(header.fingerprint),
         };
-        transitions::PreparedTransition::new(&lease, transition, limits)?
-            .apply(tx, &lease, limits)?;
-        Ok(())
+        let prepared = transitions::PreparedTransition::new(&lease, transition, limits)?;
+        Ok((lease, prepared))
     }
 }
 
 fn usage_keys(
-    db: &Db,
+    db: Source<'_>,
     origin: &McpOperationOrigin,
     limits: &Limits,
 ) -> Result<BTreeSet<String>, StoreError> {
@@ -332,7 +374,7 @@ fn usage_keys(
 }
 
 fn usage_scope(
-    db: &Db,
+    db: Source<'_>,
     run: &RunId,
     node: &StoredRecord,
     keys: &mut BTreeSet<String>,

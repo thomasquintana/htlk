@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 mod claims;
 mod epochs;
 mod events;
+mod graph;
 mod interaction;
 mod late;
 mod receive;
@@ -52,6 +53,8 @@ pub(super) struct Ledger<'a> {
     changes: BTreeMap<Key, Change>,
     ownership: Ownership,
     deadline: Option<i64>,
+    view: Option<std::sync::Arc<crate::storage::RunView>>,
+    entry: Option<JournalEntry>,
 }
 
 fn key(owner: &McpOwner) -> Key {
@@ -103,6 +106,8 @@ impl<'a> Ledger<'a> {
             changes: BTreeMap::new(),
             ownership: Ownership::Unowned,
             deadline: None,
+            view: None,
+            entry: None,
         };
         if let Some(h) = head {
             ledger.restore(h).await?;
@@ -196,6 +201,7 @@ impl<'a> Ledger<'a> {
             fence: h.fence,
         };
         let key = Key::new(Domain::Run, &text(run.as_str()), self.store.limits())?;
+        self.view = Some(view);
         self.changes.insert(
             key,
             Change {
@@ -316,13 +322,22 @@ impl<'a> Ledger<'a> {
             id: Digest::from_bytes(bytes),
             digest: object,
         };
-        Ok(Publication {
+        let proposal = Publication {
             request,
             changes: self.changes,
             observed_ms: self.now,
             deadline_ms: self.deadline,
             processing: None,
-        })
+        };
+        match self.entry {
+            None => Ok(proposal),
+            Some(entry) => {
+                let view = self.view.ok_or(StoreError::Invalid)?;
+                std::sync::Arc::unwrap_or_clone(view)
+                    .couple(entry, proposal)
+                    .await
+            },
+        }
     }
 
     async fn commit(self) -> Result<()> {

@@ -47,14 +47,20 @@ impl Ledger<'_> {
         c: &Callback,
     ) -> Result<McpStoredInteraction> {
         let i = &c.ingress;
-        self.open_session(i.session).await?;
+        let session = self.open_session(i.session).await?;
         if self.state(c.id).await?.is_some() {
             return c.duplicate(self.record(c.id).await?);
         }
-        host_owner(self.owner)?;
-        if c.origin.is_some() {
-            return Err(StoreError::Invalid);
-        }
+        let (labels, deadline_ms) = self.admit(
+            &session,
+            run::Admission {
+                session: i.session,
+                origin: c.origin.as_ref(),
+                method: &c.method,
+                labels: i.labels.clone(),
+                deadline: i.deadline_ms,
+            },
+        )?;
         let mut record = McpStoredInteraction {
             id: c.id,
             session: i.session,
@@ -62,8 +68,9 @@ impl Ledger<'_> {
             request: i.request.clone(),
             raw_digest: hash_bytes(&i.request),
             generation: self.generation,
-            deadline_ms: i.deadline_ms,
-            labels: i.labels.clone(),
+            deadline_ms,
+            labels,
+            origin: c.origin.clone(),
             parent_interaction: c.parent,
             ..interaction::pending(McpWorkState::Pending)
         };
