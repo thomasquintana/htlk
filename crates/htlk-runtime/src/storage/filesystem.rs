@@ -23,6 +23,27 @@ pub struct FileBlobs {
 }
 
 impl FileBlobs {
+    // The log materializer runs on its own blocking thread. Sync every new
+    // file and directory entry, then flush the volume once for the whole set.
+    pub(super) fn materialize(&self, key: &BlobKey, data: &[u8]) -> Result<(), BlobError> {
+        if publish(&self.root, key, data, &self.synced)? == Creation::Existing {
+            let (_, path) = location(&self.root, key, None)?;
+            let file = File::open(path).map_err(io_error)?;
+            let mut existing = Vec::new();
+            file.take(data.len() as u64 + 1)
+                .read_to_end(&mut existing)
+                .map_err(io_error)?;
+            if existing != data {
+                return Err(BlobError::Corrupt);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_materialization(&self) -> Result<(), BlobError> {
+        flush_volume(&self.root)
+    }
+
     /// Open an existing, dedicated, host-protected directory on a blocking worker.
     /// The root and ancestors must remain stable for the handle's lifetime.
     ///

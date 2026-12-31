@@ -23,6 +23,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
+mod paired;
+mod redo;
+mod segment;
+
 struct Local {
     root: PathBuf,
     directory: File,
@@ -30,6 +34,7 @@ struct Local {
     state: Mutex<Option<State>>,
     writer: Mutex<()>,
     queue: Mutex<Vec<Pending>>,
+    log: Option<redo::Log>,
 }
 
 struct Pending {
@@ -39,6 +44,9 @@ struct Pending {
 
 impl Drop for Local {
     fn drop(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.stop();
+        }
         // Unix locks belong to the open file description. A duplicate held
         // across fork/exec must not extend the final authority handle's lease.
         let _ = self.directory.unlock();
@@ -122,8 +130,20 @@ impl State {
 
 impl Local {
     fn open(root: PathBuf, namespace: String, create: bool) -> Result<Self> {
+        Self::initialize(root, namespace, create, None)
+    }
+
+    fn initialize(
+        root: PathBuf,
+        namespace: String,
+        create: bool,
+        pair: Option<(Arc<crate::storage::FileBlobs>, Digest)>,
+    ) -> Result<Self> {
         let root = std::path::absolute(root).map_err(io_error)?;
         let directory = lock_directory(&root, create)?;
+        let log = pair
+            .map(|(files, id)| redo::Log::new(&root, &namespace, files, id))
+            .transpose()?;
         let local = Self {
             root,
             directory,
@@ -131,6 +151,7 @@ impl Local {
             state: Mutex::new(None),
             writer: Mutex::default(),
             queue: Mutex::default(),
+            log,
         };
         let state = local.recover(create)?;
         *local.lock()? = Some(state);
@@ -147,31 +168,56 @@ impl Local {
             self.advance(0, None)?;
             return Ok(state);
         }
+        self.restore_prefix(&mut state)?;
+        if let Some(log) = &self.log {
+            log.restore(&state.log)?;
+        }
+        self.directory.sync_all().map_err(io_error)?;
+        Ok(state)
+    }
+
+    fn restore_prefix(&self, state: &mut State) -> Result<()> {
         let (through, expected) = self.pointer()?;
         for serial in 1..=through {
-            let bytes = read(&self.root.join(name(serial)))?;
+            let (bytes, link) = self.record(serial)?;
             let commit = format::decode(&self.namespace, state.last, &bytes)?;
             check(&state.view, serial, &commit)?;
             state.view.apply(commit);
-            state.log.push(hash_bytes(&bytes));
+            state.log.push(link);
             state.last = state.log.last().copied();
         }
-        require(state.last == expected)?;
-        self.directory.sync_all().map_err(io_error)?;
-        Ok(state)
+        require(state.last == expected)
+    }
+
+    fn record(&self, serial: i64) -> Result<(Vec<u8>, Digest)> {
+        let path = self.root.join(name(serial));
+        if self.log.is_some() {
+            let (segment, _) = segment::Segment::open(&path)?;
+            return Ok((segment.control, hash_bytes(&segment.descriptor)));
+        }
+        let bytes = read(&path)?;
+        let digest = hash_bytes(&bytes);
+        Ok((bytes, digest))
+    }
+
+    fn profile(&self) -> Value {
+        self.log.as_ref().map_or_else(
+            || text("htlk.authority/0.1"),
+            |log| Value::Array(vec![text("htlk.logged/0.1"), reference(Some(log.identity))]),
+        )
     }
 
     fn pointer(&self) -> Result<(i64, Option<Digest>)> {
         let bytes = read(&self.root.join("HEAD"))?;
         let value = cbor::decode(&bytes, &Limits::default())?;
         let [kind, ns, serial, id] = fields(&value)?;
-        require(kind == &text("htlk.authority/0.1") && ns == &text(&self.namespace))?;
+        require(kind == &self.profile() && ns == &text(&self.namespace))?;
         Ok((number(serial)?, optional(id, digest)?))
     }
 
     fn advance(&self, serial: i64, id: Option<Digest>) -> Result<()> {
         let pointer = Value::Array(vec![
-            text("htlk.authority/0.1"),
+            self.profile(),
             text(&self.namespace),
             Value::Integer(serial),
             reference(id),
@@ -183,28 +229,30 @@ impl Local {
 
     fn replace(&self, target: &str, bytes: &[u8]) -> Result<()> {
         let tmp = self.write_pending(bytes)?;
-        self.order_before_rename()?;
+        order(&self.directory)?;
         self.install(tmp, target)
     }
+}
 
-    fn order_before_rename(&self) -> Result<()> {
-        // F_BARRIERFSYNC orders all previously fsynced files on this device
-        // ahead of the rename. Only install's subsequent full flush can ack.
-        #[cfg(target_vendor = "apple")]
-        {
-            use nix::{
-                errno::Errno,
-                fcntl::{FcntlArg, fcntl},
-            };
-            match fcntl(&self.directory, FcntlArg::F_BARRIERFSYNC) {
-                Ok(_) => return Ok(()),
-                Err(Errno::EINVAL | Errno::ENOTSUP | Errno::ENOTTY) => {},
-                Err(e) => return Err(io_error(e.into())),
-            }
+fn order(directory: &File) -> Result<()> {
+    // F_BARRIERFSYNC orders all previously fsynced files on this device
+    // ahead of the rename. Only install's subsequent full flush can ack.
+    #[cfg(target_vendor = "apple")]
+    {
+        use nix::{
+            errno::Errno,
+            fcntl::{FcntlArg, fcntl},
+        };
+        match fcntl(directory, FcntlArg::F_BARRIERFSYNC) {
+            Ok(_) => return Ok(()),
+            Err(Errno::EINVAL | Errno::ENOTSUP | Errno::ENOTTY) => {},
+            Err(e) => return Err(io_error(e.into())),
         }
-        self.directory.sync_all().map_err(io_error)
     }
+    directory.sync_all().map_err(io_error)
+}
 
+impl Local {
     fn write_pending(&self, bytes: &[u8]) -> Result<PathBuf> {
         let tmp = self.root.join(".pending");
         match fs::remove_file(&tmp) {
@@ -230,10 +278,21 @@ impl Local {
             .map_err(|_| StoreError::CommitUnknown)
     }
 
-    fn append(&self, prior: Option<Digest>, commit: &Commit) -> Result<Digest> {
+    fn append(
+        &self,
+        prior: Option<Digest>,
+        commit: &Commit,
+        tail: Option<&[u8]>,
+    ) -> Result<Digest> {
         let bytes = format::encode(&self.namespace, prior, commit)?;
         let serial = commit.receipt.serial;
-        let digest = hash_bytes(&bytes);
+        let (bytes, digest) = if self.log.is_some() {
+            let frame = segment::Segment::new(bytes, tail)?;
+            (frame.frame(tail)?, hash_bytes(&frame.descriptor))
+        } else {
+            let digest = hash_bytes(&bytes);
+            (bytes, digest)
+        };
         let tmp = self.write_pending(&bytes)?;
         fs::rename(tmp, self.root.join(name(serial))).map_err(io_error)?;
         Ok(digest)
@@ -247,30 +306,53 @@ impl Local {
         requests: &[Pending],
         clock: &dyn CoordinatorClock,
     ) -> Result<Vec<Result<Receipt>>> {
-        let (mut view, mut prior) = {
-            let guard = self.lock()?;
-            let state = guard.as_ref().ok_or(StoreError::Closed)?;
-            (state.participants(requests), state.last)
-        };
+        let (mut view, mut prior) = self.participants(requests)?;
         let mut additions = Vec::new();
         let mut answers = Vec::with_capacity(requests.len());
+        let bodies = self
+            .log
+            .as_ref()
+            .map(redo::Log::snapshot)
+            .transpose()?
+            .unwrap_or_default();
+        let mut tail = segment::encode(&bodies)?;
         for pending in requests {
             let decision = prepare(&view, &pending.proposal, clock);
             let answer = decision.as_ref().map(|c| c.receipt).map_err(|e| *e);
             if let Ok(commit) = decision
                 && !commit.heads.is_empty()
             {
-                let digest = self.append(prior, &commit)?;
+                let digest = self.append(prior, &commit, tail.take().as_deref())?;
                 prior = Some(digest);
                 view.apply(commit.clone());
                 additions.push((commit, digest));
             }
             answers.push(answer);
         }
-        if !additions.is_empty() {
-            self.publish_prefix(additions)?;
-        }
+        self.finish_group(additions, bodies)?;
         Ok(answers)
+    }
+
+    fn participants(&self, requests: &[Pending]) -> Result<(View, Option<Digest>)> {
+        let guard = self.lock()?;
+        let state = guard.as_ref().ok_or(StoreError::Closed)?;
+        Ok((state.participants(requests), state.last))
+    }
+
+    fn finish_group(
+        &self,
+        additions: Vec<(Commit, Digest)>,
+        bodies: segment::Bodies,
+    ) -> Result<()> {
+        if let Some((first, link)) = additions.first() {
+            let start = (first.receipt.serial, *link);
+            self.publish_prefix(additions)?;
+            if let Some(log) = &self.log {
+                log.published(start.0, start.1, bodies)
+                    .map_err(|_| StoreError::CommitUnknown)?;
+            }
+        }
+        Ok(())
     }
 
     fn publish_prefix(&self, additions: Vec<(Commit, Digest)>) -> Result<()> {
@@ -323,8 +405,8 @@ impl super::Feed for Local {
             };
             (id, index.checked_sub(1).map(|i| state.log[i]))
         };
-        let bytes = read(&self.root.join(name(serial)))?;
-        require(hash_bytes(&bytes) == expected)?;
+        let (bytes, link) = self.record(serial)?;
+        require(link == expected)?;
         format::decode(&self.namespace, prior, &bytes).map(Some)
     }
 

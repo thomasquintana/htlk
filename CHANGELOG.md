@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Add a paired Unix transaction log with bounded, verified redo, background
+  materialization and an exclusive recovery boundary for collection.
+
 - Reuse a newly admitted portable run for lease and header reads while its
   committed head still matches the execution authority.
 

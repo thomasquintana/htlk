@@ -113,3 +113,98 @@ fn final_handle_releases_exclusion_even_with_an_inherited_descriptor() {
     drop(reopened);
     fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn committed_redo_recovers_before_exposure_and_cannot_revive_a_deleted_body() {
+    use super::super::Feed;
+    use crate::storage::{BlobError, Blobs, Creation, FileBlobs};
+    let root = std::env::temp_dir().join(format!("htlk-redo-{}", getrandom::u64().unwrap()));
+    let objects = root.join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    let files = Arc::new(FileBlobs::open(&objects).await.unwrap());
+    let disk = Blobs::new("ns", files.clone(), 64).unwrap();
+    let path = root.join("authority");
+    let id = hash_bytes(b"object root");
+    let open =
+        |create| Local::initialize(path.clone(), "ns".into(), create, Some((files.clone(), id)));
+    let mut local = open(true).unwrap();
+    let log = local.log.as_mut().unwrap();
+    // Simulate a process that never schedules its materializer.
+    log.stop();
+    let body = b"new dependency";
+    let key = hash_bytes(body);
+    assert!(matches!(
+        log.insert(key, body.to_vec()),
+        Ok(Creation::Created)
+    ));
+    let group = [proposal(1, 1), proposal(2, 2)];
+    let answers = local.group(&group, &SystemClock).unwrap();
+    assert_eq!(answers[1].unwrap().serial, 2);
+    let first = local.event(1).unwrap();
+    assert_eq!(disk.get(key, None).await, Err(BlobError::Missing));
+    drop(local);
+    assert!(Local::open(path.clone(), "ns".into(), false).is_err());
+    let file = path.join(name(1));
+    let frame = fs::read(&file).unwrap();
+    fs::write(&file, &frame[..frame.len() - 1]).unwrap();
+    assert!(open(false).is_err());
+    assert_eq!(disk.get(key, None).await, Err(BlobError::Missing));
+    fs::write(&file, &frame).unwrap();
+    let restored = open(false).unwrap();
+    assert_eq!(restored.event(1).unwrap(), first);
+    assert_eq!(
+        restored.event(2).unwrap().unwrap().receipt,
+        answers[1].unwrap()
+    );
+    assert_eq!(disk.get(key, None).await.unwrap(), body);
+    drop(restored);
+    disk.remove(key).await.unwrap();
+    let again = open(false).unwrap();
+    assert_eq!(again.event(1).unwrap(), first);
+    assert_eq!(disk.get(key, None).await, Err(BlobError::Missing));
+    drop(again);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn logged_handles_share_exclusion_and_reject_swapped_roots_and_excess_staging() {
+    use crate::storage::{BlobError, Blobs, FileBlobs};
+    let root = std::env::temp_dir().join(format!("htlk-bounds-{}", getrandom::u64().unwrap()));
+    let objects = root.join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    let (authority, provider) =
+        ExecutionAuthority::create_logged(&root, "ns", Arc::new(SystemClock))
+            .await
+            .unwrap();
+    let open = || ExecutionAuthority::open_logged(&root, "ns", Arc::new(SystemClock));
+    let disk = Blobs::new(
+        "ns",
+        Arc::new(FileBlobs::open(&objects).await.unwrap()),
+        segment::MAX_BYTES,
+    )
+    .unwrap();
+    let body = vec![7; segment::MAX_BYTES];
+    let id = hash_bytes(&body);
+    provider.prepare(&disk.key(id), body).await.unwrap();
+    assert_eq!(disk.length(id).await, Err(BlobError::Missing));
+    let spill = hash_bytes(b"x");
+    provider
+        .prepare(&disk.key(spill), vec![b'x'])
+        .await
+        .unwrap();
+    assert_eq!(disk.get(spill, None).await.unwrap(), b"x");
+    drop(authority);
+    assert!(matches!(open().await, Err(StoreError::Conflict)));
+    provider.flush().await.unwrap();
+    assert_eq!(disk.length(id).await.unwrap(), segment::MAX_BYTES);
+    drop(provider);
+    drop(open().await.unwrap());
+    let wrong = reference(Some(hash_bytes(b"foreign")));
+    fs::write(
+        objects.join(".partition"),
+        cbor::encode(&wrong, &Limits::default()).unwrap(),
+    )
+    .unwrap();
+    assert!(open().await.is_err());
+    fs::remove_dir_all(root).unwrap();
+}
