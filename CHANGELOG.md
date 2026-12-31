@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Keep shared S3 connection drivers alive across short-lived execution workers
+  when the provider is created on the host runtime.
+
 - Run the performance driver against filesystem or S3-compatible execution
   storage, including guard-heavy workloads and provider traffic measurements.
 

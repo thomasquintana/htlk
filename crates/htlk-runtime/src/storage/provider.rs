@@ -7,12 +7,34 @@ use aws_sdk_s3::{Client, error::SdkError};
 pub struct S3Blobs {
     client: Client,
     bucket: String,
+    driver: Option<tokio::runtime::Handle>,
 }
 
 impl S3Blobs {
     /// Use the host's credentials, endpoint, retry policy and network timeouts.
+    /// Construct inside the long-lived host runtime when sharing across
+    /// execution workers. Keep its I/O driver running until the provider drains.
+    /// Outside a runtime the caller supplies the driver on every poll.
     pub fn new(client: Client, bucket: String) -> Self {
-        Self { client, bucket }
+        Self {
+            client,
+            bucket,
+            driver: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    // Worker systems can disappear between any two decisions. Bind the SDK's
+    // pooled sockets and background connection tasks to the host driver. Poll
+    // inline to preserve the caller's cancellation and borrowed sink lifetime.
+    fn transfer<'a, T>(
+        &'a self,
+        future: impl Future<Output = Result<T, BlobError>> + Send + 'a,
+    ) -> Transfer<'a, T> {
+        let mut task = Box::pin(future);
+        Box::pin(std::future::poll_fn(move |cx| {
+            let _guard = self.driver.as_ref().map(tokio::runtime::Handle::enter);
+            task.as_mut().poll(cx)
+        }))
     }
 }
 
@@ -50,7 +72,7 @@ fn candidate(page: &super::BlobPage, path: &str) -> Result<super::Digest, BlobEr
 
 impl BlobProvider for S3Blobs {
     fn candidates<'a>(&'a self, page: &'a super::BlobPage) -> Transfer<'a, Vec<super::Digest>> {
-        Box::pin(async move {
+        self.transfer(async move {
             let result = self
                 .client
                 .list_objects_v2()
@@ -77,7 +99,7 @@ impl BlobProvider for S3Blobs {
     }
 
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
-        Box::pin(async move {
+        self.transfer(async move {
             let result = self
                 .client
                 .put_object()
@@ -102,7 +124,7 @@ impl BlobProvider for S3Blobs {
     }
 
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
-        Box::pin(async move {
+        self.transfer(async move {
             let meta = self
                 .client
                 .head_object()
@@ -116,7 +138,7 @@ impl BlobProvider for S3Blobs {
     }
 
     fn read<'a>(&'a self, key: &'a BlobKey, sink: &'a mut BlobSink) -> Transfer<'a, ()> {
-        Box::pin(async move {
+        self.transfer(async move {
             let mut object = self
                 .client
                 .get_object()
@@ -141,7 +163,7 @@ impl BlobProvider for S3Blobs {
     }
 
     fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
-        Box::pin(async move {
+        self.transfer(async move {
             self.client
                 .delete_object()
                 .bucket(&self.bucket)

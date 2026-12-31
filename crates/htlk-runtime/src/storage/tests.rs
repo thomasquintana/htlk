@@ -41,6 +41,35 @@ async fn final_component_symlinks_cannot_alias_a_valid_blob_in_another_namespace
 
 #[cfg(feature = "s3")]
 #[tokio::test]
+async fn pooled_s3_transfers_outlive_individual_worker_systems() {
+    let Ok(port) = std::env::var("HTLK_TEST_MINIO_PORT") else {
+        return;
+    };
+    let ns = format!("workers-{}", std::process::id());
+    let blobs = Blobs::new(&ns, s3(port.parse().unwrap()), 128).unwrap();
+    let process = async |n: u8| {
+        let b = blobs.clone();
+        tokio::task::spawn_blocking(move || {
+            actix::System::new().block_on(async move {
+                let id = b.put(vec![n; 128]).await.unwrap();
+                assert_eq!(b.get(id, None).await.unwrap(), vec![n; 128]);
+                id
+            })
+        })
+        .await
+        .unwrap()
+    };
+    for n in 0..12 {
+        let (one, two) = tokio::join!(process(n), process(100 + n));
+        assert_eq!(blobs.get(one, None).await.unwrap(), vec![n; 128]);
+        assert_eq!(blobs.get(two, None).await.unwrap(), vec![100 + n; 128]);
+        blobs.remove(one).await.unwrap();
+        blobs.remove(two).await.unwrap();
+    }
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
 async fn conditional_s3_provider() {
     if let Ok(port) = std::env::var("HTLK_TEST_MINIO_PORT") {
         conformance(s3(port.parse().unwrap())).await;
