@@ -302,13 +302,14 @@ impl Store {
     pub async fn create_run(&self, seed: RunSeed) -> Result<(), StoreError> {
         self.validate_seed(&seed)?;
         let limits = self.config.limits.clone();
-        let payload = cbor::encode(
-            &Value::Array(vec![
-                Value::Text(seed.fingerprint.to_string()),
-                Value::Text(seed.root_scope.to_string()),
-            ]),
-            &self.config.limits,
-        )?;
+        let created = Value::Array(vec![
+            Value::Text(seed.fingerprint.to_string()),
+            Value::Text(seed.root_scope.to_string()),
+        ]);
+        if let Some(p) = self.partition()? {
+            return p.create(seed, created).await;
+        }
+        let payload = cbor::encode(&created, &limits)?;
         self.connection.call(move |db| -> Result<(), StoreError> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let inserted = tx.execute("INSERT OR IGNORE INTO runs(run_id,fingerprint,root_scope,status,sequence,fence,last_time_ms) VALUES(?1,?2,?3,'running',1,0,?4)", params![seed.run_id.as_str(), seed.fingerprint.to_string(), seed.root_scope.to_string(), seed.timestamp_ms])?;

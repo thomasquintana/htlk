@@ -10,6 +10,39 @@ use htlk_executable::digest::Digest;
 use std::{collections::BTreeSet, sync::Arc};
 
 impl Handle {
+    fn batch(entries: Vec<JournalEntry>) -> Result<Batch, StoreError> {
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|_| StoreError::Closed)?;
+        Ok(Batch {
+            id: Digest::from_bytes(nonce).to_string(),
+            entries,
+        })
+    }
+
+    pub(in crate::store) async fn create(
+        &self,
+        seed: crate::store::RunSeed,
+        payload: htlk_executable::cbor::Value,
+    ) -> Result<(), StoreError> {
+        let entry = JournalEntry {
+            run_id: seed.run_id.clone(),
+            sequence: 1,
+            event: crate::store::JournalEvent::RunCreated,
+            record_version: "0.1",
+            actor: seed.actor,
+            timestamp_ms: seed.timestamp_ms,
+            causation: seed.causation,
+            command_id: None,
+            payload,
+        };
+        let (view, _) = self
+            .storage
+            .create(seed.run_id, Self::batch(vec![entry])?, Default::default())
+            .await?;
+        self.remember(Arc::new(view));
+        Ok(())
+    }
+
     pub async fn view(&self, run: &RunId) -> Result<Arc<RunView>, StoreError> {
         let head = self.storage.current(run).await?;
         if let Some(hit) = self
@@ -57,12 +90,7 @@ impl Handle {
         window: PublicationWindow,
         barrier: Barrier,
     ) -> Result<Arc<RunView>, StoreError> {
-        let mut nonce = [0; 32];
-        getrandom::fill(&mut nonce).map_err(|_| StoreError::Closed)?;
-        let batch = Batch {
-            id: Digest::from_bytes(nonce).to_string(),
-            entries,
-        };
+        let batch = Self::batch(entries)?;
         if let Ok(mut cache) = self.resident.lock() {
             cache.retain(|old| !Arc::ptr_eq(old, &view));
         }

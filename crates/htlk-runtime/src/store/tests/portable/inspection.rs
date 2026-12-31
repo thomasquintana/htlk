@@ -53,11 +53,8 @@ async fn historical_records_and_journal_are_isolated_from_later_publications() {
     );
     let storage = &store.partition().unwrap().unwrap().storage;
     let view = storage.open(run, 8).await.unwrap();
-    storage
-        .blobs()
-        .remove(view.manifest().segment)
-        .await
-        .unwrap();
+    let segment = view.manifest().segment;
+    storage.blobs().remove(segment).await.unwrap();
     check_replay(&store, &old, &key).await;
     assert!(store.inspection_journal(&latest, 3, 1).await.is_err());
     assert_eq!(

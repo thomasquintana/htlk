@@ -54,6 +54,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   positions without opening execution payloads or the reporting catalog.
 - Read historical record versions and insertion-order pages from pinned
   indexes and bound journal reads to their committed manifest.
+- Resolve cross-run artifact producers at the caller's inspection pin with
+  separate live content checks. Support unfenced portable run creation.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.

@@ -40,10 +40,10 @@ impl Prepared {
         Ok(root)
     }
 
-    async fn bind_wait(&mut self, store: &PortableStore, id: &str) -> Result<()> {
-        let key = store.wait_key(id)?;
+    async fn bind_origin(&mut self, store: &PortableStore, domain: &str, id: &str) -> Result<()> {
+        let key = store.origin_key(domain, id)?;
         let value = Value::Array(vec![
-            Value::Text("htlk.wait/0.1".into()),
+            Value::Text(format!("htlk.{domain}/0.1")),
             Value::Text(id.into()),
             Value::Text(self.manifest.stream.run.to_string()),
         ]);
@@ -127,7 +127,7 @@ impl Prepared {
         payload: &Value,
     ) -> Result<Option<Digest>> {
         match key.family {
-            RecordFamily::Wait if revision == 1 => self.bind_wait(store, &key.id).await?,
+            RecordFamily::Wait if revision == 1 => self.bind_origin(store, "wait", &key.id).await?,
             RecordFamily::Artifact => return self.artifact(store, key, payload).await.map(Some),
             RecordFamily::Tombstone => self.protect(store, &key.id, true).await?,
             _ => {},
@@ -144,15 +144,13 @@ impl Prepared {
         let metadata = ArtifactMetadata::from_value(payload, &store.limits)
             .map_err(|_| StoreError::Corrupt)?;
         self.verify_producer(&metadata, key)?;
-        let bytes = store.blobs.get(metadata.storage_reference(), None).await?;
-        metadata
-            .verify_value(&bytes, &store.limits)
-            .map_err(|_| StoreError::Corrupt)?;
+        store.verify_artifact_value(&metadata).await?;
         let object = store
             .blobs
             .put(cbor::encode(payload, &store.limits)?)
             .await?;
         self.reserve(store, key, payload, object)?;
+        self.bind_origin(store, "producer", &key.id).await?;
         for parent in metadata.input_artifact_ids() {
             self.protect(store, &parent.to_string(), false).await?;
         }
@@ -277,6 +275,14 @@ pub(super) fn reference(store: &PortableStore, id: &str) -> Result<Key> {
 }
 
 impl PortableStore {
+    async fn verify_artifact_value(&self, metadata: &ArtifactMetadata) -> Result<()> {
+        let bytes = self.blobs.get(metadata.storage_reference(), None).await?;
+        metadata
+            .verify_value(&bytes, &self.limits)
+            .map_err(|_| StoreError::Corrupt)?;
+        Ok(())
+    }
+
     pub(crate) async fn verify_slot(&self, metadata: &ArtifactMetadata) -> Result<()> {
         let value = metadata
             .to_value(&self.limits)
@@ -290,23 +296,41 @@ impl PortableStore {
         require(slot.object == hash_bytes(&cbor::encode(&value, &self.limits)?))
     }
 
-    fn wait_key(&self, id: &str) -> Result<Key> {
+    fn origin_key(&self, domain: &str, id: &str) -> Result<Key> {
         Key::new(
             Domain::Binding,
-            &Value::Array(vec![Value::Text("wait".into()), Value::Text(id.into())]),
+            &Value::Array(vec![Value::Text(domain.into()), Value::Text(id.into())]),
             &self.limits,
         )
     }
 
     pub(crate) async fn wait_run(&self, id: &str) -> Result<super::RunId> {
-        let key = self.wait_key(id)?;
+        self.origin_run("wait", id).await
+    }
+
+    pub(crate) async fn producer_at(&self, id: &str, position: i64) -> Result<super::RunId> {
+        let run = self.origin_run("producer", id).await?;
+        let row = self.at_position(&run, position).await?;
+        let m = self.identify(row.key, row.head).await?;
+        let index = Index::new(&m.stream, &self.blobs, &self.limits, 64, 32)?;
+        index
+            .get(m.index, IndexKey::Artifact(id))
+            .await?
+            .ok_or(StoreError::Missing)?;
+        Ok(run)
+    }
+
+    async fn origin_run(&self, domain: &str, id: &str) -> Result<super::RunId> {
+        let key = self.origin_key(domain, id)?;
         let head = self.authority.head(key).await?.ok_or(StoreError::Missing)?;
         let bytes = self.blobs.get(head.object, None).await?;
         let value = cbor::decode(&bytes, &self.limits)?;
         let [kind, wait, Value::Text(run)] = crate::storage::codec::fields(&value)? else {
             return Err(StoreError::Corrupt);
         };
-        require(kind == &Value::Text("htlk.wait/0.1".into()) && wait == &Value::Text(id.into()))?;
+        require(
+            kind == &Value::Text(format!("htlk.{domain}/0.1")) && wait == &Value::Text(id.into()),
+        )?;
         super::RunId::new(run.clone(), &self.limits).map_err(|_| StoreError::Corrupt)
     }
 }

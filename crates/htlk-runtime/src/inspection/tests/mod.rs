@@ -408,6 +408,29 @@ mod workflow;
 use access::public_contract;
 use artifacts::cross_run_artifact_contract;
 
+fn portable() -> (Store, crate::storage::PortableStore) {
+    struct Clock;
+    impl crate::clock::CoordinatorClock for Clock {
+        fn now_ms(&self) -> std::result::Result<i64, crate::failure::RuntimeFailure> {
+            Ok(1)
+        }
+    }
+    let storage =
+        crate::storage::PortableStore::ephemeral("inspector", Arc::new(Clock), Limits::default())
+            .unwrap();
+    (
+        Store::portable(storage.clone(), Default::default(), Default::default()).unwrap(),
+        storage,
+    )
+}
+
+#[actix::test]
+async fn public_portable_service_policy_history_and_independent_feeds() {
+    let (store, storage) = portable();
+    public_contract(&store).await;
+    artifacts::cross_run(&store, Some(&storage)).await;
+}
+
 #[test]
 fn public_sqlite_service_policy_history_and_independent_feeds() {
     actix::System::new().block_on(async {

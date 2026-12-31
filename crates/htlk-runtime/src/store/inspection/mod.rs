@@ -183,6 +183,19 @@ impl Store {
         at: &StorePosition,
         id: crate::identity::ArtifactId,
     ) -> Result<InspectionSnapshot, StoreError> {
+        if let Some(p) = self.partition()? {
+            let pin = self.pin(Some(at)).await?;
+            let run = p.storage.producer_at(&id.to_string(), pin.number()).await?;
+            return self.open_inspection_snapshot(&run, Some(&pin)).await;
+        }
+        self.sql_origin(at, id).await
+    }
+
+    async fn sql_origin(
+        &self,
+        at: &StorePosition,
+        id: crate::identity::ArtifactId,
+    ) -> Result<InspectionSnapshot, StoreError> {
         let (at, limits) = (at.clone(), self.config.limits.clone());
         self.connection.read(move |db| {
             let pin = checked_position(db, Some(&at))?;

@@ -359,6 +359,10 @@ async fn expiry(
 }
 
 pub(super) async fn cross_run_artifact_contract(store: &Store) {
+    cross_run(store, None).await;
+}
+
+pub(super) async fn cross_run(store: &Store, storage: Option<&crate::storage::PortableStore>) {
     let admitted = graph(store, "cross.artifact").await;
     let producer = run(store, &admitted, "producer").await;
     let consumer = run(store, &admitted, "consumer").await;
@@ -397,13 +401,23 @@ pub(super) async fn cross_run_artifact_contract(store: &Store) {
     )
     .await;
     check_caller(&inspector, &consumer, &snapshot, &binding, original).await;
+    let digest = artifact.metadata().storage_reference();
+    if let Some(storage) = storage {
+        storage.blobs().remove(digest).await.unwrap();
+        policy.content.store(false, Ordering::SeqCst);
+        let read = inspector.read_original_artifact(&host, &origin_snapshot, original, 65536);
+        assert_eq!(read.await.unwrap_err(), InspectionError::Denied);
+        policy.content.store(true, Ordering::SeqCst);
+        unavailable(&inspector, &host, &origin_snapshot, original).await;
+        return;
+    }
     faults(
         &inspector,
         &host,
         &origin_snapshot,
         original,
         &policy,
-        artifact.metadata().storage_reference().to_string(),
+        digest.to_string(),
     )
     .await;
 }
@@ -689,6 +703,15 @@ async fn missing(
         })
         .await
         .unwrap();
+    unavailable(inspector, host, origin_snapshot, original).await;
+}
+
+async fn unavailable(
+    inspector: &Inspector,
+    host: &InspectionContext,
+    origin_snapshot: &Snapshot,
+    original: &Reference,
+) {
     assert!(matches!(
         inspector
             .read_original_artifact(host, origin_snapshot, original, 65536)
