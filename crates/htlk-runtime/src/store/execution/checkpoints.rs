@@ -102,8 +102,9 @@ impl SqliteStore {
             let (_, linked) = self.run_client_metadata(run, None, None).await?;
             // A coupled callback publication must not pair old run labels
             // with an owner projection from a different execution prefix.
+            // Report the same retryable fence as a concurrent snapshot advance.
             if p.storage.current(run).await? != view.head() {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::Fenced);
             }
             return view.state().records().try_fold(linked, |labels, r| {
                 protection(&r.payload, labels, &self.config.limits)

@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Report a retryable fence if a run advances while portable inspection is
+  checking the protection labels of linked callbacks.
+
 - Count retained portable checkpoint roots, chunks and references in offline
   storage statistics, including manifests that reuse a checkpoint.
 

@@ -25,7 +25,10 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use support::store::TestStore as SqliteStore;
@@ -39,12 +42,45 @@ impl Drop for Worker {
     }
 }
 
-struct Clock(i64);
+struct Clock(AtomicI64);
 
 impl CoordinatorClock for Clock {
     fn now_ms(&self) -> Result<i64, RuntimeFailure> {
-        Ok(self.0)
+        Ok(self.0.load(Ordering::SeqCst))
     }
+}
+
+#[cfg(unix)]
+async fn local(path: &Path, clock: Arc<dyn CoordinatorClock>, create: bool) -> SqliteStore {
+    use storage::{Blobs, FileBlobs, PortableStore, authority::ExecutionAuthority};
+    let objects = path.with_extension("objects");
+    let authority = if create {
+        std::fs::create_dir(&objects).unwrap();
+        ExecutionAuthority::create_local(path, "crash", clock).await
+    } else {
+        ExecutionAuthority::open_local(path, "crash", clock).await
+    }
+    .unwrap();
+    let config = StoreConfig::default();
+    let files = FileBlobs::open(objects).await.unwrap();
+    let blobs = Blobs::new("crash", Arc::new(files), config.limits.max_document_bytes).unwrap();
+    let storage = PortableStore::new(authority, blobs, config.limits.clone()).unwrap();
+    SqliteStore::portable(storage, config).unwrap()
+}
+
+async fn open(path: &Path, clock: Option<Arc<Clock>>) -> SqliteStore {
+    #[cfg(unix)]
+    if path.extension().is_some_and(|s| s == "portable") {
+        return match clock {
+            Some(clock) => local(path, clock, false).await,
+            None => local(path, Arc::new(clock::SystemClock), true).await,
+        };
+    }
+    #[cfg(not(unix))]
+    drop(clock);
+    SqliteStore::open(path, StoreConfig::default())
+        .await
+        .unwrap()
 }
 
 fn configuration(_marker: PathBuf, block: bool) -> (Compiler, NativeRegistry) {
@@ -110,13 +146,11 @@ fn subprocess_worker() {
     let marker = PathBuf::from(std::env::var_os("HTLK_CRASH_MARKER").unwrap());
     let ready = marker.with_extension("started");
     actix::System::new().block_on(async {
-        let (compiler, registry) = configuration(marker, mode == "response");
+        let (compiler, registry) = configuration(marker.clone(), mode == "response");
         let graph = compiler
             .compile_source(&source(&mode), &e2e::catalogs("streamable_http"))
             .unwrap();
-        let store = SqliteStore::open(path, StoreConfig::default())
-            .await
-            .unwrap();
+        let store = open(Path::new(&path), None).await;
         let adapter = NativeMcpAdapter::new(
             BTreeMap::from([(
                 "test".into(),
@@ -130,7 +164,7 @@ fn subprocess_worker() {
         .unwrap();
         let runtime = Arc::new(
             Runtime::new(
-                store,
+                store.clone(),
                 Arc::new(registry),
                 Arc::new(e2e::Policy),
                 RuntimeConfig::default(),
@@ -145,7 +179,14 @@ fn subprocess_worker() {
         let _engine = ExecutionEngine::launch(
             runtime.clone(),
             ExecutionConfig {
-                lease_ms: support::store::lease_ms(100),
+                lease_ms: if Path::new(&path)
+                    .extension()
+                    .is_some_and(|s| s == "portable")
+                {
+                    5000
+                } else {
+                    support::store::lease_ms(100)
+                },
                 poll_interval: Duration::from_millis(2),
                 ..Default::default()
             },
@@ -161,7 +202,9 @@ fn subprocess_worker() {
             )
             .await
             .unwrap();
-        std::fs::write(ready, run.run_id.as_str()).unwrap();
+        let pending = ready.with_extension("pending");
+        std::fs::write(&pending, run.run_id.as_str()).unwrap();
+        std::fs::rename(pending, ready).unwrap();
         if mode == "loop" {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
@@ -197,6 +240,25 @@ fn subprocess_worker() {
                 actix::clock::sleep(Duration::from_millis(2)).await;
             }
         }
+        // Local authority is exclusive. Observe the durable wait here, so
+        // the parent can kill the worker without opening a second writer.
+        if matches!(mode.as_str(), "wait" | "loop") {
+            let expected = if mode == "loop" {
+                2
+            } else {
+                1
+            };
+            while store
+                .records(&run.run_id, RecordFamily::Wait, None, 10)
+                .await
+                .unwrap()
+                .len()
+                != expected
+            {
+                actix::clock::sleep(Duration::from_millis(2)).await;
+            }
+            std::fs::write(marker, b"wait committed").unwrap();
+        }
         loop {
             actix::clock::sleep(Duration::from_millis(10)).await;
         }
@@ -228,34 +290,40 @@ fn launch(path: &Path, marker: &Path, mode: &str, peer: &e2e::Peer) -> Worker {
 
 #[test]
 fn killed_workers_resume_real_response_intent_wait_and_loop_checkpoints_without_redispatch() {
+    crash("sqlite");
+}
+
+#[cfg(unix)]
+#[test]
+fn filesystem_workers_resume_real_response_intent_wait_and_loop_without_redispatch() {
+    crash("portable");
+}
+
+fn crash(extension: &str) {
     actix::System::new().block_on(async {
         for mode in ["response","intent","wait","loop"]{
-            let directory=e2e::TempDir::new();let path=directory.path().join("runtime.sqlite");let marker=directory.path().join("postcondition-ready");let peer=e2e::Peer::new("http",if mode=="intent"{"hold"}else{"success"});
+            let directory=e2e::TempDir::new();let path=directory.path().join(format!("runtime.{extension}"));let marker=directory.path().join("postcondition-ready");let peer=e2e::Peer::new("http",if mode=="intent"{"hold"}else{"success"});
             let mut worker=launch(&path,&marker,mode,&peer);
             let deadline=Instant::now()+Duration::from_secs(30);
-            // Open only after the worker has initialized the database, so the
-            // parent never wins concurrent schema initialization by accident.
-            while !marker.with_extension("started").exists(){assert!(worker.0.try_wait().unwrap().is_none(),"worker exited during startup");assert!(Instant::now()<deadline);actix::clock::sleep(Duration::from_millis(2)).await;}
-            let store=SqliteStore::open(&path,StoreConfig::default()).await.unwrap();
-            let run=loop{
+            while !marker.with_extension("started").exists() || !(if mode=="intent"{peer.calls().len()==1}else{marker.exists()}) {
                 assert!(worker.0.try_wait().unwrap().is_none(),"{mode} worker exited before checkpoint");assert!(Instant::now()<deadline,"{mode} checkpoint not reached; requests={:?}",peer.requests());
-                let runs=store.running_runs(None,10).await.unwrap();
-                if let Some(run)=runs.first(){
-                    let waits=store.records(run,RecordFamily::Wait,None,10).await.unwrap();let responses=store.records(run,RecordFamily::Response,None,10).await.unwrap();
-                    let ready=match mode{"response"=>marker.exists()&&responses.len()==1,"intent"=>peer.calls().len()==1,"wait"=>waits.len()==1,"loop"=>waits.len()==2,_=>unreachable!()};
-                    if ready{break run.clone();}
-                }
                 actix::clock::sleep(Duration::from_millis(2)).await;
-            };
+            }
             worker.0.kill().unwrap();let status=worker.0.wait().unwrap();assert!(!status.success());
+            let clock=Arc::new(Clock(AtomicI64::new(0)));
+            let store=open(&path,Some(clock.clone())).await;
+            let run=identity::RunId::new(std::fs::read_to_string(marker.with_extension("started")).unwrap(),&Limits::default()).unwrap();
+            assert_eq!(store.running_runs(None,10).await.unwrap(),std::slice::from_ref(&run));
             // Snapshot only after the old process has exited. Between checkpoint
             // observation and kill it may still commit progress or renew its lease;
             // those writes must not be attributed to the unattached recovery engine.
             let before=store.run_header(&run).await.unwrap();
             let waits=store.records(&run,RecordFamily::Wait,None,10).await.unwrap();
+            assert_eq!(waits.len(),match mode{"loop"=>2,"wait"=>1,_=>0});
             let wait=waits.iter().find_map(|record|matches!(&record.payload,Value::Map(fields)if fields.get("state")==Some(&Value::Text("open".into()))).then(||record.key.id.parse::<identity::WaitId>().unwrap()));
             let invocations=store.records(&run,RecordFamily::Invocation,None,100).await.unwrap();
             let normalization = if mode == "response" {
+                assert_eq!(store.records(&run,RecordFamily::Response,None,10).await.unwrap().len(),1);
                 let records = store.records(&run, RecordFamily::Observation, None, 100).await.unwrap();
                 let saved = records.into_iter().find(|record| record.key.id.ends_with(":normalization")).expect("normalization is durable before the acceptance gate");
                 assert!(saved.final_record);
@@ -269,7 +337,8 @@ fn killed_workers_resume_real_response_intent_wait_and_loop_checkpoints_without_
                 assert_eq!(store.journal(&run, before.sequence - 1, 1).await.unwrap()[0].event, store::JournalEvent::OwnershipParked);
             }
             let takeover_time = before.expires_at_ms.unwrap_or(before.last_time_ms) + 1;
-            let runtime=Arc::new(Runtime::new(store.clone(),Arc::new(registry),Arc::new(e2e::Policy),RuntimeConfig::default()).unwrap().with_clock(Arc::new(Clock(takeover_time))));
+            clock.0.store(takeover_time,Ordering::SeqCst);
+            let runtime=Arc::new(Runtime::new(store.clone(),Arc::new(registry),Arc::new(e2e::Policy),RuntimeConfig::default()).unwrap().with_clock(clock));
             let engine=ExecutionEngine::launch(runtime.clone(),ExecutionConfig{scope:ExecutionScope::Attached,lease_ms:100,poll_interval:Duration::from_millis(2),..Default::default()}).unwrap();
             actix::clock::sleep(Duration::from_millis(10)).await;
             assert_eq!(store.run_header(&run).await.unwrap(),before,"opening the recovery engine must not select the killed worker's run");
