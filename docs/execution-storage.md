@@ -3,6 +3,38 @@
 This describes the target architecture. For the currently supported SQL stores,
 see [runtime internals](runtime-internals.md#storage-operation-inventory).
 
+## Experimental SQLite file per execution
+
+With `sqlite` enabled, `store::ExecutionDirectory` opens an existing private
+local directory. Each execution has its own SQLite database, WAL and writer.
+The execution file contains its graph registration, artifacts, checkpoints,
+receipts, journal, inspection history, leases and run-owned MCP state. This
+prototype reuses the current SQL tables and bounded in-memory batching.
+It requests `synchronous=FULL` and `fullfsync=ON` on execution connections.
+Use `Store::open_full_sync` for the equivalent multi-run SQLite settings.
+
+1. Call `for_start` with the host context, fingerprint and idempotency key.
+   This trusted routing operation hashes the receipt scope, never the inputs.
+   Register the executable on the returned store and use the regular runtime
+   admission API with the same arguments. Admission checks authorization,
+   binds the request digest and commits the run in that file alone.
+2. Call `index` with the resulting store and run ID. `catalog.sqlite` contains
+   only run IDs and file addresses. Indexing failure does not undo admission.
+   Reconcile uncertain admission with the original arguments, never a new key.
+   Even after receipt expiry, a file cannot admit a second run.
+3. Page through `runs` for discovery. `reopen` checks the actual run before
+   returning the store. Normal acquisition and recovery still apply. Each
+   file has its own inspection positions and outbox offsets.
+4. On restart, stop admission and `rebuild` the catalog before discovery.
+   A crash between admission and indexing is recoverable by this scan.
+   Close idle stores to release the directory's bounded execution slots.
+
+Use one stable root for the whole idempotency domain. No transaction spans
+files. Inputs must be local to the execution; do not share artifact handles,
+owner ledgers or quotas across files. File loss is outside this prototype's
+recovery model. Never remove an execution file or separate it from its WAL.
+Backups and cross-host failover are deferred.
+
 ## Split the data by who can change it
 
 | Data | Writer | Read path |

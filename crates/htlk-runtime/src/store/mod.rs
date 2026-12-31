@@ -53,7 +53,11 @@ pub use mcp::{
     McpWorkClaim, McpWorkState,
 };
 pub(crate) use mcp::{OwnerProjection, run_owner};
+#[cfg(feature = "sqlite")]
+mod directory;
 mod partitions;
+#[cfg(feature = "sqlite")]
+pub use directory::ExecutionDirectory;
 mod retention;
 pub use partitions::{PartitionPositions, StorePartitions};
 
@@ -144,6 +148,7 @@ impl Default for StoreConfig {
 /// independently opened handles arbitrate authority through database transactions.
 #[derive(Clone)]
 pub struct Store {
+    execution_key: Option<Digest>,
     portable: Option<std::sync::Arc<portable::Handle>>,
     pub(crate) connection: Connection,
     pub(crate) config: StoreConfig,
@@ -245,6 +250,7 @@ impl Store {
         options: StoreOptions,
     ) -> Self {
         Self {
+            execution_key: None,
             portable: None,
             connection,
             config,
@@ -321,6 +327,9 @@ impl Store {
     }
 
     fn validate_seed(&self, seed: &RunSeed) -> Result<(), StoreError> {
+        if self.execution_key.is_some() {
+            return Err(StoreError::Invalid);
+        }
         timestamp(seed.timestamp_ms)?;
         self.check_text(seed.run_id.as_str())?;
         self.check_text(&seed.actor)?;

@@ -78,6 +78,22 @@ impl RunIdBlock {
 }
 
 impl SqliteStore {
+    fn check_home(&self, request: &HostRequest) -> Result<(), StoreError> {
+        request.check(&self.config.limits)?;
+        if let Some(expected) = self.execution_key
+            && expected
+                != execution_key(
+                    &request.principal,
+                    &request.target,
+                    &request.key,
+                    &self.config.limits,
+                )?
+        {
+            return Err(StoreError::IdempotencyConflict);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn coordinator_time(&self, observed: i64) -> Result<i64, StoreError> {
         timestamp(observed)?;
         if let Some(p) = self.partition()? {
@@ -129,7 +145,7 @@ impl SqliteStore {
         request: &HostRequest,
         observed: i64,
     ) -> Result<Option<RunId>, StoreError> {
-        request.check(&self.config.limits)?;
+        self.check_home(request)?;
         if let Some(p) = self.partition()? {
             return p
                 .storage
@@ -138,11 +154,12 @@ impl SqliteStore {
         }
         let request = request.owned();
         let limits = self.config.limits.clone();
+        let single = self.execution_key.is_some();
         self.connection
             .read(move |db| -> Result<Option<RunId>, StoreError> {
                 let tx = db.transaction()?;
                 let now = observed_time(&tx, observed)?;
-                let receipt = receipt(&tx, &request, now, &limits, false)?;
+                let receipt = receipt(&tx, &request, now, &limits, single)?;
                 tx.commit()?;
                 Ok(receipt)
             })
@@ -169,7 +186,7 @@ impl SqliteStore {
         retention: i64,
         slot: Option<InitialLease>,
     ) -> Result<RunId, StoreError> {
-        request.check(&self.config.limits)?;
+        self.check_home(&request)?;
         let limits = self.config.limits.clone();
         artifacts::prepare_blobs(&mut prepared.artifacts, &limits)?;
         let publication = Publication {
@@ -181,11 +198,34 @@ impl SqliteStore {
         if let Some(p) = self.partition()? {
             return publication.portable(self, p, time, slot).await;
         }
+        let single = self.execution_key.is_some();
         self.connection
-            .call(move |db| publication.apply(db, time))
+            .call(move |db| publication.apply(db, time, single))
             .await
             .map_err(StoreError::from_worker)
     }
+}
+
+pub(super) fn execution_key(
+    principal: &str,
+    target: &str,
+    key: &str,
+    limits: &Limits,
+) -> Result<Digest, StoreError> {
+    if key.is_empty() {
+        return Err(StoreError::Invalid);
+    }
+    crate::identity::hash(
+        "execution_file",
+        &[
+            &Value::Text(principal.into()),
+            &Value::Text("start_run".into()),
+            &Value::Text(target.into()),
+            &Value::Text(key.into()),
+        ],
+        limits,
+    )
+    .map_err(StoreError::invalid)
 }
 
 impl HostRequest {
@@ -253,6 +293,7 @@ fn receipt(
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
+    mod directory;
     use super::*;
     use crate::records::InputManifest;
     use htlk_executable::PortTable;

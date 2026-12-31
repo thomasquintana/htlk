@@ -33,6 +33,8 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../records/manifest.rs"),
     include_bytes!("../store/mod.rs"),
     include_bytes!("../store/schema.rs"),
+    include_bytes!("../store/directory/mod.rs"),
+    include_bytes!("../store/directory/catalog.rs"),
     include_bytes!("../store/ownership.rs"),
     include_bytes!("../store/tests.rs"),
     include_bytes!("../store/worker/mod.rs"),

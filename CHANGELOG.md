@@ -15,6 +15,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   to the draft memory limit and fresh authorization at each selected read.
 - Report a metered run as blocked only once the run is parked or its
   coordinator requires a fresh grant to wake a retained wait.
+- Prototype one SQLite file per execution with `ExecutionDirectory`, a
+  bounded connection budget and a rebuildable catalog of run locations.
 
 - Group materialization directory syncs per shard while retaining exact
   collision verification before retiring any local redo data.
