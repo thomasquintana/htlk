@@ -122,6 +122,16 @@ the inspection position, emits a notification or grants execution rights.
 
 ### Paired local log
 
+When local batching is enabled, a store-wide supervisor may reserve a free
+coordinator slot for a new relative-time start. The reservation conveys no
+authority. A successful creation batch may append `ownership_acquired` at
+sequence three, after `run_created` and `run_initialized`. Validate the first
+fence, owner, timestamp, expiry and start binding together. The entire batch
+has one inspection position. Deliver the lease only after durable confirmation;
+duplicates return the original run without delivering another lease. On a lost
+handoff, normal expiry and higher-fence recovery apply. Attached-only engines
+never reserve a slot on admission.
+
 One exclusive Unix owner may pair its object directory with a segmented
 transaction log. A distinct `htlk.logged/0.1` HEAD selects a hash-linked
 prefix. Each serial has a four-byte big-endian descriptor length, a

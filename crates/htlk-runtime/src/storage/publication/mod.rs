@@ -235,6 +235,16 @@ impl PortableStore {
         batch: Batch,
         window: PublicationWindow,
     ) -> Result<(RunView, Receipt)> {
+        require(batch.entries.len() <= 2)?;
+        self.admit(run, batch, window).await
+    }
+
+    pub(crate) async fn admit(
+        &self,
+        run: RunId,
+        batch: Batch,
+        window: PublicationWindow,
+    ) -> Result<(RunView, Receipt)> {
         self.publish(self.stream(run), None, batch, window, Barrier::Automatic)
             .await
     }
@@ -391,7 +401,8 @@ impl Prepared {
             Some((head, m, state)) => (Some(head), Some(m), Some(state)),
             None => (None, None, None),
         };
-        let validation = Validation::apply(state, batch, &store.limits, window)?;
+        let claim_start = expected.is_none() && store.joint_publication();
+        let validation = Validation::apply(state, batch, &store.limits, window, claim_start)?;
         let state = validation.state;
         let header = state.header();
         let manifest = Manifest {

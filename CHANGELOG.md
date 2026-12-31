@@ -8,6 +8,10 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Commit initial ownership with successful relative-time run admission when a
+  batched local supervisor has capacity. The first lease becomes usable only
+  after both decisions are durable.
+
 - Group materialization directory syncs per shard while retaining exact
   collision verification before retiring any local redo data.
 

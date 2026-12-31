@@ -39,8 +39,16 @@ impl Actor for Coordinator {
         let owner = self.owner.clone();
         let now = self.initial_time;
         let expiry = now.saturating_add(self.config.lease_ms);
+        let admission = self.admission.take();
+        let stop = self.stop.clone();
         ctx.wait(
             async move {
+                if let Some(accepted) = admission {
+                    return tokio::select! {
+                        result = accepted => result.map_err(|_| StoreError::Closed),
+                        () = stop.cancelled() => Err(StoreError::Closed),
+                    };
+                }
                 runtime
                     .store
                     .acquire_inner(&run, owner, now, expiry, Acquisition::Due)

@@ -11,6 +11,7 @@ impl Publication {
         store: &Store,
         handle: &Handle,
         time: AdmissionTime,
+        slot: Option<InitialLease>,
     ) -> Result<RunId, StoreError> {
         let (observed, deadline) = match time {
             AdmissionTime::Relative(now) => (now, None),
@@ -31,7 +32,11 @@ impl Publication {
         {
             return Ok(old);
         }
-        self.admit_portable(store, handle, now, deadline).await
+        if deadline.is_some_and(|d| d <= now) {
+            return Err(StoreError::Deadline(FailureCode::Timeout));
+        }
+        self.admit_portable(store, handle, now, deadline, slot)
+            .await
     }
 
     async fn admit_portable(
@@ -40,20 +45,25 @@ impl Publication {
         handle: &Handle,
         now: i64,
         deadline: Option<i64>,
+        slot: Option<InitialLease>,
     ) -> Result<RunId, StoreError> {
-        if deadline.is_some_and(|d| d <= now) {
-            return Err(StoreError::Deadline(FailureCode::Timeout));
-        }
-        let batch = self.creation(now, deadline)?;
+        let mut batch = self.creation(now, deadline)?;
         self.staged(store, now).await?;
         let run = self.prepared.run_id.clone();
         let window = PublicationWindow {
             deadline_ms: deadline,
             processing: None,
         };
-        match handle.storage.create(run.clone(), batch, window).await {
+        let claim = slot
+            .filter(|s| !s.accepted.is_closed())
+            .map(|slot| slot.claim(store, &run, now, &mut batch))
+            .transpose()?;
+        match handle.storage.admit(run.clone(), batch, window).await {
             Ok((view, _)) => {
                 handle.remember(Arc::new(view));
+                if let Some((slot, lease)) = claim {
+                    let _ = slot.accepted.send(lease);
+                }
                 Ok(run)
             },
             Err(StoreError::Conflict) => handle
@@ -146,5 +156,32 @@ impl Publication {
                 ),
             ],
         })
+    }
+}
+
+impl InitialLease {
+    fn claim(
+        self,
+        store: &Store,
+        run: &RunId,
+        now: i64,
+        batch: &mut Batch,
+    ) -> Result<(Self, RunLease), StoreError> {
+        let until = now.saturating_add(self.duration);
+        check_lease_times(now, until)?;
+        store.check_text(&self.owner)?;
+        let lease = RunLease {
+            run_id: run.clone(),
+            owner: self.owner.clone(),
+            fence: 1,
+        };
+        batch.entries.push(crate::store::portable::lease::ownership(
+            2,
+            &lease,
+            JournalEvent::OwnershipAcquired,
+            now,
+            until,
+        )?);
+        Ok((self, lease))
     }
 }

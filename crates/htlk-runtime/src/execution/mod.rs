@@ -7,6 +7,7 @@ mod composite;
 mod control;
 mod coordinator;
 mod discovery;
+pub(crate) use discovery::reserve_start;
 mod extension;
 pub use extension::{CloseWait, ExtensionReceipt, ExtensionRequest};
 mod host;
@@ -435,6 +436,7 @@ struct Coordinator {
     options: ExecutionOptions,
     run: RunId,
     owner: String,
+    admission: Option<tokio::sync::oneshot::Receiver<RunLease>>,
     state: CoordinationState,
     busy: bool,
     renewing: bool,

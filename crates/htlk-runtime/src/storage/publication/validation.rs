@@ -25,8 +25,9 @@ impl Validation {
         batch: &Batch,
         limits: &Limits,
         mut window: PublicationWindow,
+        claim_start: bool,
     ) -> Result<Self> {
-        let ownership = ownership(batch)?;
+        let ownership = ownership(batch, claim_start)?;
         for entry in &batch.entries {
             match &mut state {
                 Some(current) => current.apply(entry, limits)?,
@@ -52,32 +53,41 @@ pub(super) fn verify_owner(head: Head, state: &ReplayState) -> Result<()> {
     require(state.eligible_at_ms() == head.eligible_ms)
 }
 
-fn ownership(batch: &Batch) -> Result<Ownership> {
+fn ownership(batch: &Batch, claim_start: bool) -> Result<Ownership> {
     use JournalEvent::*;
     let first = batch.entries.first().ok_or(StoreError::Invalid)?;
     match first.event {
-        RunCreated => {
-            require(
-                batch
-                    .entries
-                    .iter()
-                    .all(|e| matches!(e.event, RunCreated | RunInitialized)),
-            )?;
-            Ok(Ownership::Unowned)
-        },
+        RunCreated => initial(&batch.entries[1..], claim_start),
         RunInitialized => Err(StoreError::Invalid),
         TerminalReceipt | ArtifactExpired => {
             require(batch.entries.len() == 1)?;
             Ok(Ownership::TerminalEvidence)
         },
         RecordsCommitted => held_batch(batch),
-        _ => claim(batch),
+        _ => {
+            require(batch.entries.len() == 1)?;
+            claim(first)
+        },
     }
 }
 
-fn claim(batch: &Batch) -> Result<Ownership> {
-    require(batch.entries.len() == 1)?;
-    let event = &batch.entries[0];
+fn initial(entries: &[JournalEntry], claim_start: bool) -> Result<Ownership> {
+    use JournalEvent::*;
+    match entries {
+        [] => Ok(Ownership::Unowned),
+        [init] if init.event == RunInitialized => Ok(Ownership::Unowned),
+        [init, acquired] if claim_start => {
+            require(init.event == RunInitialized && acquired.event == OwnershipAcquired)?;
+            require(
+                acquired.timestamp_ms == init.timestamp_ms && acquired.causation == "ownership",
+            )?;
+            claim(acquired)
+        },
+        _ => Err(StoreError::Invalid),
+    }
+}
+
+fn claim(event: &JournalEntry) -> Result<Ownership> {
     let [name, fence, time] = fields(&event.payload)?;
     let lease = Lease {
         owner: owner(string(name)?),

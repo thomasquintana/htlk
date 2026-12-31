@@ -14,6 +14,12 @@ pub(crate) struct HostRequest {
     pub digest: Digest,
 }
 
+pub(crate) struct InitialLease {
+    pub owner: String,
+    pub duration: i64,
+    pub accepted: tokio::sync::oneshot::Sender<RunLease>,
+}
+
 pub(crate) enum AdmissionTime {
     Relative(i64),
     Absolute {
@@ -138,10 +144,22 @@ impl SqliteStore {
 
     pub(crate) async fn initialize_run(
         &self,
+        prepared: PreparedRun,
+        request: HostRequest,
+        time: AdmissionTime,
+        retention: i64,
+    ) -> Result<RunId, StoreError> {
+        self.initialize_scheduled(prepared, request, time, retention, None)
+            .await
+    }
+
+    pub(crate) async fn initialize_scheduled(
+        &self,
         mut prepared: PreparedRun,
         request: HostRequest,
         time: AdmissionTime,
         retention: i64,
+        slot: Option<InitialLease>,
     ) -> Result<RunId, StoreError> {
         request.check(&self.config.limits)?;
         let limits = self.config.limits.clone();
@@ -153,7 +171,7 @@ impl SqliteStore {
             retention,
         };
         if let Some(p) = self.partition()? {
-            return publication.portable(self, p, time).await;
+            return publication.portable(self, p, time, slot).await;
         }
         self.connection
             .call(move |db| publication.apply(db, time))
