@@ -1,0 +1,159 @@
+//! Cross a real process boundary with only the private partition directory.
+use super::*;
+use crate::storage::{
+    BlobError, BlobKey, BlobProvider, BlobSink, Blobs, Creation, Durability, FileBlobs, Transfer,
+    authority::ExecutionAuthority,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+struct Interrupt {
+    files: FileBlobs,
+    fail: AtomicBool,
+}
+
+impl BlobProvider for Interrupt {
+    fn durability(&self) -> Durability {
+        self.files.durability()
+    }
+
+    fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        let checkpoint = b"htlk.checkpoint";
+        if bytes.get(2..2 + checkpoint.len()) == Some(checkpoint)
+            && self.fail.swap(false, Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(BlobError::Unavailable) });
+        }
+        self.files.create(key, bytes)
+    }
+
+    fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
+        self.files.length(key)
+    }
+
+    fn read<'a>(&'a self, key: &'a BlobKey, sink: &'a mut BlobSink) -> Transfer<'a, ()> {
+        self.files.read(key, sink)
+    }
+
+    fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
+        self.files.remove(key)
+    }
+}
+
+struct Directory(PathBuf);
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn open(root: &Path, create: bool) -> PortableStore {
+    let clock = Arc::new(Clock(1000));
+    let control = root.join("control");
+    let objects = root.join("objects");
+    let authority = if create {
+        std::fs::create_dir(&objects).unwrap();
+        ExecutionAuthority::create_local(control, "restart", clock).await
+    } else {
+        ExecutionAuthority::open_local(control, "restart", clock).await
+    }
+    .unwrap();
+    let provider = Interrupt {
+        files: FileBlobs::open(objects).await.unwrap(),
+        fail: AtomicBool::new(create),
+    };
+    let limits = Limits::default();
+    let blobs = Blobs::new("restart", Arc::new(provider), limits.max_document_bytes).unwrap();
+    PortableStore::new(authority, blobs, limits).unwrap()
+}
+
+async fn park(root: &Path) -> crate::identity::RunId {
+    let storage = open(root, true).await;
+    let (rt, _, lease, _) = waiting(&storage).await;
+    let run = lease.run_id();
+    let before = storage.authority().watermark().await.unwrap();
+    let sequence = rt.store.run_header(run).await.unwrap().sequence;
+    let release = || rt.store.park_run(&lease, 1000, sequence, 1500, false);
+    assert_eq!(release().await, Err(StoreError::Closed));
+    assert_eq!(storage.authority().watermark().await.unwrap(), before);
+    let unchanged = storage.open(run.clone(), 128).await.unwrap();
+    assert_eq!(unchanged.manifest().through, sequence);
+    assert!(unchanged.manifest().checkpoint.is_none());
+    assert_eq!(release().await.unwrap(), Some(sequence + 1));
+    run.clone()
+}
+
+async fn finish(root: &Path) {
+    let storage = open(root, false).await;
+    let limits = Limits::default();
+    let (registry, _) = test_graph(&limits, review_scope(&limits), vec![], 65536);
+    let store =
+        SqliteStore::portable(storage.clone(), Default::default(), Default::default()).unwrap();
+    let runs = store.running_runs(None, 2).await.unwrap();
+    let [run] = runs.as_slice() else {
+        panic!("expected a single run");
+    };
+    let view = storage.open(run.clone(), 1).await.unwrap();
+    let wait = view
+        .state()
+        .records()
+        .find(|r| r.key.family == RecordFamily::Wait)
+        .unwrap()
+        .key
+        .id
+        .parse()
+        .unwrap();
+    assert_eq!(view.state().eligible_at_ms(), 1500);
+    let lease = store
+        .acquire(run, "new-process".into(), 1000, 5000)
+        .await
+        .unwrap();
+    assert_eq!(lease.fence(), view.state().header().fence + 1);
+    let rt = Arc::new(
+        Runtime::new(
+            store,
+            Arc::new(registry),
+            Arc::new(Policy),
+            RuntimeConfig::default(),
+        )
+        .unwrap()
+        .with_clock(Arc::new(Clock(1000))),
+    );
+    recovery::validate(&rt, &lease).await.unwrap();
+    let actor = HostContext::new("alice".into(), &limits).unwrap();
+    accept_reply(&rt, &actor, &lease, wait).await;
+    assert_completed_reply(rt, actor, lease, wait).await;
+}
+
+#[tokio::test]
+async fn interrupted_upload_then_park_and_resume_in_a_fresh_process() {
+    const ROOT: &str = "HTLK_RESTART_TEST_DIRECTORY";
+    if let Some(root) = std::env::var_os(ROOT) {
+        finish(Path::new(&root)).await;
+        return;
+    }
+    let root = std::env::temp_dir().join(format!(
+        "htlk-restart-{}-{}",
+        std::process::id(),
+        getrandom::u64().unwrap()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let dir = Directory(root);
+    let run = park(&dir.0).await;
+    let name = module_path!().split_once("::").unwrap().1;
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!(
+            "{name}::interrupted_upload_then_park_and_resume_in_a_fresh_process"
+        ))
+        .env(ROOT, &dir.0)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let verified = open(&dir.0, false).await.open(run, 1).await.unwrap();
+    assert_eq!(verified.manifest().status, RunStatus::Succeeded);
+    assert_eq!(verified.state().header().fence, 2);
+}

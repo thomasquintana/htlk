@@ -1,4 +1,5 @@
 use super::*;
+mod interruption;
 
 #[cfg(feature = "postgres")]
 async fn connect() -> tokio_postgres::Client {

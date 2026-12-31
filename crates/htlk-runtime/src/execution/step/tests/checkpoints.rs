@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+mod restart;
 use crate::{
     mcp::client::{McpOwner, McpOwnerScope},
     storage::{
