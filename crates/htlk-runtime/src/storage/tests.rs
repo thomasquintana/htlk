@@ -102,6 +102,69 @@ pub(super) fn s3(port: u16) -> Arc<dyn BlobProvider> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn local_partition_never_initializes_a_missing_or_conflicting_half() {
+    use crate::clock::SystemClock;
+    use htlk_executable::cbor::Limits;
+    use std::{fs, os::unix::fs::symlink};
+    let root = std::env::temp_dir().join(format!("htlk-pair-{}", getrandom::u64().unwrap()));
+    let open = |ns| PortableStore::open_local(&root, ns, Arc::new(SystemClock), Limits::default());
+    let create = |ns, limits| PortableStore::create_local(&root, ns, Arc::new(SystemClock), limits);
+    assert!(open("ns").await.is_err());
+    assert!(create("../", Limits::default()).await.is_err());
+    for n in [0, usize::MAX] {
+        assert!(
+            create(
+                "ns",
+                Limits {
+                    max_document_bytes: n,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert!(
+        create(
+            "ns",
+            Limits {
+                max_depth: 129,
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(!root.exists());
+    let store = create("ns", Limits::default()).await.unwrap();
+    let id = store.blobs().put(vec![2, 7]).await.unwrap();
+    assert!(open("ns").await.is_err());
+    drop(store);
+    assert!(create("ns", Limits::default()).await.is_err());
+    assert!(open("wrong").await.is_err());
+    let link = root.with_extension("link");
+    symlink(&root, &link).unwrap();
+    assert!(
+        PortableStore::open_local(&link, "ns", Arc::new(SystemClock), Limits::default())
+            .await
+            .is_err()
+    );
+    fs::remove_file(link).unwrap();
+    let restored = open("ns").await.unwrap();
+    assert_eq!(restored.blobs().get(id, None).await.unwrap(), [2, 7]);
+    drop(restored);
+    fs::rename(root.join("objects"), root.join("saved")).unwrap();
+    assert!(open("ns").await.is_err());
+    assert!(!root.join("objects").exists());
+    fs::rename(root.join("saved"), root.join("objects")).unwrap();
+    fs::remove_dir_all(root.join("authority")).unwrap();
+    assert!(open("ns").await.is_err());
+    assert!(!root.join("authority").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn durable_provider_reopens_and_cleans_abandoned_writes() {
     use std::{fs, os::unix::fs::symlink};
     let root = std::env::temp_dir().join(format!("htlk-blobs-{}", std::process::id()));

@@ -3,12 +3,14 @@ use htlk::{
     compiler::*,
     runtime::{
         self, Authorization, HostContext, NativeRegistry, Runtime, RuntimeConfig, RuntimePolicy,
+        clock::SystemClock,
         execution::{CloseWait, ExecutionConfig, ExecutionEngine, ExtensionRequest},
         failure::{FailureCode, RuntimeFailure},
         mcp::{McpAdapter, McpFuture, McpPolicy, McpRequest},
         records::{InputValue, RunStatus, SecurityLabels},
         source::{SourceEntry, SourceOrigin, SourceSidecar},
-        store::{SqliteStore, StoreConfig},
+        storage::PortableStore,
+        store::{Store, StoreConfig, StoreOptions},
     },
 };
 use htlk_executable::{
@@ -18,6 +20,13 @@ use htlk_executable::{
 };
 use std::{collections::BTreeMap, error::Error, sync::Arc, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn demo_store(namespace: &str) -> Result<Store> {
+    let config = StoreConfig::default();
+    let storage =
+        PortableStore::ephemeral(namespace, Arc::new(SystemClock), config.limits.clone())?;
+    Ok(Store::portable(storage, config, StoreOptions::default())?)
+}
 
 struct Policy;
 
@@ -223,7 +232,7 @@ async fn planning(
     "#;
     let original = compiler.compile_source(SOURCE, catalogs)?;
     let service = Arc::new(Runtime::new(
-        SqliteStore::in_memory(StoreConfig::default()).await?,
+        demo_store("planning")?,
         registry,
         Arc::new(Policy),
         RuntimeConfig::default(),
@@ -347,7 +356,7 @@ async fn approval(
         .collect();
     let service = Arc::new(
         Runtime::new(
-            SqliteStore::in_memory(StoreConfig::default()).await?,
+            demo_store("approval")?,
             registry,
             Arc::new(Policy),
             RuntimeConfig::default(),

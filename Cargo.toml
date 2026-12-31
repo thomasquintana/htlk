@@ -115,10 +115,6 @@ test = true
 required-features = ["sqlite"]
 
 [[example]]
-name = "runtime_workflow"
-required-features = ["sqlite"]
-
-[[example]]
 name = "performance"
 path = "examples/performance/main.rs"
 required-features = ["sqlite", "postgres"]

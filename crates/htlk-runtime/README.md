@@ -1,6 +1,6 @@
 # htlk-runtime
 
-Execute checked HTLK Draft 0.1 workflows with durable SQLite or PostgreSQL state, fenced Actix
+Execute checked HTLK Draft 0.1 workflows with portable durable state, fenced Actix
 supervision, explicit host policy, and bounded MCP connections over stdio and
 Streamable HTTP JSON/SSE. Pure expressions and prompt rendering use native Rust;
 the runtime embeds no scripting engine.
@@ -51,6 +51,33 @@ The repository's `docs/runtime-guide.md` provides the complete host lifecycle;
 covers adapters, sessions, results, evidence, and explicit schema adoption.
 
 ## Storage backends
+
+For a database-free Unix deployment, disable default features and use an
+exclusive local partition. The parent directory must exist and be private.
+
+```no_run
+#[cfg(unix)]
+async fn local(first_start: bool) -> Result<htlk_runtime::store::Store, htlk_runtime::store::StoreError> {
+    use htlk_runtime::{clock::SystemClock, storage::PortableStore, store::{Store, StoreConfig}};
+    use std::sync::Arc;
+    let config = StoreConfig::default();
+    let clock = Arc::new(SystemClock);
+    let limits = config.limits.clone();
+    let partition = if first_start {
+        PortableStore::create_local("data/orders", "orders", clock, limits).await?
+    } else {
+        PortableStore::open_local("data/orders", "orders", clock, limits).await?
+    };
+    Store::portable(partition, config, Default::default())
+}
+```
+
+Release all handles before reopening. Keep `objects` and `authority`
+together. Use `PortableStore::ephemeral` only for tests or demonstrations.
+For shared execution, bind durable `Blobs` and an `ExecutionAuthority` with
+`PortableStore::new`. The optional catalog is independent of this path.
+
+### Relational compatibility
 
 SQLite is the default `sqlite` Cargo feature. Existing `SqliteStore::open` and
 `SqliteStore::in_memory` constructors remain available through the compatible

@@ -1,6 +1,9 @@
 //! Durable Unix storage under a private directory. Cooperating writers lock
 //! the directory itself, so an abandoned temporary name is always recoverable.
 use super::{BlobError, BlobKey, BlobProvider, BlobSink, Creation, Durability, Transfer};
+use super::{Blobs, PortableStore, authority::ExecutionAuthority};
+use crate::{clock::CoordinatorClock, store::StoreError};
+use htlk_executable::cbor::Limits;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -11,6 +14,87 @@ use std::{
 use tokio::{sync::Semaphore, task::spawn_blocking};
 
 const PENDING: &str = ".htlk-pending";
+
+impl PortableStore {
+    /// Create a new exclusive Unix partition under a stable, private parent.
+    /// Keep the `objects` and `authority` directories together across restarts.
+    ///
+    /// # Errors
+    /// Rejects existing paths, invalid budgets and unavailable durable storage.
+    /// Failed initialization can leave an incomplete directory; never reuse it.
+    pub async fn create_local(
+        root: impl AsRef<Path>,
+        namespace: &str,
+        clock: Arc<dyn CoordinatorClock>,
+        limits: Limits,
+    ) -> Result<Self, StoreError> {
+        validate_partition(namespace, &limits)?;
+        let root = root.as_ref().to_owned();
+        let init = root.clone();
+        spawn_blocking(move || initialize(&init))
+            .await
+            .map_err(|_| StoreError::Closed)??;
+        let blobs = local_blobs(&root, namespace, &limits).await?;
+        let authority =
+            ExecutionAuthority::create_local(root.join("authority"), namespace, clock).await?;
+        Self::new(authority, blobs, limits)
+    }
+
+    /// Reopen a local partition. Release all handles before opening it again.
+    ///
+    /// # Errors
+    /// Rejects missing roots, competing owners, namespace mismatch, broken
+    /// authority history or invalid limits. Does not initialize missing state.
+    pub async fn open_local(
+        root: impl AsRef<Path>,
+        namespace: &str,
+        clock: Arc<dyn CoordinatorClock>,
+        limits: Limits,
+    ) -> Result<Self, StoreError> {
+        validate_partition(namespace, &limits)?;
+        let root = root.as_ref();
+        let blobs = local_blobs(root, namespace, &limits).await?;
+        let authority =
+            ExecutionAuthority::open_local(root.join("authority"), namespace, clock).await?;
+        Self::new(authority, blobs, limits)
+    }
+}
+
+fn initialize(root: &Path) -> Result<(), BlobError> {
+    use std::os::unix::fs::DirBuilderExt;
+    let path = std::path::absolute(root).map_err(io_error)?;
+    let parent = path.parent().ok_or(BlobError::Invalid)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .map_err(io_error)?;
+    fs::create_dir(path.join("objects")).map_err(io_error)?;
+    sync(&path)?;
+    flush_volume(parent)
+}
+
+fn validate_partition(namespace: &str, limits: &Limits) -> Result<(), StoreError> {
+    limits.validate().map_err(StoreError::invalid)?;
+    if !super::valid_namespace(namespace)
+        || !(1..=isize::MAX as usize).contains(&limits.max_document_bytes)
+    {
+        return Err(StoreError::Invalid);
+    }
+    Ok(())
+}
+
+async fn local_blobs(root: &Path, namespace: &str, limits: &Limits) -> Result<Blobs, StoreError> {
+    let path = root.to_owned();
+    spawn_blocking(move || directory(&path))
+        .await
+        .map_err(|_| StoreError::Closed)??;
+    let files = FileBlobs::open(root.join("objects")).await?;
+    Ok(Blobs::new(
+        namespace,
+        Arc::new(files),
+        limits.max_document_bytes,
+    )?)
+}
 
 /// Local storage for filesystems supporting directory sync, hard links and
 /// exclusive advisory locks. Only this adapter may modify the private root.

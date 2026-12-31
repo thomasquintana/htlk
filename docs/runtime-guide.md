@@ -55,7 +55,7 @@ let scheduling = ExecutionOptions {
 };
 ```
 
-Pass `StoreOptions` to `Store::open_with_options` or `Store::in_memory_with_options`.
+Pass `StoreOptions` to `Store::portable` when binding an execution partition.
 Use `Runtime::with_options` to supply `RuntimeOptions` for the cache ceiling,
 quiescent observations and speculative batch bytes. `RuntimeConfig` retains
 cache size, retention and cancellation settings. `ExecutionEngine::launch_with_options`
@@ -76,10 +76,9 @@ codec `Limits`, evaluator policy and `ExtractionLimits` are independent budgets.
 A custom `RetryPolicy` is emitted only where source omits `retry`; it changes
 the compiled fingerprint. Runtime admission checks the emitted policy independently.
 
-Use a file-backed SQLite store or PostgreSQL for durable operation. SQLite in-memory stores disappear when their last
-handle closes. File stores use SQLite WAL, FULL synchronization, foreign keys,
-and transactional fencing. Only the current private schema version is accepted;
-see [storage compatibility](runtime-internals.md#storage-compatibility).
+For durable operation, choose a persistent provider and an authority with
+matching namespace and durability. The workflow example uses a disposable
+in-memory partition; its state disappears when its last handle closes.
 
 The native adapter cannot enforce hard external token/cost budgets. Explicit hard
 limits, including zero, are rejected with `E_BUDGET_UNSUPPORTED` before starting or
@@ -88,8 +87,23 @@ establish a trusted hard meter.
 
 ## Choose and provision storage
 
+On Unix, [create an exclusive local partition](../crates/htlk-runtime/README.md#storage-backends)
+with `PortableStore::create_local`. Use `open_local` on subsequent starts
+and retain both directories in a consistent backup. A failed open is not
+permission to create a replacement. This path runs with `default-features = false`.
+Check the [measured storage costs](performance.md#qualification-and-cutover)
+before sizing a deployment.
+
+For multiple hosts, select the `postgres` feature and supply a dedicated
+connection to `ExecutionAuthority::create_postgres` once, then use
+`open_postgres` on subsequent connections. Drive the connection throughout
+its lifetime. Bind the authority to `Blobs` over a durable application provider
+or `S3Blobs` (feature `s3`) using `PortableStore::new`. Pass that partition
+to `Store::portable`. The authority stores coordination metadata; the objects
+hold the execution bytes. An administrative catalog is optional.
+
 For independent workload groups, configure one store and runtime/engine per
-SQLite file or PostgreSQL schema/database. `store::StorePartitions` checks an
+partition. `store::StorePartitions` checks an
 explicit host-owned partition directory. Route each tenant's atomic workload,
 idempotency keys, and referenced artifacts to the same store. A generated run ID
 identifies its home store by namespace; keep the partition alongside opaque
@@ -109,6 +123,10 @@ is 1. Each logical decision remains in the journal; inspection pins represent
 the final state of each physical commit. Consumers that need to pin individual
 intermediate `eval` states should leave batching disabled.
 
+### Relational compatibility
+
+For existing SQL stores see [storage compatibility](runtime-internals.md#storage-compatibility)
+and [offline archival](execution-storage.md#archive-a-stopped-sql-partition).
 SQLite is enabled by default. `SqliteStore` is the compatible name for the shared
 store handle's `open`/`in_memory` constructors. To enable PostgreSQL through the
 facade, select its Cargo feature:

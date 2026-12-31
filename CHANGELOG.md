@@ -8,6 +8,10 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Create or reopen a Unix execution partition with `PortableStore::create_local`
+  and `PortableStore::open_local`. Run the planning and approval workflow
+  example without a database driver.
+
 - Export quiescent SQLite 20 and PostgreSQL 7 backups to a bounded, framed
   CBOR archive, including protected evidence outside the run journal. On Unix,
   import into an indexed, read-only history and independently verify replay

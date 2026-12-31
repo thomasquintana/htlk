@@ -52,19 +52,14 @@ impl CoordinatorClock for Clock {
 
 #[cfg(unix)]
 async fn local(path: &Path, clock: Arc<dyn CoordinatorClock>, create: bool) -> SqliteStore {
-    use storage::{Blobs, FileBlobs, PortableStore, authority::ExecutionAuthority};
-    let objects = path.with_extension("objects");
-    let authority = if create {
-        std::fs::create_dir(&objects).unwrap();
-        ExecutionAuthority::create_local(path, "crash", clock).await
+    let config = StoreConfig::default();
+    let limits = config.limits.clone();
+    let storage = if create {
+        storage::PortableStore::create_local(path, "crash", clock, limits).await
     } else {
-        ExecutionAuthority::open_local(path, "crash", clock).await
+        storage::PortableStore::open_local(path, "crash", clock, limits).await
     }
     .unwrap();
-    let config = StoreConfig::default();
-    let files = FileBlobs::open(objects).await.unwrap();
-    let blobs = Blobs::new("crash", Arc::new(files), config.limits.max_document_bytes).unwrap();
-    let storage = PortableStore::new(authority, blobs, config.limits.clone()).unwrap();
     SqliteStore::portable(storage, config).unwrap()
 }
 
