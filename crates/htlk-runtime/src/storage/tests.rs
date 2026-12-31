@@ -107,8 +107,50 @@ async fn ephemeral_provider() {
 
 async fn conformance(provider: Arc<dyn BlobProvider>) {
     concurrent_clients(provider.clone()).await;
+    candidate_pages(provider.clone()).await;
     validate_names(&provider);
     verify_objects(provider).await;
+}
+
+async fn candidate_pages(provider: Arc<dyn BlobProvider>) {
+    let a = Blobs::new("Discovery", provider.clone(), 16).unwrap();
+    let b = Blobs::new("discovery", provider, 16).unwrap();
+    let other = b.put(vec![0]).await.unwrap();
+    let mut ids = vec![];
+    for n in 1..=5 {
+        ids.push(a.put(vec![n]).await.unwrap());
+    }
+    ids.sort();
+    assert_eq!(a.candidates(None, 0).await, Err(BlobError::Invalid));
+    assert_eq!(a.candidates(None, 1001).await, Err(BlobError::Invalid));
+    assert_eq!(a.candidates(None, 2).await.unwrap(), ids[..2]);
+    a.remove(ids[1]).await.unwrap();
+    assert_eq!(a.candidates(Some(ids[1]), 1000).await.unwrap(), ids[2..]);
+    assert!(
+        a.candidates(ids.last().copied(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(b.candidates(None, 1).await.unwrap(), [other]);
+    for id in ids {
+        a.remove(id).await.unwrap();
+    }
+    b.remove(other).await.unwrap();
+}
+
+#[test]
+fn reject_untrusted_listing_continuations() {
+    let client = Blobs::new("list", Arc::new(MemoryBlobs::default()), 1).unwrap();
+    let [a, b, c, d] = [1, 2, 3, 4].map(|n| Digest::from_bytes([n; 32]));
+    let page = BlobPage {
+        lower: client.key(a),
+        exclusive: true,
+        limit: 2,
+    };
+    for ids in [&[a, b][..], &[b, b], &[c, b], &[b, c, d]] {
+        assert_eq!(page.validate(ids), Err(BlobError::Corrupt));
+    }
 }
 
 fn validate_names(provider: &Arc<dyn BlobProvider>) {

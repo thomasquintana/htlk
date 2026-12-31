@@ -33,7 +33,45 @@ fn length(bytes: Option<i64>) -> Result<u64, BlobError> {
         .ok_or(BlobError::Corrupt)
 }
 
+fn candidate(page: &super::BlobPage, path: &str) -> Result<super::Digest, BlobError> {
+    let (_, hex) = path.rsplit_once('/').ok_or(BlobError::Corrupt)?;
+    let digest = format!("sha256:{hex}")
+        .parse()
+        .map_err(|_| BlobError::Corrupt)?;
+    let key = BlobKey {
+        namespace: page.lower.namespace.clone(),
+        digest,
+    };
+    if path != key.path() {
+        return Err(BlobError::Corrupt);
+    }
+    Ok(digest)
+}
+
 impl BlobProvider for S3Blobs {
+    fn candidates<'a>(&'a self, page: &'a super::BlobPage) -> Transfer<'a, Vec<super::Digest>> {
+        Box::pin(async move {
+            let result = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(format!("{}/objects/", page.namespace()))
+                .set_start_after(page.after().map(BlobKey::path))
+                .max_keys(i32::try_from(page.limit()).map_err(|_| BlobError::Invalid)?)
+                .send()
+                .await
+                .map_err(failure)?;
+            if result.is_truncated() == Some(true) && result.contents().len() != page.limit() {
+                return Err(BlobError::Unavailable);
+            }
+            result
+                .contents()
+                .iter()
+                .map(|row| candidate(page, row.key().ok_or(BlobError::Corrupt)?))
+                .collect()
+        })
+    }
+
     fn durability(&self) -> Durability {
         Durability::Durable
     }

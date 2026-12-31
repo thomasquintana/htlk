@@ -23,6 +23,20 @@ impl MemoryBlobs {
 }
 
 impl BlobProvider for MemoryBlobs {
+    fn candidates<'a>(&'a self, page: &'a super::BlobPage) -> Transfer<'a, Vec<super::Digest>> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        Box::pin(async move {
+            let start = page.after().map_or(Included(&page.lower), Excluded);
+            let objects = self.objects.lock().map_err(|_| BlobError::Unavailable)?;
+            Ok(objects
+                .range((start, Unbounded))
+                .take_while(|(key, _)| key.namespace() == page.namespace())
+                .take(page.limit())
+                .map(|(key, _)| key.digest())
+                .collect())
+        })
+    }
+
     fn durability(&self) -> Durability {
         Durability::Ephemeral
     }

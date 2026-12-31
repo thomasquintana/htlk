@@ -169,7 +169,73 @@ fn publish(root: &Path, key: &BlobKey, bytes: &[u8]) -> Result<Creation, BlobErr
     Ok(outcome)
 }
 
+fn candidate(entry: fs::DirEntry, shard: &str) -> Result<super::Digest, BlobError> {
+    let name = entry.file_name();
+    let hex = name.to_str().ok_or(BlobError::Corrupt)?;
+    if !hex.starts_with(shard) || !entry.file_type().map_err(io_error)?.is_file() {
+        return Err(BlobError::Invalid);
+    }
+    format!("sha256:{hex}")
+        .parse()
+        .map_err(|_| BlobError::Corrupt)
+}
+
+fn candidates(
+    root: &Path,
+    key: &BlobKey,
+    exclusive: bool,
+    limit: usize,
+) -> Result<Vec<super::Digest>, BlobError> {
+    // Directory enumeration is unordered. Keep just the smallest remaining
+    // digests and finish the last shard before returning a continuation.
+    let mut page = std::collections::BTreeSet::new();
+    for byte in key.digest().as_bytes()[0]..=255 {
+        let shard = format!("{byte:02x}");
+        let dir = match object_directory(root, key, &shard, false) {
+            Err(BlobError::Missing) => continue,
+            other => other?,
+        };
+        scan_shard(
+            &dir,
+            &shard,
+            exclusive.then_some(key.digest()),
+            limit,
+            &mut page,
+        )?;
+        if page.len() == limit {
+            break;
+        }
+    }
+    Ok(page.into_iter().collect())
+}
+
+fn scan_shard(
+    dir: &Path,
+    shard: &str,
+    after: Option<super::Digest>,
+    limit: usize,
+    page: &mut std::collections::BTreeSet<super::Digest>,
+) -> Result<(), BlobError> {
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        let id = candidate(entry.map_err(io_error)?, shard)?;
+        if Some(id) > after {
+            page.insert(id);
+            if page.len() > limit {
+                page.pop_last();
+            }
+        }
+    }
+    Ok(())
+}
+
 impl BlobProvider for FileBlobs {
+    fn candidates<'a>(&'a self, page: &'a super::BlobPage) -> Transfer<'a, Vec<super::Digest>> {
+        let (exclusive, limit) = (page.exclusive, page.limit());
+        Box::pin(self.blocking(&page.lower, move |root, key| {
+            candidates(root, key, exclusive, limit)
+        }))
+    }
+
     fn durability(&self) -> Durability {
         Durability::Durable
     }

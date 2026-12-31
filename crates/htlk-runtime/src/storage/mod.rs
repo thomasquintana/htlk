@@ -95,6 +95,44 @@ pub enum Creation {
 /// Future that may borrow the provider and request for one operation.
 pub type Transfer<'a, T> = Pin<Box<dyn Future<Output = Result<T, BlobError>> + Send + 'a>>;
 
+/// Bounded collection discovery in one namespace. A listing never grants a
+/// right to delete. Providers must return ascending, distinct digests.
+pub struct BlobPage {
+    lower: BlobKey,
+    exclusive: bool,
+    limit: usize,
+}
+
+impl BlobPage {
+    /// Namespace to enumerate.
+    pub fn namespace(&self) -> &str {
+        self.lower.namespace()
+    }
+
+    /// Exclusive lower bound, if this is a continuation.
+    pub fn after(&self) -> Option<&BlobKey> {
+        self.exclusive.then_some(&self.lower)
+    }
+
+    /// Maximum response size (1 through 1000).
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn validate(&self, ids: &[Digest]) -> Result<(), BlobError> {
+        if ids.len() > self.limit
+            || ids.windows(2).any(|pair| pair[0] >= pair[1])
+            || self
+                .after()
+                .zip(ids.first())
+                .is_some_and(|(k, id)| k.digest() >= *id)
+        {
+            return Err(BlobError::Corrupt);
+        }
+        Ok(())
+    }
+}
+
 /// Application adapter. Never overwrite or expose partial writes. On cancellation
 /// an in-progress create may finish; keep staging protection until reconciled.
 /// Do not include provider diagnostics or credentials in returned errors.
@@ -113,6 +151,11 @@ pub trait BlobProvider: Send + Sync {
 
     /// Remove an object, succeeding also when already absent.
     fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()>;
+
+    /// Optional collection discovery. Return a full page unless exhausted.
+    fn candidates<'a>(&'a self, _page: &'a BlobPage) -> Transfer<'a, Vec<Digest>> {
+        Box::pin(async { Err(BlobError::Unavailable) })
+    }
 }
 
 /// A single bounded transfer. No unverified data is released to callers.
@@ -279,6 +322,28 @@ impl Blobs {
         bytes.copy_within(range, 0);
         bytes.truncate(len);
         Ok(bytes)
+    }
+
+    /// Enumerate potential collection candidates, without reading any values.
+    ///
+    /// # Errors
+    /// Unsupported listing, malformed order or limits outside 1 through 1000.
+    pub async fn candidates(
+        &self,
+        after: Option<Digest>,
+        limit: usize,
+    ) -> Result<Vec<Digest>, BlobError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(BlobError::Invalid);
+        }
+        let page = BlobPage {
+            lower: self.key(after.unwrap_or(Digest::from_bytes([0; 32]))),
+            exclusive: after.is_some(),
+            limit,
+        };
+        let ids = self.provider.candidates(&page).await?;
+        page.validate(&ids)?;
+        Ok(ids)
     }
 
     /// Remove under an exclusive authority deletion reservation.

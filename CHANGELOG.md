@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Add bounded, namespace-scoped candidate discovery for memory, filesystem
+  and S3 object collection. Application providers can opt in to discovery.
+
 - Publish portable artifact tombstones only after producer and consumer audit
   windows close. Retain metadata and reject content reads through historical pins.
 
