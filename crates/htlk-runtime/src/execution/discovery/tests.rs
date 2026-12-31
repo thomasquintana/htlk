@@ -1,6 +1,27 @@
 use super::*;
 
 #[actix::test]
+async fn shared_workers_bound_supervisors_and_release_only_the_stopped_engine() {
+    let config = ExecutionConfig {
+        max_runs: 2,
+        workers: 1,
+        scope: ExecutionScope::Attached,
+        ..Default::default()
+    };
+    let pool = ExecutionPool::new(config).unwrap();
+    let (first, _, _, _) = step::tests::waiting_run().await;
+    let (second, _, lease, _) = step::tests::waiting_run().await;
+    let a = pool.launch(first.clone()).unwrap();
+    assert!(pool.launch(first.clone()).is_err());
+    let b = pool.launch(second).unwrap();
+    assert!(matches!(pool.launch(first.clone()),Err(e) if e.code()==FailureCode::Budget));
+    a.shutdown_and_confirm().await;
+    b.attach_run(lease.run_id()).await.unwrap();
+    let c = pool.launch(first).unwrap();
+    tokio::join!(b.shutdown_and_confirm(), c.shutdown_and_confirm());
+}
+
+#[actix::test]
 async fn rejected_scheduler_settings_leave_the_runtime_available_for_launch() {
     let (runtime, _, _, _) = step::tests::waiting_run().await;
     let config = ExecutionConfig::default();
@@ -36,7 +57,10 @@ async fn rejected_scheduler_settings_leave_the_runtime_available_for_launch() {
 async fn supervisor() -> (Supervisor, RunId) {
     let (runtime, _, lease, _) = step::tests::waiting_run().await;
     let actor = Supervisor {
-        lifetime: tokio::sync::watch::channel(()).0,
+        lifetime: Arc::new(EngineLifetime {
+            _slot: None,
+            _termination: tokio::sync::watch::channel(()).0,
+        }),
         stop: Arc::new(crate::mcp::McpCancellation::new()),
         options: Default::default(),
         runtime,
@@ -45,9 +69,7 @@ async fn supervisor() -> (Supervisor, RunId) {
             max_runs: 2,
             ..Default::default()
         },
-        workers: SyncArbiter::start(1, || Worker {
-            _lifetime: tokio::sync::watch::channel(()).0,
-        }),
+        workers: SyncArbiter::start(1, || Worker { _lifetime: None }),
         active: BTreeMap::new(),
         attached: BTreeSet::new(),
         polling: false,

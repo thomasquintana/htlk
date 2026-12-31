@@ -2,6 +2,27 @@
 use super::*;
 
 impl Store {
+    /// Open an ordinary multi-run SQLite store with `fullfsync` requested
+    /// in addition to WAL and `synchronous=FULL`. On macOS this requests
+    /// device flushes like those used by single-execution files. Configure
+    /// every writer independently; the setting is connection-local.
+    ///
+    /// # Errors
+    /// Returns invalid limits, incompatible store or database failures.
+    #[cfg(feature = "sqlite")]
+    pub async fn open_full_sync(
+        path: impl AsRef<Path>,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        let options = StoreOptions::default();
+        validate_config(&config, &options)?;
+        let connection = Connection::open(path, options.queue_capacity).await?;
+        connection
+            .call(|db| db.pragma_update(None, "fullfsync", true))
+            .await?;
+        Self::initialize(connection, config, options, false).await
+    }
+
     pub(super) async fn initialize(
         connection: Connection,
         config: StoreConfig,
@@ -41,7 +62,7 @@ fn schema(db: &mut rusqlite::Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn initialize_empty(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+pub(super) fn initialize_empty(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
     let tables: i64 = tx.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
         [],
@@ -70,7 +91,7 @@ fn initialize_empty(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn wal(db: &rusqlite::Connection) -> Result<(), StoreError> {
+pub(super) fn wal(db: &rusqlite::Connection) -> Result<(), StoreError> {
     db.pragma_update(None, "journal_mode", "WAL")?;
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     if mode != "wal" {

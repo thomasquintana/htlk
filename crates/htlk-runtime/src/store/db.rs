@@ -267,6 +267,7 @@ impl Row<'_> {
 #[cfg(feature = "sqlite")]
 pub(crate) struct SqliteConnection {
     inner: rusqlite::Connection,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     max_field_bytes: usize,
     projection: std::cell::RefCell<crate::store::ProjectionBatch>,
 }
@@ -276,6 +277,7 @@ impl SqliteConnection {
     fn new(inner: rusqlite::Connection) -> Self {
         Self {
             inner,
+            slot: None,
             max_field_bytes: usize::MAX,
             projection: Default::default(),
         }
@@ -284,6 +286,7 @@ impl SqliteConnection {
     fn close(self) -> std::result::Result<(), (Box<Self>, Error)> {
         let Self {
             inner,
+            slot,
             max_field_bytes,
             projection,
         } = self;
@@ -291,6 +294,7 @@ impl SqliteConnection {
             (
                 Box::new(Self {
                     inner,
+                    slot,
                     max_field_bytes,
                     projection,
                 }),
@@ -332,6 +336,23 @@ pub(crate) enum OperationMode {
 }
 
 impl Connection {
+    #[cfg(feature = "sqlite")]
+    pub(super) fn local_file(
+        path: &Path,
+        create: bool,
+        slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Self> {
+        use rusqlite::OpenFlags as Flags;
+        let mut flags = Flags::SQLITE_OPEN_READ_WRITE | Flags::SQLITE_OPEN_NOFOLLOW;
+        if create {
+            flags |= Flags::SQLITE_OPEN_CREATE;
+        }
+        let mut db = SqliteConnection::new(rusqlite::Connection::open_with_flags(path, flags)?);
+        // Keep capacity charged even if the caller drops its future mid-operation.
+        db.slot = slot;
+        Ok(Self::Sqlite(Box::new(db)))
+    }
+
     pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
         #[cfg(feature = "sqlite")]
         {

@@ -32,6 +32,7 @@ impl Publication {
         self,
         db: &mut rusqlite::Connection,
         time: AdmissionTime,
+        single: bool,
     ) -> Result<RunId, StoreError> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (now, not_after_ms) = time.sample(&tx)?;
@@ -40,12 +41,12 @@ impl Publication {
             &self.request,
             now,
             &self.limits,
-            not_after_ms.is_some(),
+            single || not_after_ms.is_some(),
         )? {
             tx.commit()?;
             return Ok(old);
         }
-        self.admit(&tx, now, not_after_ms)?;
+        self.admit(&tx, now, not_after_ms, single)?;
         tx.commit()?;
         Ok(self.prepared.run_id)
     }
@@ -55,7 +56,15 @@ impl Publication {
         tx: &rusqlite::Transaction<'_>,
         now: i64,
         not_after_ms: Option<i64>,
+        single: bool,
     ) -> Result<(), StoreError> {
+        if single
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM runs)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Err(StoreError::Expired);
+        }
         if not_after_ms.is_some_and(|deadline| now >= deadline) {
             return Err(StoreError::Deadline(FailureCode::Timeout));
         }

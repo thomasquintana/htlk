@@ -7,6 +7,7 @@ mod e2e;
 mod support;
 
 mod capacity;
+mod files;
 mod mixed;
 mod portable;
 mod recovery;
@@ -44,7 +45,7 @@ use workload::Workload;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PAGE: usize = 256;
 const HELP: &str =
-    "performance [--backend sqlite|postgres|filesystem|s3] [--shape chain|guards|wide|loop|wait|stdio|http|sse]
+    "performance [--backend sqlite|sqlite-full|execution|postgres|filesystem|s3] [--shape chain|guards|wide|loop|wait|stdio|http|sse]
   [--nodes 1] [--payload-bytes 16] [--peer-delay-ms 0] [--runs 128] [--warmup 8]
   [--workers 2] [--max-runs 64] [--coordinators 1] [--poll-ms 20] [--observe-ms 10]
   [--concurrency 16 | --rate 0] [--timeout-s 300] [--micro-samples 30]
@@ -97,7 +98,7 @@ impl Config {
         let backend = get("--backend", "sqlite").to_owned();
         if !matches!(
             backend.as_str(),
-            "sqlite" | "postgres" | "filesystem" | "s3"
+            "sqlite" | "sqlite-full" | "execution" | "postgres" | "filesystem" | "s3"
         ) {
             return Err("unknown backend".into());
         }
@@ -214,6 +215,7 @@ impl Config {
 
 struct Database {
     path: PathBuf,
+    full_sync: bool,
     settings: Option<PostgresConfig>,
     portable: Option<portable::Partition>,
 }
@@ -241,7 +243,12 @@ impl Database {
             }
             None
         };
-        Ok(Self { path, settings, portable })
+        Ok(Self {
+            path,
+            settings,
+            portable,
+            full_sync: config.backend == "sqlite-full",
+        })
     }
 
     async fn open(&self, initialize: bool) -> Result<Store> {
@@ -254,6 +261,9 @@ impl Database {
                 .await?
                 .into(),
             Some(settings) => PostgresStore::open(settings.clone(), config).await?.into(),
+            None if self.full_sync => {
+                Store::open_full_sync(self.path.join("runtime.sqlite"), config).await?
+            },
             None => Store::open(self.path.join("runtime.sqlite"), config).await?,
         })
     }
@@ -578,6 +588,9 @@ async fn measure(config: Config) -> Result<()> {
         return capacity.serve(&config).await;
     }
     let database = Database::new(&config).await?;
+    if config.backend == "execution" {
+        return files::measure(config, &database.path).await;
+    }
     let primary = database.open(true).await?;
     // Measure initial persisted SQLite bytes with the WAL checkpointed.
     primary.close().await?;
@@ -814,26 +827,9 @@ async fn measure(config: Config) -> Result<()> {
     // Keep journal reads and output assertions outside the timed interval.
     for s in &submissions {
         let done = completed.get(&s.run).ok_or("missing completion")?;
-        let mut first = reader.journal(&s.run, 0, 3).await?;
-        while first.len() < 3
-            && !first
-                .iter()
-                .any(|e| e.event == JournalEvent::OwnershipAcquired)
-        {
-            let after = first.last().ok_or("missing creation")?.sequence;
-            let next = reader.journal(&s.run, after, 3 - first.len()).await?;
-            if next.is_empty() {
-                break;
-            }
-            first.extend(next);
-        }
-        let acquired = first
-            .iter()
-            .find(|entry| entry.event == JournalEvent::OwnershipAcquired)
-            .ok_or("missing ownership")?;
-        let header = reader.run_header(&s.run).await?;
+        let fingerprint = report_run(&reader, s, begin, *done).await?;
         if config.mix_nodes > 0 {
-            if header.fingerprint != graphs[mixed::class(s.index)] {
+            if fingerprint != graphs[mixed::class(s.index)] {
                 return Err("wrong mixed graph executed".into());
             }
             println!(
@@ -842,17 +838,6 @@ async fn measure(config: Config) -> Result<()> {
                 micros(done.duration_since(s.planned))
             );
         }
-        println!(
-            "run,{},{},{},{},{},{},{},{}",
-            s.index,
-            micros(s.planned.duration_since(begin)),
-            micros(s.sent.duration_since(begin)),
-            micros(s.ack.duration_since(begin)),
-            micros(done.duration_since(begin)),
-            acquired.timestamp_ms - first[0].timestamp_ms,
-            header.last_time_ms - acquired.timestamp_ms,
-            header.sequence
-        );
     }
     verify(
         &runtimes[0],
@@ -916,6 +901,44 @@ async fn measure(config: Config) -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn report_run(
+    reader: &Store,
+    s: &Submission,
+    begin: Instant,
+    done: Instant,
+) -> Result<Digest> {
+    let mut first = reader.journal(&s.run, 0, 3).await?;
+    while first.len() < 3
+        && !first
+            .iter()
+            .any(|e| e.event == JournalEvent::OwnershipAcquired)
+    {
+        let after = first.last().ok_or("missing creation")?.sequence;
+        let next = reader.journal(&s.run, after, 3 - first.len()).await?;
+        if next.is_empty() {
+            break;
+        }
+        first.extend(next);
+    }
+    let acquired = first
+        .iter()
+        .find(|entry| entry.event == JournalEvent::OwnershipAcquired)
+        .ok_or("missing ownership")?;
+    let header = reader.run_header(&s.run).await?;
+    println!(
+        "run,{},{},{},{},{},{},{},{}",
+        s.index,
+        micros(s.planned.duration_since(begin)),
+        micros(s.sent.duration_since(begin)),
+        micros(s.ack.duration_since(begin)),
+        micros(done.duration_since(begin)),
+        acquired.timestamp_ms - first[0].timestamp_ms,
+        header.last_time_ms - acquired.timestamp_ms,
+        header.sequence
+    );
+    Ok(header.fingerprint)
 }
 
 fn main() -> Result<()> {

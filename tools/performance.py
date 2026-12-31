@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 def cases(backend, suite):
-    sqlite = backend in ("sqlite", "filesystem")
+    sqlite = backend in ("sqlite", "sqlite-full", "execution", "filesystem")
     common = {"warmup": 8 if sqlite else 4, "micro_samples": 0, "history_samples": 8}
 
     def case(name, runs, **options):
@@ -62,6 +62,10 @@ def cases(backend, suite):
                    case("cache_disabled", runs, cache=0),
                    case("observer_sensitivity", runs, observe_ms=25),
                    case("max_runs_4", runs, max_runs=4)]
+    if backend == "execution":
+        result = [(name, spec) for name, spec in result
+                  if not ({"rate", "mix_nodes", "idle_ms", "recovery_samples", "coordinators"} & spec.keys())
+                  and spec.get("max_runs", 64) >= spec.get("concurrency", 16)]
     return result
 
 
@@ -215,7 +219,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--binary", type=Path, default=Path("target/release/examples/performance"))
-    parser.add_argument("--backend", choices=["sqlite", "postgres", "both", "filesystem", "s3", "portable"], default="both")
+    parser.add_argument("--backend", choices=["sqlite", "sqlite-full", "execution", "postgres", "both",
+                                             "filesystem", "s3", "portable"], default="both")
     parser.add_argument("--suite", choices=["smoke", "baseline", "extended"], default="baseline")
     parser.add_argument("--cases", help="optional comma-separated subset of cases")
     parser.add_argument("--runs", type=int, help="override measured run count per selected trial")

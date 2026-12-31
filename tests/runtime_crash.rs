@@ -63,19 +63,51 @@ async fn local(path: &Path, clock: Arc<dyn CoordinatorClock>, create: bool) -> S
     SqliteStore::portable(storage, config).unwrap()
 }
 
-async fn open(path: &Path, clock: Option<Arc<Clock>>) -> SqliteStore {
+async fn open(path: &Path, clock: Option<Arc<Clock>>, start: Option<Digest>) -> store::Store {
+    #[cfg(feature = "sqlite")]
+    if path.extension().is_some_and(|s| s == "execution") {
+        return execution_file(path, start).await;
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = start;
     #[cfg(unix)]
     if path.extension().is_some_and(|s| s == "portable") {
         return match clock {
             Some(clock) => local(path, clock, false).await,
             None => local(path, Arc::new(clock::SystemClock), true).await,
-        };
+        }
+        .into();
     }
     #[cfg(not(unix))]
     drop(clock);
     SqliteStore::open(path, StoreConfig::default())
         .await
         .unwrap()
+        .into()
+}
+
+#[cfg(feature = "sqlite")]
+async fn execution_file(path: &Path, start: Option<Digest>) -> store::Store {
+    if start.is_some() {
+        std::fs::create_dir(path).unwrap();
+    }
+    let dir = store::ExecutionDirectory::open(path, StoreConfig::default(), 1)
+        .await
+        .unwrap();
+    let store = if let Some(fingerprint) = start {
+        // Simulate a crash with no catalog update. Only the run file can
+        // establish which work was accepted or sent to the external peer.
+        dir.for_start(&e2e::caller(), fingerprint, "crash")
+            .await
+            .unwrap()
+    } else {
+        assert!(dir.runs(None, 1).await.unwrap().is_empty());
+        assert_eq!(dir.rebuild().await.unwrap(), 1);
+        let ids = dir.runs(None, 2).await.unwrap();
+        dir.reopen(&ids[0]).await.unwrap()
+    };
+    dir.close().await.unwrap();
+    store
 }
 
 fn configuration(_marker: PathBuf, block: bool) -> (Compiler, NativeRegistry) {
@@ -145,7 +177,7 @@ fn subprocess_worker() {
         let graph = compiler
             .compile_source(&source(&mode), &e2e::catalogs("streamable_http"))
             .unwrap();
-        let store = open(Path::new(&path), None).await;
+        let store = open(Path::new(&path), None, Some(graph.fingerprint)).await;
         let adapter = NativeMcpAdapter::new(
             BTreeMap::from([(
                 "test".into(),
@@ -176,7 +208,7 @@ fn subprocess_worker() {
             ExecutionConfig {
                 lease_ms: if Path::new(&path)
                     .extension()
-                    .is_some_and(|s| s == "portable")
+                    .is_some_and(|s| s == "portable" || s == "execution")
                 {
                     5000
                 } else {
@@ -294,6 +326,12 @@ fn filesystem_workers_resume_real_response_intent_wait_and_loop_without_redispat
     crash("portable");
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn execution_file_recovers_before_catalog_indexing_without_redispatch() {
+    crash("execution");
+}
+
 fn crash(extension: &str) {
     actix::System::new().block_on(async {
         for mode in ["response","intent","wait","loop"]{
@@ -306,7 +344,7 @@ fn crash(extension: &str) {
             }
             worker.0.kill().unwrap();let status=worker.0.wait().unwrap();assert!(!status.success());
             let clock=Arc::new(Clock(AtomicI64::new(0)));
-            let store=open(&path,Some(clock.clone())).await;
+            let store=open(&path,Some(clock.clone()),None).await;
             let run=identity::RunId::new(std::fs::read_to_string(marker.with_extension("started")).unwrap(),&Limits::default()).unwrap();
             assert_eq!(store.running_runs(None,10).await.unwrap(),std::slice::from_ref(&run));
             // Snapshot only after the old process has exited. Between checkpoint
@@ -334,7 +372,10 @@ fn crash(extension: &str) {
             let takeover_time = before.expires_at_ms.unwrap_or(before.last_time_ms) + 1;
             clock.0.store(takeover_time,Ordering::SeqCst);
             let runtime=Arc::new(Runtime::new(store.clone(),Arc::new(registry),Arc::new(e2e::Policy),RuntimeConfig::default()).unwrap().with_clock(clock));
-            let engine=ExecutionEngine::launch(runtime.clone(),ExecutionConfig{scope:ExecutionScope::Attached,lease_ms:100,poll_interval:Duration::from_millis(2),..Default::default()}).unwrap();
+            let config=ExecutionConfig{scope:ExecutionScope::Attached,lease_ms:100,poll_interval:Duration::from_millis(2),..Default::default()};
+            let engine=if extension=="execution" {
+                execution::ExecutionPool::new(config).unwrap().launch(runtime.clone()).unwrap()
+            } else { ExecutionEngine::launch(runtime.clone(),config).unwrap() };
             actix::clock::sleep(Duration::from_millis(10)).await;
             assert_eq!(store.run_header(&run).await.unwrap(),before,"opening the recovery engine must not select the killed worker's run");
             engine.attach_run(&run).await.unwrap();
@@ -349,7 +390,7 @@ fn crash(extension: &str) {
                 assert_eq!(store.record(&run, &original.key).await.unwrap(), original, "restart must retain the identical immutable normalization decision");
             }
             assert_eq!(peer.calls().len(),usize::from(matches!(mode,"intent"|"response")));e2e::assert_replay(&store,&run).await;
-            engine.shutdown().await.unwrap();store.close().await.unwrap();
+            engine.shutdown_and_confirm().await;store.close().await.unwrap();
         }
     });
 }

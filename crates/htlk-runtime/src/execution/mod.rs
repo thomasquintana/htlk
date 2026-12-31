@@ -137,6 +137,55 @@ pub struct ExecutionEngine {
     termination: tokio::sync::watch::Receiver<()>,
 }
 
+struct EngineLifetime {
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    _termination: tokio::sync::watch::Sender<()>,
+}
+
+/// A fixed set of calculation workers shared by independent single-run
+/// supervisors in one Actix system. `max_runs` limits live supervisors.
+/// Each runtime retains its own store, authority, policy and host routing.
+pub struct ExecutionPool {
+    config: ExecutionConfig,
+    slots: Arc<tokio::sync::Semaphore>,
+    workers: Addr<Worker>,
+}
+
+impl ExecutionPool {
+    /// Start the configured workers. Drop the pool after stopping the engines.
+    ///
+    /// # Errors
+    /// Requires an Actix system and valid default scheduling limits.
+    pub fn new(mut config: ExecutionConfig) -> Result<Self, RuntimeError> {
+        if System::try_current().is_none() || !config.valid(&ExecutionOptions::default()) {
+            return Err(RuntimeError::failure(FailureCode::Profile));
+        }
+        let slots = Arc::new(tokio::sync::Semaphore::new(config.max_runs));
+        config.max_runs = 1;
+        let workers = SyncArbiter::start(config.workers, || Worker { _lifetime: None });
+        Ok(Self { config, slots, workers })
+    }
+
+    /// Supervise one runtime. `shutdown_and_confirm` waits for its queued and
+    /// active work without stopping the other engines using the pool.
+    ///
+    /// # Errors
+    /// Returns budget exhaustion or the normal engine launch errors.
+    pub fn launch(&self, runtime: Arc<Runtime>) -> Result<ExecutionEngine, RuntimeError> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RuntimeError::failure(FailureCode::Budget))?;
+        ExecutionEngine::start(
+            runtime,
+            self.config.clone(),
+            ExecutionOptions::default(),
+            Some((self.workers.clone(), slot)),
+        )
+    }
+}
+
 impl ExecutionConfig {
     fn valid(&self, options: &ExecutionOptions) -> bool {
         (1..=options.worker_ceiling).contains(&self.workers)
@@ -174,6 +223,15 @@ impl ExecutionEngine {
         config: ExecutionConfig,
         options: ExecutionOptions,
     ) -> Result<Self, RuntimeError> {
+        Self::start(runtime, config, options, None)
+    }
+
+    fn start(
+        runtime: Arc<Runtime>,
+        config: ExecutionConfig,
+        options: ExecutionOptions,
+        pool: Option<(Addr<Worker>, tokio::sync::OwnedSemaphorePermit)>,
+    ) -> Result<Self, RuntimeError> {
         if System::try_current().is_none()
             || !config.valid(&options)
             || (runtime.processing.is_some() && config.pure_batch_steps != 1)
@@ -190,10 +248,22 @@ impl ExecutionEngine {
         {
             return Err(RuntimeError::failure(FailureCode::Profile));
         }
-        let (lifetime, termination) = tokio::sync::watch::channel(());
-        let factory = lifetime.clone();
-        let workers = SyncArbiter::start(config.workers, move || Worker {
-            _lifetime: factory.clone(),
+        let (signal, termination) = tokio::sync::watch::channel(());
+        let (workers, slot) = match pool {
+            Some((workers, slot)) => (workers, Some(slot)),
+            None => {
+                let factory = signal.clone();
+                (
+                    SyncArbiter::start(config.workers, move || Worker {
+                        _lifetime: Some(factory.clone()),
+                    }),
+                    None,
+                )
+            },
+        };
+        let lifetime = Arc::new(EngineLifetime {
+            _slot: slot,
+            _termination: signal,
         });
         let address = Supervisor {
             lifetime,
@@ -259,7 +329,7 @@ impl ExecutionEngine {
 }
 
 struct Worker {
-    _lifetime: tokio::sync::watch::Sender<()>,
+    _lifetime: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl Actor for Worker {
@@ -267,6 +337,7 @@ impl Actor for Worker {
 }
 
 struct Work {
+    _lifetime: Arc<EngineLifetime>,
     stop: Arc<crate::mcp::McpCancellation>,
     runtime: Arc<Runtime>,
     lease: RunLease,
@@ -319,7 +390,7 @@ pub(crate) struct Supervisor {
     wake: Option<SpawnHandle>,
     next_eligible: Option<Instant>,
     cursor: Option<RunId>,
-    lifetime: tokio::sync::watch::Sender<()>,
+    lifetime: Arc<EngineLifetime>,
 }
 
 impl Actor for Supervisor {
@@ -451,7 +522,7 @@ struct Coordinator {
     deadline_wake: Option<(Instant, SpawnHandle)>,
     deadline_hint: Option<i64>,
     working: working::Slot,
-    _lifetime: tokio::sync::watch::Sender<()>,
+    _lifetime: Arc<EngineLifetime>,
 }
 
 enum CoordinationState {
