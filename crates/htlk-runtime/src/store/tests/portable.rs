@@ -5,6 +5,52 @@ use crate::storage::{
 };
 use std::sync::Arc;
 
+mod lifecycle;
+
+struct Clock;
+
+impl crate::clock::CoordinatorClock for Clock {
+    fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+        Ok(7)
+    }
+}
+
+async fn partition(names: &[&str]) -> Store {
+    with_limits(names, Limits::default()).await
+}
+
+async fn with_limits(names: &[&str], limits: Limits) -> Store {
+    use crate::storage::{PortableStore, codec::Batch};
+    let original = Store::in_memory(Default::default()).await.unwrap();
+    let storage = PortableStore::ephemeral("tests", Arc::new(Clock), limits.clone()).unwrap();
+    for name in names {
+        let run = seed(name);
+        original.create_run(run.clone()).await.unwrap();
+        let entries = original.journal(&run.run_id, 0, 1).await.unwrap();
+        storage
+            .create(
+                run.run_id,
+                Batch {
+                    id: "start".into(),
+                    entries,
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    original.close().await.unwrap();
+    Store::portable(
+        storage,
+        StoreConfig {
+            limits,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn portable_history_matches_independent_committed_rows() {
     let store = Store::in_memory(StoreConfig::default()).await.unwrap();

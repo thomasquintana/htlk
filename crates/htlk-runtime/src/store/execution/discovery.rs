@@ -115,13 +115,24 @@ impl portable::Handle {
         } else {
             self.scan(visit).await?;
         }
-        let next_eligible = page.iter().find(|(at, _)| *at > now).map(|(at, _)| *at);
-        let runs = page
-            .into_iter()
-            .take_while(|(at, _)| *at <= now)
-            .map(|(_, run)| run)
-            .collect();
-        Ok(DueRuns { now, runs, next_eligible })
+        let mut result = DueRuns {
+            now,
+            runs: vec![],
+            next_eligible: None,
+        };
+        let mut remaining = self.storage.limits().max_document_bytes;
+        for (at, run) in page {
+            if at > now {
+                result.next_eligible = Some(at);
+                break;
+            }
+            let Some(left) = remaining.checked_sub(run.as_str().len() + 1) else {
+                break;
+            };
+            remaining = left;
+            result.runs.push(run);
+        }
+        Ok(result)
     }
 }
 

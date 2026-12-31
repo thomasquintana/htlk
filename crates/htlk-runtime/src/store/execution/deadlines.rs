@@ -54,8 +54,7 @@ fn portable_deadlines(
         RecordFamily::Scope,
         RecordFamily::Invocation,
     ] {
-        let records = state.records().filter(|r| r.key.family == family);
-        for record in records {
+        for record in state.family_after(family, None) {
             if let Some(target) = observed.visit(record)? {
                 return Ok((observed, Some(target)));
             }

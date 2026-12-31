@@ -80,11 +80,7 @@ impl Handle {
         let view = self.view(run).await?;
         let mut remaining = budget;
         let mut keys = BTreeSet::new();
-        for record in view
-            .state()
-            .records()
-            .filter(|r| r.key.family == RecordFamily::Guard)
-        {
+        for record in view.state().family_after(RecordFamily::Guard, None) {
             let Some(next) = remaining.checked_sub(record.key.id.len().saturating_add(96)) else {
                 return Ok(None);
             };
@@ -101,11 +97,7 @@ impl Handle {
         after: Option<&str>,
         count: usize,
     ) -> Result<Vec<StoredRecord>, StoreError> {
-        let records = view
-            .state()
-            .records()
-            .filter(|r| r.key.family == family && after.is_none_or(|id| r.key.id.as_str() > id))
-            .take(count);
+        let records = view.state().family_after(family, after).take(count);
         self.bounded(records, false)?.ok_or(StoreError::Invalid)
     }
 
