@@ -236,6 +236,62 @@ These are logical payload sizes, excluding indexes and WAL. The chain forwards
 the same input; immutable value bytes are shared across producers. Increasing
 the payload changes value storage without duplicating it inside every event.
 
+## Portable execution comparison: `c661bd0`
+
+On the same M4 Max, macOS 26.6.2 and Rust 1.98.0, the following comparison
+used APFS, PostgreSQL 18.7 with synchronous commit, and loopback MinIO with
+temporary memory-backed data. This measures the S3 protocol and shared
+authority on one host. It does not measure production object durability or
+WAN latency. Reporting was off. Both sides used the same release binary,
+two workers and **eight** pure steps per batch. To repeat the primary sweep,
+run the baseline command above with `--pure-batch-steps 8`, once with
+`--backend both` and once with `--backend portable`, in separate directories.
+Warm-up counts and concurrency match the baseline within each backend pair.
+
+| Backend | Workload | Runs/s | p50 ms | p95 ms | SQL calls/run | Run publications/run |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite | serial | 81.75 | 12.2 | 13.2 | — | — |
+| Filesystem | serial | 3.99 | 246.1 | 268.1 | 0 | 8 |
+| SQLite | chain_8 | 116.86 | 90.3 | 102.7 | — | — |
+| Filesystem | chain_8 | 2.54 | 4,524.0 | 4,729.7 | 0 | 11 |
+| SQLite | artifact_16k | 260.93 | 45.9 | 46.0 | — | — |
+| Filesystem | artifact_16k | 4.20 | 2,680.4 | 2,860.9 | 0 | 8 |
+| PostgreSQL | serial | 7.48 | 131.1 | 149.2 | 741 | — |
+| S3 + PostgreSQL | serial | 5.73 | 174.3 | 197.0 | 269 | 8 |
+| PostgreSQL | chain_8 | 3.68 | 535.5 | 562.5 | 1,345 | — |
+| S3 + PostgreSQL | chain_8 | 5.27 | 372.6 | 418.0 | 335 | 11 |
+| PostgreSQL | artifact_16k | 7.95 | 251.4 | 274.0 | 737 | — |
+| S3 + PostgreSQL | artifact_16k | 9.39 | 208.2 | 238.8 | 256 | 8 |
+
+Each cell is the median of three 12-arrival trials. SQL calls use the
+whole-process PostgreSQL counters above. Dashes indicate unmeasured values;
+worker write calls and physical run publications are different counters.
+The eight-node chain kept all 38 decisions and needed 11 portable run
+publications. With both engines batching, the shared authority reduced SQL
+calls by 75% and improved chain throughput by 43%. The serial single-node
+case was slower. The local filesystem was substantially slower than SQLite
+on every shape, even with grouped device flushes. Its explicit file,
+directory and authority synchronization and many small objects make this
+a poor substitution for SQLite where local throughput is the constraint.
+
+For the additional shapes use `--cases guards_8,wide_8,loop_3,wait,http_0ms,mixed_reads`
+with `--runs 4 --trials 1 --pure-batch-steps 8`. The cells below are **runs/s**
+from individual short correctness trials. `mixed_reads` uses two additional
+readers; `http_0ms` exercises MCP with zero configured peer delay.
+
+| Workload | SQLite | Filesystem | PostgreSQL | S3 + PostgreSQL |
+| --- | ---: | ---: | ---: | ---: |
+| guards_8 | 89.09 | 1.71 | 2.55 | 2.84 |
+| wide_8 | 70.63 | 1.37 | 1.84 | 1.96 |
+| loop_3 | 71.88 | 1.18 | 1.80 | 2.33 |
+| wait | 130.05 | 2.73 | 4.13 | 3.93 |
+| http_0ms | 114.77 | 1.96 | 3.43 | 4.34 |
+| mixed_reads | 174.67 | 4.52 | 7.74 | 7.32 |
+
+All 60 trials completed verification. These short measurements include
+observer contention and some concurrent development activity on the host.
+Repeat with an isolated load generator before sizing a deployment.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.
