@@ -1,5 +1,44 @@
 use super::*;
 
+#[tokio::test]
+async fn ranges_follow_half_open_slice_semantics_including_end_of_object() {
+    let blobs = Blobs::new("a", Arc::new(MemoryBlobs::default()), 8).unwrap();
+    let id = blobs.put(b"abc".to_vec()).await.unwrap();
+    for start in 0..=4 {
+        for end in 0..=4 {
+            let expected = b"abc"
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or(BlobError::Invalid);
+            assert_eq!(blobs.range(id, 3, start..end).await, expected);
+        }
+    }
+    assert_eq!(BlobError::Corrupt.to_string(), "object storage: Corrupt");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn final_component_symlinks_cannot_alias_a_valid_blob_in_another_namespace() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = std::env::temp_dir().join(format!("htlk-alias-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let files = Arc::new(FileBlobs::open(&root).await.unwrap());
+    let a = Blobs::new("a", files.clone(), 4).unwrap();
+    let b = Blobs::new("b", files, 4).unwrap();
+    let digest = a.put(b"abc".to_vec()).await.unwrap();
+    b.put(b"abc".to_vec()).await.unwrap();
+    b.remove(digest).await.unwrap();
+    let name = digest.to_string();
+    let tail = std::path::Path::new("o/ba").join(&name[7..]);
+    symlink(root.join("n61").join(&tail), root.join("n62").join(&tail)).unwrap();
+    assert_eq!(b.length(digest).await, Err(BlobError::Invalid));
+    assert_eq!(b.get(digest, None).await, Err(BlobError::Invalid));
+    assert_eq!(b.put(b"abc".to_vec()).await, Err(BlobError::Invalid));
+    assert_eq!(b.remove(digest).await, Err(BlobError::Invalid));
+    assert_eq!(a.get(digest, None).await.unwrap(), b"abc");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(feature = "s3")]
 #[tokio::test]
 async fn conditional_s3_provider() {
