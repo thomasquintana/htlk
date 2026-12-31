@@ -515,6 +515,44 @@ the dispatch count and rebuilds the catalog. File growth includes warmup
 files and the whole catalog; ordinary SQLite growth excludes its initial
 empty schema. This compares deployment costs, not just graph computation.
 
+#### Execution-file results: `80dc7c6`
+
+**Keep the single database as the default.** With matching full device flush
+requests, the isolated files delivered lower throughput on all ten workloads.
+They reduced median p95 slightly on `wide_8` and `loop_3` only. Neither
+workload met both targets. No S3, MinIO or PostgreSQL service participated.
+
+One clean release binary on APFS (Apple M4 Max, macOS 26.6.2, Rust 1.98.0)
+ran three rounds, rotating which backend went first. Each trial had eight
+warmups and 32 measured executions with two calculation workers and up to
+eight pure steps per batch. Concurrency was one for serial, four for HTTP
+and sixteen otherwise. Cells show the medians of **runs/s / p95 ms** across
+the three trials. The two right columns both request `fullfsync=ON`. The
+original SQLite column uses `synchronous=FULL` without that additional
+macOS setting; comparing only against it would conflate two changes.
+
+| Workload | Original SQLite | Single DB, full flush | Per execution, full flush |
+| --- | ---: | ---: | ---: |
+| serial | 82.61 / 13.4 | 16.79 / 71.4 | 7.91 / 123.2 |
+| parallel | 285.40 / 56.2 | 18.96 / 986.2 | 12.58 / 1228.3 |
+| chain_8 | 118.45 / 136.1 | 12.78 / 1406.3 | 9.36 / 1671.0 |
+| artifact_16k | 258.08 / 58.7 | 19.35 / 1002.0 | 11.95 / 1325.3 |
+| guards_8 | 78.78 / 204.0 | 8.60 / 2006.4 | 7.34 / 2116.0 |
+| wide_8 | 58.75 / 286.2 | 6.30 / 2728.9 | 5.84 / 2712.9 |
+| loop_3 | 61.61 / 265.7 | 5.60 / 3019.6 | 5.28 / 2977.9 |
+| wait | 140.71 / 120.0 | 11.92 / 1392.7 | 11.03 / 1393.5 |
+| http_0ms | 87.08 / 47.2 | 9.13 / 483.3 | 6.78 / 605.9 |
+| mixed_reads | 284.75 / 57.2 | 18.94 / 1018.5 | 12.50 / 1229.8 |
+
+In the serial trials the median file setup took **36.46 ms**, runtime setup
+and registration 14.69 ms, indexing 0.46 ms and shutdown/close 8.82 ms
+(median of trial medians). Rebuilding all 40 routes took 25.36 ms outside
+the timed window. Serial disk growth after close was **428.6 KiB/run**
+including the catalog, versus 44.3 KiB/run of incremental growth in the
+shared file. The isolated prototype creates the full current schema and
+registers the executable for every run. These results do not establish
+the cost of a compact schema or of reusing files across runs.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.
