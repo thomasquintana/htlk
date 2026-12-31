@@ -221,7 +221,18 @@ async fn ordinary_timeout_after_approval_never_reclassifies_a_completed_decision
 }
 
 #[actix::test]
+async fn portable_approval_receipts_bind_both_allow_and_deny() {
+    step::tests::PARTITION
+        .scope(step::tests::partition, check_receipts())
+        .await;
+}
+
+#[actix::test]
 async fn approval_receipts_bind_the_exact_decision_even_for_a_new_command_key() {
+    check_receipts().await;
+}
+
+async fn check_receipts() {
     for allow in [true, false] {
         let p = Pending::new().await;
         let header = || p.runtime.store.run_header(p.lease.run_id());

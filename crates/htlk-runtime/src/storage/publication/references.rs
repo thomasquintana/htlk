@@ -23,6 +23,9 @@ impl Prepared {
     ) -> Result<Digest> {
         for write in validation::writes(entry)? {
             let (key, revision, payload) = validation::record(write)?;
+            if revision == 1 && key.family == RecordFamily::Wait {
+                self.bind_wait(store, &key.id).await?;
+            }
             root = index
                 .insert(
                     Some(root),
@@ -38,6 +41,25 @@ impl Prepared {
         }
         self.check_manifests(store, entry).await?;
         Ok(root)
+    }
+
+    async fn bind_wait(&mut self, store: &PortableStore, id: &str) -> Result<()> {
+        let key = store.wait_key(id)?;
+        let value = Value::Array(vec![
+            Value::Text("htlk.wait/0.1".into()),
+            Value::Text(id.into()),
+            Value::Text(self.manifest.stream.run.to_string()),
+        ]);
+        let object = store
+            .blobs
+            .put(cbor::encode(&value, &store.limits)?)
+            .await?;
+        let change = Change {
+            expected: None,
+            ownership: Ownership::Unowned,
+            object,
+        };
+        require(self.proposal.changes.insert(key, change).is_none())
     }
 
     async fn check_manifests(&mut self, store: &PortableStore, entry: &JournalEntry) -> Result<()> {
@@ -253,4 +275,26 @@ fn verify_output(value: &Value, port: &str, id: &str) -> Result<()> {
 
 pub(super) fn reference(store: &PortableStore, id: &str) -> Result<Key> {
     Key::new(Domain::Reference, &Value::Text(id.into()), &store.limits)
+}
+
+impl PortableStore {
+    fn wait_key(&self, id: &str) -> Result<Key> {
+        Key::new(
+            Domain::Binding,
+            &Value::Array(vec![Value::Text("wait".into()), Value::Text(id.into())]),
+            &self.limits,
+        )
+    }
+
+    pub(crate) async fn wait_run(&self, id: &str) -> Result<super::RunId> {
+        let key = self.wait_key(id)?;
+        let head = self.authority.head(key).await?.ok_or(StoreError::Missing)?;
+        let bytes = self.blobs.get(head.object, None).await?;
+        let value = cbor::decode(&bytes, &self.limits)?;
+        let [kind, wait, Value::Text(run)] = crate::storage::codec::fields(&value)? else {
+            return Err(StoreError::Corrupt);
+        };
+        require(kind == &Value::Text("htlk.wait/0.1".into()) && wait == &Value::Text(id.into()))?;
+        super::RunId::new(run.clone(), &self.limits).map_err(|_| StoreError::Corrupt)
+    }
 }

@@ -263,10 +263,10 @@ async fn start_scope(scope: Scope, max_value_bytes: u64) -> (Arc<Runtime>, HostC
 }
 
 tokio::task_local! {
-    static PARTITION: fn()->crate::storage::PortableStore;
+    pub(in crate::execution) static PARTITION: fn()->crate::storage::PortableStore;
 }
 
-fn partition() -> crate::storage::PortableStore {
+pub(in crate::execution) fn partition() -> crate::storage::PortableStore {
     crate::storage::PortableStore::ephemeral("test", Arc::new(Clock(1000)), Limits::default())
         .unwrap()
 }
@@ -610,6 +610,20 @@ fn host_reply_during_external_work_scans_invalidates_the_entire_progress_observa
             assert_completed_reply(runtime, context, lease, wait).await;
         }
     });
+}
+
+#[actix::test]
+async fn portable_wait_lookup_is_bound_to_the_accepted_reply_through_completion() {
+    let (runtime, actor, lease, wait) = PARTITION.scope(partition, waiting_run()).await;
+    assert_eq!(
+        runtime
+            .reconcile_reply(&actor, wait, Value::Bool(false), "reply")
+            .await
+            .unwrap(),
+        None
+    );
+    accept_reply(&runtime, &actor, &lease, wait).await;
+    assert_completed_reply(runtime, actor, lease, wait).await;
 }
 
 pub(in crate::execution) async fn assert_completed_reply(

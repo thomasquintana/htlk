@@ -181,6 +181,14 @@ impl SqliteStore {
     ) -> Result<(RunId, StoredRecord), StoreError> {
         self.check_text(id)?;
         let id = id.to_string();
+        if let Some(p) = self.partition()? {
+            if family != RecordFamily::Wait {
+                return Err(StoreError::Invalid);
+            }
+            let run = p.storage.wait_run(&id).await?;
+            let record = self.record(&run, &RecordKey { family, id }).await?;
+            return Ok((run, record));
+        }
         let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
