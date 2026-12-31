@@ -1144,6 +1144,7 @@ dependencies = [
  "regex-syntax",
  "reqwest",
  "rusqlite",
+ "rustix",
  "ryu-js",
  "semver",
  "sha2",

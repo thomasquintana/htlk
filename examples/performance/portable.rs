@@ -182,12 +182,8 @@ struct Counters {
     journal: AtomicU64,
 }
 
-impl BlobProvider for Meter {
-    fn durability(&self) -> Durability {
-        self.provider.durability()
-    }
-
-    fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+impl Meter {
+    fn put<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>, staged: bool) -> Transfer<'a, Creation> {
         Box::pin(async move {
             let c = &self.counters;
             let size = bytes.len() as u64;
@@ -197,7 +193,11 @@ impl BlobProvider for Meter {
             let checkpoint =
                 body.starts_with(b"htlk.chunk") || body.starts_with(b"htlk.checkpoint");
             let journal = body.starts_with(b"htlk.journal");
-            let created = self.provider.create(key, bytes).await?;
+            let created = if staged {
+                self.provider.prepare(key, bytes).await?
+            } else {
+                self.provider.create(key, bytes).await?
+            };
             if matches!(created, Creation::Created) {
                 c.growth.fetch_add(size, Relaxed);
                 c.objects.fetch_add(1, Relaxed);
@@ -210,6 +210,24 @@ impl BlobProvider for Meter {
             }
             Ok(created)
         })
+    }
+}
+
+impl BlobProvider for Meter {
+    fn durability(&self) -> Durability {
+        self.provider.durability()
+    }
+
+    fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        self.put(key, bytes, false)
+    }
+
+    fn prepare<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        self.put(key, bytes, true)
+    }
+
+    fn flush(&self) -> Transfer<'_, ()> {
+        self.provider.flush()
     }
 
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {

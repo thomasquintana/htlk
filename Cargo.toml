@@ -10,6 +10,7 @@ publish = ["crates-io"]
 repository = "https://github.com/thomasquintana/htlk"
 
 [workspace.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
 actix = "0.13.6"
 base64 = "0.23.1"
 cbor2 = { version = "=1.2.0", default-features = false }

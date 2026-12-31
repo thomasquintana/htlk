@@ -48,6 +48,9 @@ postgres-native-tls = { workspace = true, optional = true }
 native-tls = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix.workspace = true
+
 [features]
 default = ["sqlite"]
 s3 = ["dep:aws-sdk-s3"]

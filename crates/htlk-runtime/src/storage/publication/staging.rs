@@ -196,6 +196,7 @@ impl PortableStore {
                 .insert(inventory(proposal.request), binding)
                 .is_none(),
         )?;
+        self.blobs.provider.flush().await?;
         self.authority.confirm(proposal).await
     }
 }

@@ -9,6 +9,7 @@ struct Paused {
     backend: Arc<dyn BlobProvider>,
     started: Notify,
     finish: Notify,
+    reject_flush: std::sync::atomic::AtomicBool,
 }
 
 impl BlobProvider for Paused {
@@ -18,6 +19,13 @@ impl BlobProvider for Paused {
 
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
         self.backend.create(key, bytes)
+    }
+
+    fn flush(&self) -> Transfer<'_, ()> {
+        if self.reject_flush.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(BlobError::Unavailable) });
+        }
+        self.backend.flush()
     }
 
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
@@ -43,6 +51,42 @@ impl BlobProvider for Paused {
 }
 
 #[tokio::test]
+async fn failed_media_flush_never_advances_a_head_or_receipt() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let provider = Arc::new(Paused {
+        backend: Arc::new(MemoryBlobs::default()),
+        started: Notify::new(),
+        finish: Notify::new(),
+        reject_flush: true.into(),
+    });
+    let authority = ExecutionAuthority::ephemeral("flush", Arc::new(Fixed)).unwrap();
+    let blobs = Blobs::new(
+        "flush",
+        provider.clone(),
+        Limits::default().max_document_bytes,
+    )
+    .unwrap();
+    let store = PortableStore::bind(authority, blobs, Limits::default()).unwrap();
+    let id = hash_bytes(b"origin");
+    let register = || store.register(id, Some(b"origin".to_vec()), b"source".to_vec());
+    assert_eq!(register().await, Err(StoreError::Closed));
+    assert_eq!(store.authority.watermark().await.unwrap(), (0, 0));
+    assert_eq!(store.graph_bytes(id).await, Err(StoreError::Missing));
+    provider.reject_flush.store(false, SeqCst);
+    register().await.unwrap();
+    let view = start(&store).await;
+    let before = store.authority.watermark().await.unwrap();
+    provider.reject_flush.store(true, SeqCst);
+    assert!(matches!(
+        view.append(batch(decision(3, Null, true)), Default::default())
+            .await,
+        Err(StoreError::Closed)
+    ));
+    assert_eq!(store.authority.watermark().await.unwrap(), before);
+    assert_eq!(store.open(run(), 2).await.unwrap().manifest.through, 2);
+}
+
+#[tokio::test]
 async fn delayed_delete_excludes_only_reserved_addresses_and_survives_uncertainty() {
     let authority = ExecutionAuthority::ephemeral("gc", Arc::new(Fixed)).unwrap();
     race(
@@ -58,6 +102,7 @@ async fn race(a: ExecutionAuthority, b: ExecutionAuthority, backend: Arc<dyn Blo
         backend,
         started: Notify::new(),
         finish: Notify::new(),
+        reject_flush: false.into(),
     });
     let limits = Limits::default();
     let blobs = Blobs::new(a.namespace(), paused.clone(), limits.max_document_bytes).unwrap();

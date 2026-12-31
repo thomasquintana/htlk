@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Group Apple filesystem device-cache flushes at publication boundaries while
+  synchronizing each prepared immutable file and directory before acceptance.
+
 - Add opt-in post-trial checkpoint, cache and catalog lag measurements to
   portable execution benchmarks.
 

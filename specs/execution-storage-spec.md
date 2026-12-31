@@ -29,6 +29,12 @@ multipart and conditional write support are optional. Fallbacks obey the same
 byte and access limits; no listing is authoritative. Untrusted bytes cannot be
 served on the strength of a matching key alone.
 
+A provider may group media flushes for prepared immutable dependencies. Finish
+the durability barrier for all such writes, including reused bytes and inventory
+pages, before attempting the authority transaction. Failed or interrupted
+flushes grant no publication rights. Standalone writes remain individually
+durable.
+
 ## Manifests and indexes
 
 Use the [journal](execution-journal-spec.md) encoding profile and types:

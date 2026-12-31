@@ -78,7 +78,24 @@ fn directory(path: &Path) -> Result<(), BlobError> {
     Ok(())
 }
 
+// On Apple platforms sync_all requests a full device-cache flush. Issue
+// POSIX fsync on each file and directory first, then one full flush on the
+// same volume (hard-link publication cannot cross filesystem boundaries).
+#[cfg(target_vendor = "apple")]
+fn persist(file: &File) -> io::Result<()> {
+    rustix::fs::fsync(file).map_err(Into::into)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn persist(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
 fn sync(path: &Path) -> Result<(), BlobError> {
+    File::open(path).and_then(|f| persist(&f)).map_err(io_error)
+}
+
+fn flush_volume(path: &Path) -> Result<(), BlobError> {
     File::open(path)
         .and_then(|f| f.sync_all())
         .map_err(io_error)
@@ -95,7 +112,7 @@ fn writer(root: &Path) -> Result<File, BlobError> {
     let lock = File::open(root).map_err(io_error)?;
     lock.lock().map_err(io_error)?;
     unlink(&root.join(PENDING))?;
-    lock.sync_all().map_err(io_error)?;
+    persist(&lock).map_err(io_error)?;
     Ok(lock)
 }
 
@@ -156,7 +173,7 @@ fn publish(root: &Path, key: &BlobKey, bytes: &[u8]) -> Result<Creation, BlobErr
         .map_err(io_error)?;
     let result = file
         .write_all(bytes)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| persist(&file))
         .and_then(|()| fs::hard_link(&temp, &path));
     unlink(&temp)?;
     sync(root)?;
@@ -240,8 +257,41 @@ impl BlobProvider for FileBlobs {
         Durability::Durable
     }
 
+    #[cfg(target_vendor = "apple")]
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        Box::pin(self.blocking(key, move |root, key| {
+            let outcome = publish(root, key, &bytes)?;
+            flush_volume(root)?;
+            Ok(outcome)
+        }))
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        self.prepare(key, bytes)
+    }
+
+    fn prepare<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
         Box::pin(self.blocking(key, move |root, key| publish(root, key, &bytes)))
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn flush(&self) -> Transfer<'_, ()> {
+        let root = self.root.clone();
+        Box::pin(async move {
+            let permit = self
+                .workers
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| BlobError::Unavailable)?;
+            spawn_blocking(move || {
+                let _permit = permit;
+                flush_volume(&root)
+            })
+            .await
+            .map_err(|_| BlobError::Unavailable)?
+        })
     }
 
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
@@ -282,7 +332,7 @@ impl BlobProvider for FileBlobs {
                 other => other?,
             };
             unlink(&path)?;
-            sync(&parent)
+            flush_volume(&parent)
         }))
     }
 }

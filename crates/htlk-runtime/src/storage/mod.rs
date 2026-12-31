@@ -143,6 +143,20 @@ pub trait BlobProvider: Send + Sync {
     /// Atomically create or report a collision without modifying existing data.
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation>;
 
+    /// Create an immutable dependency of a pending publication. Providers
+    /// which group media flushes must still make complete bytes readable and
+    /// guarantee that [`Self::flush`] covers all earlier successful prepares,
+    /// including collisions and writes by other cooperating handles.
+    fn prepare<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        self.create(key, bytes)
+    }
+
+    /// Finish durability of prepared dependencies before authority publication.
+    /// The default applies to providers with individually durable creation.
+    fn flush(&self) -> Transfer<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Return exact object length or `Missing`.
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64>;
 
@@ -279,7 +293,13 @@ impl Blobs {
             stage.check(digest)?;
         }
         let size = bytes.len();
-        if self.provider.create(&self.key(digest), bytes).await? == Creation::Existing {
+        let key = self.key(digest);
+        let outcome = if self.stage.is_some() {
+            self.provider.prepare(&key, bytes).await?
+        } else {
+            self.provider.create(&key, bytes).await?
+        };
+        if outcome == Creation::Existing {
             self.get(digest, Some(size)).await?;
         }
         Ok(digest)
