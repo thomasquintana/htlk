@@ -58,6 +58,66 @@ use batch::batch_abort_contract;
 use expiry::initialization_and_expiry;
 use frozen::frozen_contract;
 
+struct Clock;
+
+impl crate::clock::CoordinatorClock for Clock {
+    fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+        Ok(11)
+    }
+}
+
+#[tokio::test]
+async fn portable_frozen_inspection_and_rejected_batch_contracts() {
+    let storage = crate::storage::PortableStore::ephemeral(
+        "inspection",
+        std::sync::Arc::new(Clock),
+        Limits::default(),
+    )
+    .unwrap();
+    let store = Store::portable(storage, Default::default(), Default::default()).unwrap();
+    frozen_contract(&store).await;
+    batch_abort_contract(&store).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn filesystem_pins_and_acknowledgements_survive_reopening() {
+    use crate::storage::{Blobs, FileBlobs, PortableStore, authority::ExecutionAuthority};
+    use std::sync::Arc;
+    let path = std::env::temp_dir().join(format!("htlk-history-{}", getrandom::u64().unwrap()));
+    std::fs::create_dir(&path).unwrap();
+    let control = path.join("control");
+    let objects = path.join("objects");
+    std::fs::create_dir(&objects).unwrap();
+    let bind = async |authority| {
+        let files = Arc::new(FileBlobs::open(&objects).await.unwrap());
+        let limits = Limits::default();
+        let blobs = Blobs::new("inspection", files, limits.max_document_bytes).unwrap();
+        let storage = PortableStore::new(authority, blobs, limits).unwrap();
+        Store::portable(storage, Default::default(), Default::default()).unwrap()
+    };
+    let authority = ExecutionAuthority::create_local(&control, "inspection", Arc::new(Clock))
+        .await
+        .unwrap();
+    let store = bind(authority).await;
+    frozen_contract(&store).await;
+    let pin = store.inspection_position().await.unwrap();
+    let history = store.inspection_changes(0, Some(&pin), 100).await.unwrap();
+    batch_abort_contract(&store).await;
+    store.close().await.unwrap();
+    let reopened = ExecutionAuthority::open_local(&control, "inspection", Arc::new(Clock))
+        .await
+        .unwrap();
+    let store = bind(reopened).await;
+    assert_eq!(
+        store.inspection_changes(0, Some(&pin), 100).await.unwrap(),
+        history
+    );
+    assert!(store.pending_outbox(100).await.unwrap().is_empty());
+    store.close().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_frozen_snapshots_paging_filters_and_independent_changes() {

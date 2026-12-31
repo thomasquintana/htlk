@@ -1,6 +1,6 @@
 use super::*;
 
-// Same observable contract on both drivers, including arbitrary UTF-8 identities.
+// Same observable contract on every driver, including arbitrary UTF-8 identities.
 pub(super) async fn frozen_contract(store: &Store) {
     let empty = store.inspection_position().await.unwrap();
     assert_eq!(empty.number(), 0);
@@ -27,8 +27,14 @@ pub(super) async fn frozen_contract(store: &Store) {
         1,
     );
     store.commit(&lease, initial.clone()).await.unwrap();
-    // These two one-byte checkpoints each have live and historical references.
-    assert_eq!(store.checkpoint_payload_bytes().await.unwrap(), (2, 4));
+    // SQL checkpoints individual record payloads. This low-level seed has
+    // no initialized executable and therefore no portable checkpoint.
+    let sizes = if store.partition().unwrap().is_some() {
+        (0, 0)
+    } else {
+        (2, 4)
+    };
+    assert_eq!(store.checkpoint_payload_bytes().await.unwrap(), sizes);
     let frozen = store
         .open_inspection_snapshot(&run.run_id, None)
         .await
@@ -72,10 +78,22 @@ async fn finish(
         2,
     );
     finish.next_status = Some(RunStatus::Succeeded);
-    finish.root = Some(RootReplacement {
+    let root = RootReplacement {
         fingerprint: Digest::from_bytes([2; 32]),
         root_scope: ScopeInstanceId::extended_root(&run.run_id, 1, &Limits::default()).unwrap(),
+    };
+    finish.writes.push(RecordWrite {
+        key: RecordKey {
+            family: RecordFamily::Scope,
+            id: root.root_scope.to_string(),
+        },
+        expected_revision: None,
+        final_record: true,
+        payload: Value::Map(
+            cbor::Map::try_from_entries([("deadline_ms".into(), Value::Integer(90))]).unwrap(),
+        ),
     });
+    finish.root = Some(root);
     store.commit(lease, finish).await.unwrap();
     let terminal = store
         .open_inspection_snapshot(&run.run_id, None)
