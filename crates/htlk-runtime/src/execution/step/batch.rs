@@ -14,10 +14,6 @@ impl Tick<'_> {
         scope: &ScopeState,
         first: usize,
     ) -> Result<Option<bool>, RuntimeError> {
-        processing::check_proposal()?;
-        if self.runtime.processing.is_some() || processing::deadline().is_some() {
-            return Ok(None);
-        }
         let Some(draft) = self.begin_draft().await? else {
             return Ok(None);
         };
@@ -40,6 +36,10 @@ impl Tick<'_> {
     }
 
     async fn begin_draft(&self) -> Result<Option<PureDraft>, RuntimeError> {
+        processing::check_proposal()?;
+        if self.runtime.processing.is_some() || processing::deadline().is_some() {
+            return Ok(None);
+        }
         let budget = self
             .runtime
             .options
@@ -106,13 +106,8 @@ impl Tick<'_> {
         let mut scope = original.clone();
         let start = Instant::now();
         for step in 0..self.pure_batch_steps.min(8) {
-            processing::check_proposal()?;
-            if step > 0 && start.elapsed() >= SLICE {
+            if !self.within_slice(&scope, step, start).await? {
                 break;
-            }
-            let now = decision_time(self.runtime).await?;
-            if due(&scope.record.payload, now)? {
-                return Err(StoreError::Deadline(FailureCode::Timeout).into());
             }
             // The unbatched reducer starts its scan again after each decision.
             // Later guards must observe an earlier sibling's proposed disposition.
@@ -126,6 +121,23 @@ impl Tick<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn within_slice(
+        &self,
+        scope: &ScopeState,
+        step: usize,
+        start: Instant,
+    ) -> Result<bool, RuntimeError> {
+        processing::check_proposal()?;
+        if step > 0 && start.elapsed() >= SLICE {
+            return Ok(false);
+        }
+        let now = decision_time(self.runtime).await?;
+        if due(&scope.record.payload, now)? {
+            return Err(StoreError::Deadline(FailureCode::Timeout).into());
+        }
+        Ok(true)
     }
 
     async fn draft_one(
