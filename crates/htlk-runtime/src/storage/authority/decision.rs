@@ -50,13 +50,13 @@ fn validate_heads(
 ) -> Result<BTreeMap<super::Key, Head>> {
     let mut heads = BTreeMap::new();
     for (key, change) in &proposal.changes {
-        check_expected(view, key, change)?;
+        let change = expected_change(view, key, *change)?;
         match change.ownership {
-            Ownership::Verify(lease) => verify(key.domain, change, lease, time_ms)?,
+            Ownership::Verify(lease) => verify(key.domain, &change, lease, time_ms)?,
             Ownership::Staged if key.domain == Domain::Object => continue,
             _ => {
-                validate_wake(change, proposal.observed_ms)?;
-                heads.insert(*key, next(change, time_ms)?);
+                validate_wake(&change, proposal.observed_ms)?;
+                heads.insert(*key, next(&change, time_ms)?);
             },
         }
     }
@@ -73,7 +73,15 @@ fn verify(domain: Domain, change: &Change, lease: Lease, time_ms: i64) -> Result
     held(&current, lease, time_ms)
 }
 
-fn check_expected(view: &View, key: &super::Key, change: &Change) -> Result<()> {
+fn expected_change(view: &View, key: &super::Key, mut change: Change) -> Result<Change> {
+    // A full serial comparison covers every slot in the bounded reservation
+    // page. Carry forward the exact locked predecessor without N round trips.
+    if let Ownership::Collect(serial) = change.ownership {
+        if key.domain != Domain::Object || serial != view.clock.serial {
+            return Err(StoreError::Conflict);
+        }
+        change.expected = view.heads.get(key).copied();
+    }
     if view.heads.get(key) != change.expected.as_ref() {
         return Err(StoreError::Conflict);
     }
@@ -82,12 +90,7 @@ fn check_expected(view: &View, key: &super::Key, change: &Change) -> Result<()> 
     {
         return Err(StoreError::Conflict);
     }
-    if let Ownership::Collect(serial) = change.ownership
-        && (key.domain != Domain::Object || serial != view.clock.serial)
-    {
-        return Err(StoreError::Conflict);
-    }
-    Ok(())
+    Ok(change)
 }
 
 fn validate_wake(change: &Change, observed: i64) -> Result<()> {

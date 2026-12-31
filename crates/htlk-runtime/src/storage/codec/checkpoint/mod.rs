@@ -151,6 +151,39 @@ impl<'a> Checkpoint<'a> {
         Ok(cbor::decode(&self.blobs.get(id, None).await?, self.limits)?)
     }
 
+    /// Trace only structural links, one verified chunk at a time. Artifact
+    /// grants are evaluated separately against current producer references.
+    pub(crate) async fn retain_chain(
+        &self,
+        root: Digest,
+        candidates: &mut std::collections::BTreeSet<Digest>,
+    ) -> Result<()> {
+        candidates.remove(&root);
+        let value = self.load(root).await?;
+        let [through, _, _, first, count] = self.stream.fields("htlk.checkpoint", &value)?;
+        let count = positive(count)?;
+        require(count <= self.max_pages)?;
+        let mut next = Some(digest(first)?);
+        for ordinal in (1..=count).rev() {
+            let id = next.ok_or(INVALID)?;
+            candidates.remove(&id);
+            next = self.previous_chunk(id, through, ordinal).await?;
+        }
+        require(next.is_none())
+    }
+
+    async fn previous_chunk(
+        &self,
+        id: Digest,
+        through: &Value,
+        ordinal: i64,
+    ) -> Result<Option<Digest>> {
+        let page = self.load(id).await?;
+        let [end, n, next, _] = self.stream.fields("htlk.chunk", &page)?;
+        require(end == through && positive(n)? == ordinal)?;
+        optional(next, digest)
+    }
+
     /// Restore a trusted committed root without dispatch or reading artifact data.
     ///
     /// # Errors

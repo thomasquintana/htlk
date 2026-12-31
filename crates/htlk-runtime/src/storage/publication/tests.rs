@@ -168,6 +168,53 @@ async fn check_inventory(store: &PortableStore, fresh: &RunView, receipt: Receip
 }
 
 #[tokio::test]
+async fn a_full_then_single_orphan_page_leaves_no_reservation_objects() {
+    let store = PortableStore::ephemeral("pages", Arc::new(Fixed), Limits::default()).unwrap();
+    for i in 0..1001_u32 {
+        store.blobs.put(i.to_be_bytes().to_vec()).await.unwrap();
+    }
+    let page = store.collect(None, 1000).await.unwrap();
+    assert_eq!((page.scanned, page.removed), (1000, 1000));
+    assert!(page.next.is_some());
+    let end = store.collect(page.next, 1000).await.unwrap();
+    assert_eq!((end.scanned, end.removed, end.next), (1, 1, None));
+    assert_eq!(store.collect(None, 1).await.unwrap().scanned, 0);
+    assert_eq!(store.authority.watermark().await.unwrap(), (4, 0));
+}
+
+#[tokio::test]
+async fn damaged_inventory_stops_collection_and_committed_nonrun_bytes_survive() {
+    let store = PortableStore::ephemeral("mark", Arc::new(Fixed), Limits::default()).unwrap();
+    let view = start(&store).await;
+    let graph = b"registered";
+    let response = b"protected response";
+    let labels = b"labels";
+    let witness = b"provenance";
+    store
+        .register(hash_bytes(graph), Some(graph.to_vec()), witness.to_vec())
+        .await
+        .unwrap();
+    store
+        .late_response(&run(), "attempt", response.to_vec(), labels.to_vec())
+        .await
+        .unwrap();
+    let orphan = store.blobs.put(b"abandoned".to_vec()).await.unwrap();
+    let event = store.authority.notification(2).await.unwrap().unwrap();
+    let root = event.heads[&staging::inventory(event.receipt.request)].object;
+    let bytes = store.blobs.get(root, None).await.unwrap();
+    store.blobs.remove(root).await.unwrap();
+    assert_eq!(store.collect(None, 128).await, Err(StoreError::Missing));
+    assert_eq!(store.pending_collection().await.unwrap(), None);
+    assert!(store.blobs.length(orphan).await.is_ok());
+    store.blobs.put(bytes).await.unwrap();
+    assert_eq!(store.collect(None, 128).await.unwrap().removed, 1);
+    for data in [&graph[..], response, labels, witness] {
+        assert_eq!(store.blobs.get(hash_bytes(data), None).await.unwrap(), data);
+    }
+    assert_eq!(store.open(run(), 2).await.unwrap().head, view.head);
+}
+
+#[tokio::test]
 async fn one_position_for_two_revisions_and_no_partial_visibility_on_rejection() {
     let store = PortableStore::ephemeral("ns", Arc::new(Fixed), Limits::default()).unwrap();
     let view = start(&store).await;

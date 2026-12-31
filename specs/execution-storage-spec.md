@@ -142,4 +142,7 @@ reachability scan before advancing the generation to reserve a sorted deletion
 page. This retires every older preparation, including any unresolved attempt
 which did not commit before the comparison. Never release on a timeout: after
 interruption, drain outstanding provider deletes before reconciling the exact
-reservation. Release advances the generation again.
+reservation. Release advances the generation again. The deletion page digest
+binds the reservation receipt. The corresponding notification holds the sorted
+addresses in reusable numbered control slots; it does not create new candidate
+objects. Only the active generation's notification grants exclusion.

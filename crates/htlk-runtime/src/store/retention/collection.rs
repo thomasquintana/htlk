@@ -11,6 +11,17 @@ impl SqliteStore {
         if page_size == 0 || page_size > self.config.max_page_size {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return p.storage.collect(after, page_size.min(1000)).await;
+        }
+        self.collect_sql(after, page_size).await
+    }
+
+    async fn collect_sql(
+        &self,
+        after: Option<Digest>,
+        page_size: usize,
+    ) -> Result<GarbageCollection, StoreError> {
         let limits = self.config.limits.clone();
         let after = after.map(|d| d.to_string());
         self.connection

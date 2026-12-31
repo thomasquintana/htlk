@@ -17,6 +17,7 @@ use htlk_executable::{
 use std::{collections::BTreeMap, time::Instant};
 
 mod checkpoint;
+mod collection;
 pub use checkpoint::CheckpointPolicy;
 mod handoff;
 mod inspection;

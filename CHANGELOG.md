@@ -8,6 +8,10 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Collect abandoned portable uploads, expired values and redundant checkpoints
+  under an exclusive deletion reservation. Preserve shared objects and support
+  explicit reconciliation after interrupted removal.
+
 - Fence staged portable writes against collection and publish bounded immutable
   dependency inventories together with run, registration and MCP evidence.
 

@@ -38,6 +38,78 @@ async fn publish_input(store: &Store, name: &str) -> (PreparedArtifact, RunLease
     (artifact, lease)
 }
 
+async fn collect_pages(store: &Store) {
+    assert_eq!(
+        store.collect_garbage(None, 0).await,
+        Err(StoreError::Invalid)
+    );
+    let mut after = None;
+    loop {
+        let page = store.collect_garbage(after, 13).await.unwrap();
+        assert!(page.scanned <= 13 && page.removed <= page.scanned);
+        if page.next.is_none() {
+            break;
+        }
+        assert!(page.next > after);
+        after = page.next;
+    }
+}
+
+#[tokio::test]
+async fn shared_addresses_survive_until_the_last_expiry_and_replay_survives_collection() {
+    let (store, time) = partition();
+    time.set(1);
+    let (one, producer) = publish_input(&store, "first").await;
+    let (two, other) = publish_input(&store, "second").await;
+    let storage = &store.partition().unwrap().unwrap().storage;
+    let blobs = storage.blobs();
+    let address = one.metadata().storage_reference();
+    assert_eq!(address, two.metadata().storage_reference());
+    assert_ne!(one.metadata().artifact_id(), two.metadata().artifact_id());
+    let orphan = blobs.put(b"unaccepted".to_vec()).await.unwrap();
+    finish(&store, &producer).await;
+    let expire = async |a: &PreparedArtifact| {
+        assert_eq!(
+            store
+                .expire_artifact(a.metadata(), "owner", 1, 0)
+                .await
+                .unwrap(),
+            Expired { at_ms: 1 }
+        );
+    };
+    expire(&one).await;
+    let old = store
+        .open_inspection_snapshot(producer.run_id(), None)
+        .await
+        .unwrap();
+    collect_pages(&store).await;
+    assert_eq!(
+        blobs.length(orphan).await,
+        Err(crate::storage::BlobError::Missing)
+    );
+    assert_eq!(blobs.get(address, None).await.unwrap(), two.bytes());
+    finish(&store, &other).await;
+    expire(&two).await;
+    let before = storage.authority().watermark().await.unwrap();
+    assert!(store.collect_garbage(None, 256).await.unwrap().removed >= 1);
+    assert_eq!(
+        blobs.length(address).await,
+        Err(crate::storage::BlobError::Missing)
+    );
+    assert_eq!(storage.authority().watermark().await.unwrap().1, before.1);
+    let recovered = storage.open(producer.run_id().clone(), 128).await.unwrap();
+    assert_eq!(recovered.state().header(), old.header());
+    assert_eq!(
+        store
+            .inspection_record(&old, &write(&one).key)
+            .await
+            .unwrap()
+            .payload,
+        write(&one).payload
+    );
+    expire(&one).await;
+}
+
 #[tokio::test]
 async fn expiry_honors_nested_consumers_and_retains_only_metadata_for_old_snapshots() {
     let (store, time) = partition();

@@ -19,7 +19,7 @@ pub enum RetentionDisposition {
 pub struct GarbageCollection {
     /// Candidate byte-storage addresses examined.
     pub scanned: usize,
-    /// Unreferenced byte rows removed.
+    /// Unreferenced objects removed.
     pub removed: usize,
     /// Exclusive cursor for the next page; None ends this pass.
     pub next: Option<Digest>,
@@ -53,10 +53,10 @@ impl Runtime {
             .await?)
     }
 
-    /// Removes only unreferenced byte rows in one bounded cursor page. Untombstoned
-    /// accepted metadata always protects shared bytes; staging-only orphans are
-    /// collected only while no run is active. Publication still checks staging in
-    /// its transaction, so a concurrent new admission can retry a lost upload.
+    /// Removes only unreferenced objects in one bounded cursor page. Live
+    /// producers and retained history protect shared bytes. Portable collection
+    /// retires older preparations before deletion; raced proposals must restage.
+    /// Continue from the returned cursor even on a shorter page.
     ///
     /// # Errors
     /// Returns authorization, invalid page/cursor or storage/integrity failure.

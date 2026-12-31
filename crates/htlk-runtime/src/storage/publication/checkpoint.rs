@@ -82,7 +82,9 @@ impl Prepared {
 impl RunView {
     /// Export the current committed boundary to the partition's immutable store.
     /// The returned CBOR root names a checkpoint and its dependencies. Export
-    /// neither moves the execution head nor grants permission to resume.
+    /// neither moves the execution head nor grants permission to resume. Exclude
+    /// collection while transferring a standalone export: only an attached
+    /// checkpoint has an authoritative retention pin.
     ///
     /// # Errors
     /// Stale view, missing registration, invalid dependencies or storage failure.

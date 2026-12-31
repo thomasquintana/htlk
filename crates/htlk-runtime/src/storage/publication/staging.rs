@@ -4,7 +4,7 @@
 use super::*;
 use crate::storage::{
     BlobError,
-    codec::{digest, fields, list, reference, text},
+    codec::{reference, text},
 };
 use htlk_executable::cbor;
 use std::{
@@ -151,18 +151,6 @@ impl PortableStore {
             pages: Mutex::default(),
         }));
         Ok(store)
-    }
-
-    pub(super) async fn reservation(&self, id: Digest) -> Result<BTreeSet<Digest>> {
-        let data = self.blobs.get(id, None).await?;
-        let value = cbor::decode(&data, &self.limits)?;
-        let [kind, namespace, items] = fields(&value)?;
-        require(
-            kind == &text("htlk.delete/0.1") && namespace == &text(self.authority.namespace()),
-        )?;
-        let items = list(items)?;
-        require((1..=1000).contains(&items.len()))?;
-        items.iter().map(digest).collect()
     }
 
     async fn inventory_root(&self, request: Request, ids: Vec<Digest>) -> Result<Digest> {

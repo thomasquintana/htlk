@@ -179,6 +179,43 @@ async fn suspended_runs_exclude_ordinary_wakes_and_transfer_exactly_one_fence() 
 }
 
 #[tokio::test]
+async fn collection_reclaims_only_superseded_recovery_pages_and_keeps_full_history() {
+    let storage = partition().with_checkpoint_policy(CheckpointPolicy {
+        interval: std::num::NonZeroU16::new(1),
+        ..Default::default()
+    });
+    let (rt, actor, lease, wait) = waiting(&storage).await;
+    let run = lease.run_id();
+    let old = storage.open(run.clone(), 1).await.unwrap();
+    let root = old.manifest().checkpoint.unwrap();
+    let bytes = storage.blobs().get(root, None).await.unwrap();
+    let Value::Array(row) = cbor::decode(&bytes, storage.limits()).unwrap() else {
+        panic!()
+    };
+    let chunk = crate::storage::codec::digest(&row[7]).unwrap();
+    rt.store.renew(&lease, 1000, 13000).await.unwrap();
+    let current = storage.open(run.clone(), 1).await.unwrap();
+    assert_ne!(current.manifest().checkpoint, Some(root));
+    let mut after = None;
+    loop {
+        let page = storage.collect(after, 128).await.unwrap();
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    for id in [root, chunk] {
+        assert_eq!(
+            storage.blobs().length(id).await,
+            Err(crate::storage::BlobError::Missing)
+        );
+    }
+    check_boundary(&storage, &current).await;
+    accept_reply(&rt, &actor, &lease, wait).await;
+    assert_completed_reply(rt, actor, lease, wait).await;
+}
+
+#[tokio::test]
 async fn automatic_barriers_bound_replay_on_interval_park_and_completion() {
     let storage = partition().with_checkpoint_policy(CheckpointPolicy {
         interval: std::num::NonZeroU16::new(3),
