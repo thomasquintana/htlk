@@ -7,6 +7,7 @@ use tokio::sync::Notify;
 
 struct Paused {
     backend: Arc<dyn BlobProvider>,
+    deletion: std::sync::OnceLock<Digest>,
     started: Notify,
     finish: Notify,
 }
@@ -34,6 +35,9 @@ impl BlobProvider for Paused {
 
     fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
         Box::pin(async move {
+            self.deletion
+                .set(key.digest())
+                .expect("unexpected second deletion");
             self.started.notify_one();
             self.finish.notified().await;
             self.backend.remove(key).await?;
@@ -56,6 +60,7 @@ async fn delayed_delete_excludes_only_reserved_addresses_and_survives_uncertaint
 async fn race(a: ExecutionAuthority, b: ExecutionAuthority, backend: Arc<dyn BlobProvider>) {
     let paused = Arc::new(Paused {
         backend,
+        deletion: Default::default(),
         started: Notify::new(),
         finish: Notify::new(),
     });
@@ -72,6 +77,7 @@ async fn race(a: ExecutionAuthority, b: ExecutionAuthority, backend: Arc<dyn Blo
     )
     .await
     .unwrap();
+    assert_eq!(paused.deletion.get(), Some(&id));
     let reservation = writer.pending_collection().await.unwrap().unwrap();
     let reuse = || writer.register(id, Some(data.to_vec()), b"evidence".to_vec());
     assert_eq!(reuse().await, Err(StoreError::Closed));
