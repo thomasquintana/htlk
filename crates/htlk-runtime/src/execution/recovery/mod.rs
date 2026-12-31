@@ -18,6 +18,7 @@ use crate::{
     records::{InputManifest, ManifestEntry},
     store::{RecordFamily, RunLease, StoreError, StoredRecord},
 };
+pub(super) use artifacts::VerifiedInputs;
 use artifacts::{collect, manifest};
 use htlk_analyzer::ScopeUse;
 use htlk_executable::{ExecutionLimits, JsonDocument, Operation, PortTable, cbor::Value};
@@ -109,10 +110,17 @@ pub(super) async fn validate(runtime: &Arc<Runtime>, lease: &RunLease) -> Result
     let Some((artifacts, now)) = evidence(runtime, lease).await? else {
         return Ok(());
     };
-    runtime
+    let verified = runtime
         .store
-        .recover_artifacts(lease, artifacts, now, super::processing::deadline())
+        .recover_artifacts(
+            lease,
+            artifacts,
+            now,
+            super::processing::deadline(),
+            artifacts::begin(),
+        )
         .await?;
+    artifacts::confirmed(verified);
     Ok(())
 }
 

@@ -192,6 +192,51 @@ fn schema(
     Ok(native.validate_schema_document(id, &document, meter.program_limits())?)
 }
 
+fn matches_json(value: &Value, meter: &mut EvaluationMeter<'_>) -> Result<bool, Error> {
+    use crate::execution::with_checks;
+    let limits = meter.program_limits();
+    if let Some(bytes) = with_checks(|cache| {
+        cache.json.iter().rev().find_map(|(old, bytes, bounds)| {
+            (bounds.max_depth == limits.max_depth
+                && bounds.max_document_bytes == limits.max_document_bytes
+                && old == value)
+                .then_some(*bytes)
+        })
+    })
+    .flatten()
+    {
+        inspect_collections(value, meter)?;
+        meter.charge(bytes as u64)?;
+        return Ok(true);
+    }
+    inspect_collections(value, meter)?;
+    let bytes = match JsonDocument::encoded_len(value, meter.program_limits()) {
+        Ok(bytes) => bytes,
+        Err(JsonError::UnsafeNumber | JsonError::UnsupportedValue) => return Ok(false),
+        Err(JsonError::Codec(e)) => return Err(e.into()),
+        Err(JsonError::LimitExceeded { .. }) => return Err(Error::Limit("JSON value")),
+        Err(_) => return Err(Error::OperandType),
+    };
+    meter.charge(bytes as u64)?;
+    if bytes <= 64 * 1024 {
+        with_checks(|cache| {
+            // Large state and small operands alternate during a guard.
+            // Keep the same total canonical-byte limit across all operands.
+            let mut used = cache.json.iter().map(|(_, n, _)| n).sum::<usize>();
+            while cache.json.len() >= 8 || used + bytes > 64 * 1024 {
+                let Some((_, evicted, _)) = cache.json.pop_front() else {
+                    break;
+                };
+                used -= evicted;
+            }
+            cache
+                .json
+                .push_back((value.clone(), bytes, meter.program_limits().clone()));
+        });
+    }
+    Ok(true)
+}
+
 pub(crate) fn json_value(
     value: &Value,
     meter: &mut EvaluationMeter<'_>,

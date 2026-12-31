@@ -61,6 +61,7 @@ impl ExecutionStore {
             .call(move |db| {
                 db.set_max_field_bytes(maximum);
                 db.busy_timeout(busy)?;
+                db.stable_execution_plans()?;
                 db.pragma_update(None, "foreign_keys", true)?;
                 db.pragma_update(None, "synchronous", "FULL")?;
                 let binding = identity(db, expected.as_deref())?;
@@ -72,6 +73,19 @@ impl ExecutionStore {
         let mut store = Store::from_connection(worker, config, options);
         store.binding = Some(binding);
         Ok(Self(store))
+    }
+
+    /// Verify that the existing execution file belongs to the selected registry
+    /// without creating a new file or changing the binding.
+    ///
+    /// # Errors
+    /// Returns a conflict when the management namespace differs.
+    pub fn verify_registry(&self, data: &DataStore) -> Result<(), StoreError> {
+        if self.0.binding.as_ref().map(|b| b.management.as_str()) == Some(data.namespace()) {
+            Ok(())
+        } else {
+            Err(StoreError::Conflict)
+        }
     }
 
     /// Stable runtime identifier, shared by every run in this database.
