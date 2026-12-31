@@ -346,13 +346,62 @@ uncertain. The peer observed one call in each case. Two portable coordinators
 recovered the same run for each duplicate start key. Inspection rejected
 unauthorized reads and the change feed retained its pinned prefix on reopen.
 
-These results support the shared chain improvement and database-free local
-execution. They do **not** establish local throughput parity or a general
-speedup. At the tested concurrency the local chain took about 46 times as
-long at p95 as SQLite. Shared serial throughput also fell by 23%. A deployment
-depending on the old service rates needs a capacity decision before cutover.
-Keep the old store and its compatible runtime available until workloads have
-been drained or explicitly transferred and independently verified.
+### Optimized comparison: `70eadca`
+
+**Keep SQL execution available.** The optimized shared path beat both the
+original and newly paired PostgreSQL results on throughput and p95 for all
+nine workloads. The local path missed both targets on all nine. Retirement
+requires both measures to pass. Keep the original store and its compatible
+runtime available for existing work.
+
+The rerun used the same host, backend settings, workloads and sample counts
+as `c661bd0`. To reproduce, use `--suite extended` with the explicit case
+lists, run counts, trials, backends and batch size above. All 60 trials used
+one clean release binary. Checks against the raw rows recomputed goodput and
+nearest-rank planned-to-observed p95, including admission and queueing. Each
+cell below is **runs/s / p95 ms**. The first three rows are medians of three
+trials per metric. The other rows are single four-arrival trials; p95 is the
+maximum in each short trial.
+
+| Workload | SQLite | Filesystem | PostgreSQL | S3 + PostgreSQL |
+| --- | ---: | ---: | ---: | ---: |
+| serial | 81.78 / 13.2 | 7.79 / 140.8 | 7.79 / 142.9 | 11.25 / 113.1 |
+| chain_8 | 118.93 / 100.9 | 4.99 / 2,405.2 | 3.73 / 552.2 | 10.08 / 226.1 |
+| artifact_16k | 261.15 / 45.9 | 8.70 / 1,379.5 | 8.11 / 264.4 | 17.36 / 133.4 |
+| guards_8 | 69.70 / 57.4 | 3.23 / 1,239.5 | 2.54 / 791.0 | 6.53 / 330.8 |
+| wide_8 | 71.86 / 55.7 | 2.29 / 1,744.4 | 1.86 / 1,082.4 | 4.64 / 444.7 |
+| loop_3 | 59.45 / 67.3 | 2.01 / 1,985.5 | 1.76 / 1,155.8 | 4.01 / 509.3 |
+| wait | 120.38 / 33.2 | 5.79 / 690.7 | 4.56 / 522.0 | 8.69 / 242.3 |
+| http_0ms | 85.20 / 46.9 | 3.83 / 1,043.2 | 3.58 / 1,117.6 | 7.89 / 507.2 |
+| mixed_reads | 173.30 / 23.1 | 8.88 / 450.6 | 7.36 / 543.5 | 16.42 / 243.6 |
+
+Independent uploads now overlap in groups of at most eight. Recent committed
+dependencies can skip a colliding create after verifying the stored bytes.
+Resident runs and inspection metadata are reused only at matching heads.
+The shared chain still had 38 decisions and 11 run publications. GETs fell
+from 314 to 159 per run. With combined authority writes, SQL calls averaged
+286 per run versus 1,345 on paired PostgreSQL. Shared serial trial p95s were
+113.1, 152.3 and 102.0 ms. The median clears the target, but individual
+trials still vary. An earlier optimization run (`7ae7665`) included a
+6,136 ms shared chain outlier and missed the shared serial p95 target.
+
+Local commits group waiting writers and reuse synchronized directories.
+The local chain nearly doubled throughput, but its p95 was still about 24
+times SQLite's. Serial execution has no other arrival to share the cost of
+its eight run publications. Each requires durable dependencies before the
+authority pointer change and a durable pointer before acknowledgment.
+
+To isolate those costs on this APFS volume, repeat the following sequence
+50 times with two preopened files in one directory. Time four consecutive
+4 KiB overwrites at offset zero, alternating files and changing the contents
+each time. After each write, call POSIX `fsync` on the file and `F_FULLFSYNC`
+on the directory. The four writes model just start and completion, excluding
+graph execution, object creation and rename. The minimum was 15.87 ms,
+median 16.00 ms and p95 18.03 ms. Even the minimum exceeded the paired
+13.2 ms serial p95. Substituting directory `fsync` gave 0.16 ms median but
+does not request the same device flush. SQLite used WAL `synchronous=FULL`
+without enabling Apple's separate `fullfsync` pragma. These timings describe
+the tested device and protocol, not a lower bound on other storage systems.
 
 ## Local baseline: `a3c751a`, 2026-11-19
 
