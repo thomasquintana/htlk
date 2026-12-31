@@ -30,6 +30,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   receipts, original reply attribution and outstanding work across restarts.
 - Release the exclusive local authority lock when its final handle drops,
   even if a child process temporarily inherited a file descriptor.
+- Retry split callback and run reads before charging or releasing work when
+  a concurrent reservation changes both histories.
 - Persist remote task creation claims, exact acceptances, status, errors and
   final results with independent retention and attribution checks.
 - Allow the runtime to use portable execution storage with verified executable origins.

@@ -22,7 +22,9 @@ async fn portable_intent_and_release_each_publish_one_owner_and_graph_commit() {
         authority.watermark().await.unwrap(),
         (serial + 1, position + 1)
     );
-    let saved = r.finish(id).await.unwrap();
+    let (left, right) = tokio::join!(r.finish(id), r.finish(id));
+    let saved = left.unwrap();
+    assert_eq!(right.unwrap().revision, saved.revision);
     assert!(!saved.outstanding);
     assert_eq!(r.finish(id).await.unwrap().revision, saved.revision);
     assert_eq!(

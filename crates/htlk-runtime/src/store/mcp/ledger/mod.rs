@@ -137,9 +137,27 @@ impl<'a> Ledger<'a> {
         owner: &'a McpOwner,
         observed: i64,
     ) -> Result<Self> {
-        let mut ledger = Self::read(p, owner).await?;
-        ledger.authorize(p, observed, false).await?;
-        Ok(ledger)
+        Self::authorized(p, owner, observed, false).await
+    }
+
+    async fn authorized(
+        p: &'a portable::Handle,
+        owner: &'a McpOwner,
+        observed: i64,
+        register: bool,
+    ) -> Result<Self> {
+        for _ in 0..16 {
+            let mut ledger = Self::read(p, owner).await?;
+            ledger.authorize(p, observed, register).await?;
+            // Pin both projections at the run read. Otherwise a concurrent
+            // coupled commit can pair a pending owner request with an already
+            // charged reservation, before the final CAS can detect the race.
+            if ledger.view.is_none() || p.storage.authority().head(key(owner)).await? == ledger.head
+            {
+                return Ok(ledger);
+            }
+        }
+        Err(StoreError::Conflict)
     }
 
     async fn authorize(

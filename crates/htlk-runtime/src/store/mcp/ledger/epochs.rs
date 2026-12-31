@@ -72,8 +72,7 @@ impl<'a> Ledger<'a> {
         server: Digest,
         now: i64,
     ) -> Result<McpStoredSession> {
-        let mut ledger = Self::read(p, owner).await?;
-        ledger.authorize(p, now, true).await?;
+        let mut ledger = Self::authorized(p, owner, now, true).await?;
         let epoch = ledger.allocate("htlk.epoch/0.1").await?;
         let id = ledger.session_id(server, epoch)?;
         let session = McpStoredSession {
