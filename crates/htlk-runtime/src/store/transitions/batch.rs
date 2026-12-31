@@ -86,13 +86,8 @@ impl PreparedBatch {
         let view = p.view(lease.run_id()).await?;
         let now = store.coordinator_time(self.observed).await?;
         let header = view.state().header();
-        check_authority(header, lease, now)?;
-        if header.sequence != self.sequence {
-            return Err(StoreError::Conflict);
-        }
-        if now >= self.deadline {
-            return Err(StoreError::Deadline(FailureCode::Timeout));
-        }
+        self.authorize(header, lease, now)?;
+        self.check_predecessors(view.state())?;
         let entries = self.entries(header, now, &store.config.limits)?;
         for blob in &self.blobs {
             store.stage_artifact(blob).await?;
@@ -102,6 +97,47 @@ impl PreparedBatch {
             processing: None,
         };
         p.append(view, entries, window).await
+    }
+
+    fn authorize(&self, header: &RunHeader, lease: &RunLease, now: i64) -> Result<(), StoreError> {
+        check_authority(header, lease, now)?;
+        if header.sequence != self.sequence || header.status.is_terminal() {
+            return Err(StoreError::Conflict);
+        }
+        if now >= self.deadline {
+            return Err(StoreError::Deadline(FailureCode::Timeout));
+        }
+        Ok(())
+    }
+
+    // Disagreements in a proposal are ordinary conflicts, not damaged history.
+    // Compare dependent writes against earlier private revisions in this batch.
+    fn check_predecessors(&self, state: &ReplayState) -> Result<(), StoreError> {
+        let mut commands = std::collections::BTreeMap::new();
+        let mut revisions = std::collections::BTreeMap::new();
+        for step in &self.steps {
+            let id = step.command_id();
+            let prior = commands
+                .insert(id, step.request_digest)
+                .or_else(|| state.command(id).map(|(d, _)| d));
+            if let Some(digest) = prior {
+                return Err(if digest == step.request_digest {
+                    StoreError::Conflict
+                } else {
+                    StoreError::IdempotencyConflict
+                });
+            }
+            for write in &step.transition.writes {
+                let old = revisions.get(&write.key).copied().or_else(|| {
+                    state
+                        .record(&write.key)
+                        .map(|r| (r.revision, r.final_record))
+                });
+                let revision = compare_revision(old, write)?;
+                revisions.insert(&write.key, (revision, write.final_record));
+            }
+        }
+        Ok(())
     }
 
     fn entries(
@@ -127,21 +163,9 @@ impl PreparedBatch {
         lease: &RunLease,
         limits: &Limits,
     ) -> Result<i64, StoreError> {
-        let Self {
-            sequence,
-            observed,
-            deadline,
-            ..
-        } = *self;
         let header = load_header(tx, lease.run_id())?;
-        let now = runs::observed_time(tx, observed)?;
-        check_authority(&header, lease, now)?;
-        if header.sequence != sequence || header.status.is_terminal() {
-            return Err(StoreError::Conflict);
-        }
-        if now >= deadline {
-            return Err(StoreError::Deadline(FailureCode::Timeout));
-        }
+        let now = runs::observed_time(tx, self.observed)?;
+        self.authorize(&header, lease, now)?;
         artifacts::stage_blobs(tx, &self.blobs)?;
         let end = self.append(tx, lease, limits, &header, now)?;
         publish(tx, lease, end, now, self.steps.len())?;

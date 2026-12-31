@@ -15,6 +15,8 @@ async fn byte_limited_discovery_resumes_without_repeating_active_work() {
     let ids: Vec<_> = names.iter().map(|n| seed(n).run_id).collect();
     let first = store.due_runs(7, 10, None, vec![]).await.unwrap();
     assert_eq!(first.runs, ids[..8]);
+    assert_eq!(store.running_runs(None, 8).await.unwrap(), ids[..8]);
+    assert_eq!(store.running_runs(None, 9).await, Err(StoreError::Invalid));
     let second = store.due_runs(7, 10, None, first.runs).await.unwrap();
     assert_eq!(second.runs, ids[8..]);
 }
@@ -193,4 +195,13 @@ async fn sequence_changes_invalidate_deadlines_and_pages_seek_exclusively() {
         store.find_record(Scope, "b").await.err(),
         Some(StoreError::Invalid)
     );
+    let usage = deadline(Usage, "run", 7, false);
+    store
+        .commit(&lease, transition("timeout", vec![usage], 7))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.deadlines(id, 7, Some(next)).await.unwrap().1,
+        Some(DeadlineTarget::Run)
+    ));
 }

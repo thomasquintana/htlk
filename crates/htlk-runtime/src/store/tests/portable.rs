@@ -15,7 +15,7 @@ impl crate::clock::CoordinatorClock for Clock {
     }
 }
 
-async fn partition(names: &[&str]) -> Store {
+pub(super) async fn partition(names: &[&str]) -> Store {
     with_limits(names, Limits::default()).await
 }
 

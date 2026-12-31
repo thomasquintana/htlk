@@ -86,6 +86,12 @@ impl portable::Handle {
             }
         })
         .await?;
+        let mut remaining = self.storage.limits().max_document_bytes;
+        for run in &page {
+            remaining = remaining
+                .checked_sub(run.as_str().len() + 1)
+                .ok_or(StoreError::Invalid)?;
+        }
         Ok(page.into_iter().collect())
     }
 

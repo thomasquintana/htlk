@@ -620,6 +620,10 @@ fn checked_revision(
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?;
+    compare_revision(old, write)
+}
+
+fn compare_revision(old: Option<(i64, bool)>, write: &RecordWrite) -> Result<i64, StoreError> {
     if old.is_some_and(|(_, final_record)| final_record) {
         return Err(StoreError::Terminal);
     }

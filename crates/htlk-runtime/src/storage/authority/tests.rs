@@ -199,12 +199,16 @@ async fn rejected_proposals_never_consume_serials_or_leave_receipts() {
     let receipt = authority.publish(initial).await.unwrap();
     assert_eq!((receipt.serial, receipt.position), (1, 1));
     reject_invalid_coordinates(&authority).await;
+    check_lease_rejections(&authority).await;
+}
+
+async fn check_lease_rejections(authority: &ExecutionAuthority) {
     let current = authority.head(run()).await.unwrap();
     let acquired = Ownership::Acquire {
         owner: id(8),
         until_ms: 8,
     };
-    reject_early_release(&authority, current).await;
+    reject_early_release(authority, current).await;
     authority
         .publish(publication(2, current, acquired))
         .await

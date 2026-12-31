@@ -272,6 +272,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_relative_starts_may_reuse_an_expired_host_binding() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        struct At(AtomicI64);
+        impl crate::clock::CoordinatorClock for At {
+            fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+                Ok(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let clock = Arc::new(At(10.into()));
+        let partition =
+            crate::storage::PortableStore::ephemeral("starts", clock.clone(), Limits::default())
+                .unwrap();
+        let open =
+            || Store::portable(partition.clone(), Default::default(), Default::default()).unwrap();
+        let absolute = |now: i64, end| AdmissionTime::Absolute {
+            clock: Arc::new(At(now.into())),
+            observed: 0,
+            not_after_ms: end,
+        };
+        let start = async |time| {
+            let (store, run, request) = prepare(open()).await;
+            store.initialize_run(run, request, time, 10).await
+        };
+        assert_eq!(
+            start(absolute(10, 10)).await,
+            Err(StoreError::Deadline(FailureCode::Timeout))
+        );
+        assert_eq!(partition.authority().watermark().await.unwrap().1, 0);
+        let id = start(absolute(10, 100)).await.unwrap();
+        assert_eq!(start(absolute(19, 19)).await.unwrap(), id);
+        assert_eq!(start(absolute(20, 100)).await, Err(StoreError::Expired));
+        assert_eq!(partition.authority().watermark().await.unwrap().1, 1);
+        clock.0.store(20, Ordering::SeqCst);
+        let replacement = start(AdmissionTime::Relative(20)).await.unwrap();
+        assert_ne!(replacement, id);
+        assert_eq!(partition.authority().watermark().await.unwrap().1, 2);
+    }
+
+    #[tokio::test]
     async fn concurrent_portable_starts_bind_one_run_with_one_visible_initial_boundary() {
         let partition = crate::storage::PortableStore::ephemeral(
             "ns",

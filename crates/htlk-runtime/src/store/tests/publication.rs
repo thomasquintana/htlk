@@ -15,6 +15,15 @@ async fn active() -> (SqliteStore, RunLease) {
     (store, lease)
 }
 
+async fn resident() -> (Store, RunLease) {
+    let store = portable::partition(&["publication"]).await;
+    let lease = store
+        .acquire(&seed("publication").run_id, "owner".into(), 0, 100)
+        .await
+        .unwrap();
+    (store, lease)
+}
+
 fn reply(actor: &str, answer: bool) -> RecordWrite {
     let mut record = write("cancel", None, true, 0);
     record.key.family = RecordFamily::Reply;
@@ -69,13 +78,32 @@ async fn terminal_journal_cannot_reassign_a_receipt_to_another_caller_method_or_
 #[actix::test]
 async fn terminal_receipts_publish_once_without_reopening_or_changing_the_outcome() {
     let (store, lease) = active().await;
+    terminal(&store, &lease).await;
+    assert_eq!(counts(&store).await, (1, 4, 4));
+    let (store, lease) = resident().await;
+    terminal(&store, &lease).await;
+    assert_eq!(
+        store
+            .partition()
+            .unwrap()
+            .unwrap()
+            .storage
+            .authority()
+            .watermark()
+            .await
+            .unwrap(),
+        (4, 4)
+    );
+}
+
+async fn terminal(store: &Store, lease: &RunLease) {
     let run = lease.run_id();
     let original = reply("host", false);
     let submit = |record, now| store.terminal_receipt(run, record, now);
     assert_eq!(submit(original.clone(), 1).await, Err(StoreError::Conflict));
     let mut finish = transition("finish", vec![], 5);
     finish.next_status = Some(RunStatus::Succeeded);
-    store.commit(&lease, finish).await.unwrap();
+    store.commit(lease, finish).await.unwrap();
     let before = store.run_header(run).await.unwrap();
     let mut bad = vec![original.clone(); 5];
     bad[0].key.family = RecordFamily::Wait;
@@ -93,7 +121,7 @@ async fn terminal_receipts_publish_once_without_reopening_or_changing_the_outcom
     );
     let after = store.run_header(run).await.unwrap();
     assert_eq!(after.status, RunStatus::Succeeded);
-    assert_eq!(after.last_time_ms, 5);
+    assert_eq!(after.last_time_ms, before.last_time_ms);
     assert_eq!(after.sequence, before.sequence + 1);
     assert_eq!(submit(original, 8).await.unwrap(), Value::Bool(false));
     for altered in [reply("other", false), reply("host", true)] {
@@ -107,7 +135,87 @@ async fn terminal_receipts_publish_once_without_reopening_or_changing_the_outcom
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event, JournalEvent::TerminalReceipt);
     assert_eq!(events[0].actor, "host");
-    assert_eq!(counts(&store).await, (1, 4, 4));
+}
+
+#[tokio::test]
+async fn portable_batch_checks_private_revisions_and_retains_each_logical_receipt() {
+    let (store, lease) = resident().await;
+    let run = lease.run_id();
+    let submit = |steps, sequence, deadline| {
+        store.commit_pure_batch(
+            &lease,
+            PureBatch {
+                steps,
+                sequence,
+                deadline,
+                observed: 7,
+                blobs: vec![],
+            },
+        )
+    };
+    let a = transition("a", vec![write("key", None, false, 1)], 1);
+    let next = |command, rev| transition(command, vec![write("key", rev, true, 2)], 2);
+    let b = next("b", Some(1));
+    assert_eq!(submit(steps(1), 1, 20).await, Err(StoreError::Conflict));
+    assert_eq!(
+        submit(steps(1), 2, 7).await,
+        Err(StoreError::Deadline(FailureCode::Timeout))
+    );
+    for (step, error) in [
+        (a.clone(), StoreError::Conflict),
+        (next("a", Some(1)), StoreError::IdempotencyConflict),
+        (next("b", None), StoreError::Conflict),
+    ] {
+        assert_eq!(submit(vec![a.clone(), step], 2, 20).await, Err(error));
+    }
+    assert_eq!(store.run_header(run).await.unwrap().sequence, 2);
+    assert_eq!(submit(vec![a.clone(), b.clone()], 2, 20).await.unwrap(), 4);
+    assert_eq!(store.journal(run, 2, 8).await.unwrap().len(), 2);
+    assert_eq!(store.journal_until(run, 2, 3, 8).await.unwrap().len(), 1);
+    assert!(store.journal(run, 4, 1).await.unwrap().is_empty());
+    assert_eq!(store.commit(&lease, a.clone()).await.unwrap().sequence, 3);
+    assert_eq!(store.commit(&lease, b).await.unwrap().sequence, 4);
+    assert_eq!(submit(vec![a], 4, 20).await, Err(StoreError::Conflict));
+    reject_after_batch(&store, &lease).await;
+}
+
+async fn reject_after_batch(store: &Store, lease: &RunLease) {
+    let next = |command, rev| transition(command, vec![write("key", rev, true, 2)], 2);
+    assert_eq!(
+        store.commit(lease, next("c", Some(2))).await,
+        Err(StoreError::Terminal)
+    );
+    assert_eq!(
+        store.commit(lease, next("a", None)).await,
+        Err(StoreError::IdempotencyConflict)
+    );
+    assert_eq!(
+        store
+            .commit(
+                lease,
+                transition("c", vec![write("new", Some(1), true, 1)], 1)
+            )
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .commit_execution(lease, steps(1).remove(0), Some(3), vec![], None)
+            .await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store
+            .partition()
+            .unwrap()
+            .unwrap()
+            .storage
+            .authority()
+            .watermark()
+            .await
+            .unwrap(),
+        (3, 3)
+    );
 }
 
 fn steps(count: usize) -> Vec<Transition> {
