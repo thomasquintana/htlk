@@ -1,4 +1,5 @@
 //! Durable host receipt and initial run publication transactions.
+mod portable;
 mod publication;
 use super::*;
 use crate::{identity::ArtifactId, records::ManifestEntry, run::PreparedRun};
@@ -65,6 +66,9 @@ impl RunIdBlock {
 impl SqliteStore {
     pub(crate) async fn coordinator_time(&self, observed: i64) -> Result<i64, StoreError> {
         timestamp(observed)?;
+        if let Some(p) = self.partition()? {
+            return Ok(observed.max(p.storage.authority().coordinates().await?.2));
+        }
         self.connection
             .read(move |db| observed_time(db, observed))
             .await
@@ -72,6 +76,15 @@ impl SqliteStore {
     }
 
     pub(crate) async fn reserve_run_id(&self) -> Result<RunId, StoreError> {
+        if self.partition()?.is_some() {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes).map_err(|_| StoreError::Closed)?;
+            return RunId::new(
+                format!("run:{}", &Digest::from_bytes(bytes).to_string()[7..]),
+                &self.config.limits,
+            )
+            .map_err(StoreError::invalid);
+        }
         let mut block = self.run_ids.lock().await;
         if block
             .as_ref()
@@ -99,6 +112,12 @@ impl SqliteStore {
         observed: i64,
     ) -> Result<Option<RunId>, StoreError> {
         request.check(&self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return p
+                .storage
+                .start_receipt(request, self.coordinator_time(observed).await?, false)
+                .await;
+        }
         let request = request.owned();
         let limits = self.config.limits.clone();
         self.connection
@@ -129,6 +148,9 @@ impl SqliteStore {
             limits,
             retention,
         };
+        if let Some(p) = self.partition()? {
+            return publication.portable(self, &p.storage, time).await;
+        }
         self.connection
             .call(move |db| publication.apply(db, time))
             .await
@@ -206,10 +228,14 @@ mod tests {
     use htlk_executable::PortTable;
 
     async fn setup() -> (SqliteStore, PreparedRun, HostRequest) {
-        let (admitted, bytes) = registration::tests::executable();
         let store = SqliteStore::in_memory(StoreConfig::default())
             .await
             .unwrap();
+        prepare(store).await
+    }
+
+    async fn prepare(store: Store) -> (Store, PreparedRun, HostRequest) {
+        let (admitted, bytes) = registration::tests::executable();
         store
             .store_graph(&admitted, &bytes, &Value::Null)
             .await
@@ -243,6 +269,60 @@ mod tests {
             limits: Limits::default(),
         };
         (store, prepared, request)
+    }
+
+    #[tokio::test]
+    async fn concurrent_portable_starts_bind_one_run_with_one_visible_initial_boundary() {
+        let partition = crate::storage::PortableStore::ephemeral(
+            "ns",
+            Arc::new(crate::clock::SystemClock),
+            Limits::default(),
+        )
+        .unwrap();
+        let open = || {
+            Store::portable(
+                partition.clone(),
+                StoreConfig::default(),
+                StoreOptions::default(),
+            )
+            .unwrap()
+        };
+        let (a, first, r) = prepare(open()).await;
+        let (b, second, _) = prepare(open()).await;
+        let first_id = first.run_id.clone();
+        let second_id = second.run_id.clone();
+        assert_ne!(first_id, second_id);
+        let now = a.coordinator_time(0).await.unwrap();
+        let (x, y) = tokio::join!(
+            a.initialize_run(first, r.owned(), AdmissionTime::Relative(now), 60000),
+            b.initialize_run(second, r.owned(), AdmissionTime::Relative(now), 60000)
+        );
+        let run = x.unwrap();
+        assert_eq!(y.unwrap(), run);
+        let other = if run == first_id {
+            second_id
+        } else {
+            first_id
+        };
+        assert!(matches!(
+            partition.open(other, 1).await,
+            Err(StoreError::Missing)
+        ));
+        let view = partition.open(run.clone(), 1).await.unwrap();
+        assert_eq!(view.manifest().through, 2);
+        assert_eq!(
+            view.state().start_receipt().unwrap().request_digest,
+            r.digest
+        );
+        assert_eq!(partition.authority().watermark().await.unwrap().1, 1);
+        assert_eq!(open().host_receipt(&r, now).await.unwrap(), Some(run));
+        let mut altered = r.owned();
+        altered.digest = Digest::from_bytes([9; 32]);
+        assert_eq!(
+            a.host_receipt(&altered, now).await,
+            Err(StoreError::IdempotencyConflict)
+        );
+        assert_eq!(b.host_receipt(&r, now + 60000).await.unwrap(), None);
     }
 
     #[test]

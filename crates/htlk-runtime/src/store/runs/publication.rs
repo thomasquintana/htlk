@@ -65,7 +65,7 @@ impl Publication {
         self.publish(tx, now, expires, body)
     }
 
-    fn expiry(&self, now: i64) -> Result<i64, StoreError> {
+    pub(super) fn expiry(&self, now: i64) -> Result<i64, StoreError> {
         let retention = self.retention;
         let expires = now.checked_add(retention).ok_or(StoreError::Invalid)?;
         if retention <= 0 {
@@ -124,16 +124,23 @@ impl Publication {
         now: i64,
         not_after_ms: Option<i64>,
     ) -> Result<Value, StoreError> {
-        let Self {
-            prepared,
-            request,
-            limits,
-            ..
-        } = self;
+        let mut transition = self.initial_transition(now, not_after_ms)?;
+        artifacts::stage_blobs(tx, &self.prepared.artifacts)?;
+        let body = transitions::transition_body(&mut transition, &self.limits)?;
+        self.checkpoints(tx, &transition)?;
+        self.references(tx)?;
+        Ok(body)
+    }
+
+    pub(super) fn initial_transition(
+        &self,
+        now: i64,
+        not_after_ms: Option<i64>,
+    ) -> Result<Transition, StoreError> {
+        let Self { prepared, request, .. } = self;
         let records = prepared.initial_records(now, not_after_ms)?;
-        artifacts::stage_blobs(tx, &prepared.artifacts)?;
         let failed = prepared.failure.is_some();
-        let mut transition = Transition {
+        Ok(Transition {
             context: TransitionContext {
                 command_id: request.key.clone(),
                 actor: request.principal.clone(),
@@ -148,11 +155,7 @@ impl Publication {
             },
             root: None,
             expected_fingerprint: Some(prepared.fingerprint),
-        };
-        let body = transitions::transition_body(&mut transition, limits)?;
-        self.checkpoints(tx, &transition)?;
-        self.references(tx)?;
-        Ok(body)
+        })
     }
 
     fn checkpoints(

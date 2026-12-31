@@ -228,7 +228,7 @@ pub(super) mod tests {
     async fn portable_registration_survives_a_fresh_handle_and_merges_independent_sources() {
         let partition = crate::storage::PortableStore::ephemeral(
             "ns",
-            std::sync::Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::clock::SystemClock),
             Limits::default(),
         )
         .unwrap();

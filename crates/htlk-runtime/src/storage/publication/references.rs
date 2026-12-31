@@ -251,6 +251,6 @@ fn verify_output(value: &Value, port: &str, id: &str) -> Result<()> {
     )
 }
 
-fn reference(store: &PortableStore, id: &str) -> Result<Key> {
+pub(super) fn reference(store: &PortableStore, id: &str) -> Result<Key> {
     Key::new(Domain::Reference, &Value::Text(id.into()), &store.limits)
 }

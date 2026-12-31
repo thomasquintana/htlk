@@ -206,17 +206,18 @@ async fn write(tx: &Transaction<'_>, ns: &str, commit: &Commit) -> Result<()> {
 }
 
 impl super::Feed for Shared {
-    fn watermark(&self) -> Result<(i64, i64)> {
+    fn watermark(&self) -> Result<(i64, i64, i64)> {
         let client = self.client.lock().map_err(|_| StoreError::Closed)?;
         let row = Handle::current()
             .block_on(client.query_one(
-                "SELECT serial,position FROM htlk_authority WHERE namespace=$1",
+                "SELECT serial,position,time_ms FROM htlk_authority WHERE namespace=$1",
                 &[&self.namespace],
             ))
             .map_err(database)?;
         Ok((
             row.try_get(0).map_err(database)?,
             row.try_get(1).map_err(database)?,
+            row.try_get(2).map_err(database)?,
         ))
     }
 

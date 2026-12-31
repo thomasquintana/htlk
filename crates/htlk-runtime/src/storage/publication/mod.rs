@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, time::Instant};
 
 mod references;
 mod registration;
+mod start;
 #[cfg(test)]
 mod tests;
 mod validation;
@@ -80,6 +81,10 @@ impl RunView {
 }
 
 impl PortableStore {
+    pub(crate) fn authority(&self) -> &ExecutionAuthority {
+        &self.authority
+    }
+
     pub(crate) fn limits(&self) -> &Limits {
         &self.limits
     }
@@ -197,6 +202,9 @@ impl PortableStore {
         };
         let data = segment.encode(&self.limits)?;
         let mut prepared = Prepared::new(self, &segment, hash_bytes(&data), base, window)?;
+        if prepared.expected.is_none() && prepared.state.start_receipt().is_some() {
+            prepared.bind_start(self).await?;
+        }
         self.blobs.put(data).await?;
         prepared.index(self, &segment).await?;
         let object = self
@@ -280,6 +288,13 @@ impl Prepared {
             .await?;
         for entry in &segment.batches[0].entries {
             root = self.index_entry(store, &index, root, entry).await?;
+        }
+        if self.expected.is_none() && self.state.start_receipt().is_some() {
+            let fp = self.manifest.fingerprint;
+            let origin = store.registered(fp).await?.envelope;
+            root = index
+                .insert(Some(root), IndexKey::Origin(fp), origin)
+                .await?;
         }
         self.manifest.index = root;
         Ok(())

@@ -20,6 +20,7 @@ htlk-analyzer = { version = "=0.3.0", path = "crates/htlk-analyzer" }
 htlk-executable = { version = "=0.3.0", path = "crates/htlk-executable" }
 htlk-runtime = { version = "=0.3.0", path = "crates/htlk-runtime", default-features = false }
 iri-string = "=0.7.14"
+getrandom = "=0.4.3"
 jsonschema = { version = "=0.62.0", default-features = false }
 regex = "=1.13.2"
 regex-automata = "=0.4.19"

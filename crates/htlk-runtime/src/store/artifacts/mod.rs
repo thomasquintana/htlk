@@ -25,6 +25,9 @@ impl SqliteStore {
             .map_err(artifact_error)?;
         let reference = artifact.metadata().storage_reference();
         let bytes = artifact.bytes().to_vec();
+        if let Some(p) = self.partition()? {
+            return Ok(p.storage.blobs().put(bytes).await?);
+        }
         self.connection
             .call(move |db| -> Result<Digest, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -41,6 +44,11 @@ impl SqliteStore {
         id: ArtifactId,
     ) -> Result<ArtifactMetadata, StoreError> {
         let limits = self.config.limits.clone();
+        if let Some(p) = self.partition()? {
+            let object = p.storage.artifact_reference(id).await?;
+            let bytes = p.storage.blobs().get(object, None).await?;
+            return decode_metadata(&bytes, id, &limits);
+        }
         self.connection
             .call(move |db| -> Result<ArtifactMetadata, StoreError> {
                 let mut statement = db.prepare(
@@ -84,6 +92,20 @@ impl SqliteStore {
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let limits = self.config.limits.clone();
+        if let Some(p) = self.partition()? {
+            let meta = self.artifact_metadata(id).await?;
+            if meta.storage_reference() != reference {
+                return Err(StoreError::Corrupt);
+            }
+            let blobs = p.storage.blobs();
+            let size = blobs.length(reference).await?;
+            if size > max_bytes {
+                return Ok(None);
+            }
+            let bytes = blobs.get(reference, Some(size)).await?;
+            p.storage.artifact_reference(id).await?;
+            return Ok(Some(bytes));
+        }
         self.connection
             .call(move |db| -> Result<Option<Vec<u8>>, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;

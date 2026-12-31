@@ -10,8 +10,8 @@ use htlk_executable::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-struct Registration {
-    envelope: Digest,
+pub(super) struct Registration {
+    pub envelope: Digest,
     sources: BTreeSet<Digest>,
 }
 
@@ -36,7 +36,7 @@ impl PortableStore {
         })
     }
 
-    async fn registered(&self, fp: Digest) -> Result<Registration> {
+    pub(super) async fn registered(&self, fp: Digest) -> Result<Registration> {
         let head = self
             .authority
             .head(self.registration_key(fp)?)

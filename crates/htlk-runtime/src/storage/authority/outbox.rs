@@ -13,7 +13,7 @@ pub struct Notification {
 }
 
 pub(super) trait Feed {
-    fn watermark(&self) -> Result<(i64, i64)>;
+    fn watermark(&self) -> Result<(i64, i64, i64)>;
 
     fn event(&self, serial: i64) -> Result<Option<Notification>>;
 
@@ -26,6 +26,11 @@ impl ExecutionAuthority {
     /// # Errors
     /// Returns storage errors if the partition is unavailable.
     pub async fn watermark(&self) -> Result<(i64, i64)> {
+        let (serial, position, _) = self.coordinates().await?;
+        Ok((serial, position))
+    }
+
+    pub(crate) async fn coordinates(&self) -> Result<(i64, i64, i64)> {
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || backend.watermark())
             .await
@@ -76,9 +81,9 @@ pub(super) fn advance(current: i64, expected: Option<i64>, through: i64) -> Resu
 }
 
 impl Feed for Mutex<View> {
-    fn watermark(&self) -> Result<(i64, i64)> {
+    fn watermark(&self) -> Result<(i64, i64, i64)> {
         let clock = self.lock().map_err(|_| StoreError::Closed)?.clock;
-        Ok((clock.serial, clock.position))
+        Ok((clock.serial, clock.position, clock.time_ms))
     }
 
     fn event(&self, serial: i64) -> Result<Option<Notification>> {

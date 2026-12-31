@@ -173,9 +173,9 @@ impl Local {
 }
 
 impl super::Feed for Local {
-    fn watermark(&self) -> Result<(i64, i64)> {
+    fn watermark(&self) -> Result<(i64, i64, i64)> {
         let clock = self.lock()?.as_ref().ok_or(StoreError::Closed)?.view.clock;
-        Ok((clock.serial, clock.position))
+        Ok((clock.serial, clock.position, clock.time_ms))
     }
 
     fn event(&self, serial: i64) -> Result<Option<Commit>> {
