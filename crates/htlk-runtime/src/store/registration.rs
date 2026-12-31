@@ -24,6 +24,15 @@ impl SqliteStore {
         if let Some(p) = self.partition()? {
             return p.storage.register(fingerprint, None, payload).await;
         }
+        self.sql_attach(fingerprint, id, payload).await
+    }
+
+    async fn sql_attach(
+        &self,
+        fingerprint: Digest,
+        id: Digest,
+        payload: Vec<u8>,
+    ) -> Result<(), StoreError> {
         self.connection
             .call(move |db| -> Result<(), StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -86,8 +95,18 @@ impl SqliteStore {
                 .register(fingerprint, Some(bytes.to_vec()), provenance)
                 .await;
         }
+        self.sql_register(fingerprint, graph_id, bytes.to_vec(), provenance)
+            .await
+    }
+
+    async fn sql_register(
+        &self,
+        fingerprint: Digest,
+        graph_id: String,
+        bytes: Vec<u8>,
+        provenance: Vec<u8>,
+    ) -> Result<(), StoreError> {
         let provenance_digest = htlk_executable::digest::hash_bytes(&provenance);
-        let bytes = bytes.to_vec();
         self.connection
             .call(move |db| -> Result<(), StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

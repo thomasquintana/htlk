@@ -25,15 +25,20 @@ impl PortableStore {
         let data = cbor::decode(&bytes, &self.limits)?;
         let [kind, logical, origin, items] = fields(&data)?;
         require(kind == &text("htlk.registration/0.1") && digest(logical)? == fp)?;
+        let sources = Self::sources(items)?;
+        Ok(Registration {
+            envelope: digest(origin)?,
+            sources,
+        })
+    }
+
+    fn sources(items: &Value) -> Result<BTreeSet<Digest>> {
         let sources = list(items)?
             .iter()
             .map(digest)
             .collect::<Result<Vec<_>>>()?;
         require(!sources.is_empty() && sources.windows(2).all(|w| w[0] < w[1]))?;
-        Ok(Registration {
-            envelope: digest(origin)?,
-            sources: sources.into_iter().collect(),
-        })
+        Ok(sources.into_iter().collect())
     }
 
     pub(super) async fn registered(&self, fp: Digest) -> Result<Registration> {
@@ -63,30 +68,40 @@ impl PortableStore {
         };
         let evidence = self.blobs.put(source).await?;
         for _ in 0..16 {
-            let expected = self.authority.head(key).await?;
-            let mut graph = match expected {
-                Some(h) => self.registration(fp, h.object).await?,
-                None => Registration {
-                    envelope: envelope.ok_or(StoreError::Missing)?,
-                    sources: BTreeSet::new(),
-                },
-            };
-            require(envelope.is_none_or(|id| id == graph.envelope))?;
-            if !graph.sources.insert(evidence) {
-                return Ok(());
-            }
-            let object = self.save_registration(fp, graph).await?;
-            let change = Change {
-                expected,
-                object,
-                ownership: Ownership::Unowned,
-            };
-            match self.update(key, change).await {
+            match self.merge_registration(key, fp, envelope, evidence).await {
                 Err(StoreError::Conflict) => continue,
                 result => return result,
             }
         }
         Err(StoreError::Conflict)
+    }
+
+    async fn merge_registration(
+        &self,
+        key: Key,
+        fp: Digest,
+        envelope: Option<Digest>,
+        evidence: Digest,
+    ) -> Result<()> {
+        let expected = self.authority.head(key).await?;
+        let mut graph = match expected {
+            Some(h) => self.registration(fp, h.object).await?,
+            None => Registration {
+                envelope: envelope.ok_or(StoreError::Missing)?,
+                sources: BTreeSet::new(),
+            },
+        };
+        require(envelope.is_none_or(|id| id == graph.envelope))?;
+        if !graph.sources.insert(evidence) {
+            return Ok(());
+        }
+        let object = self.save_registration(fp, graph).await?;
+        let change = Change {
+            expected,
+            object,
+            ownership: Ownership::Unowned,
+        };
+        self.update(key, change).await
     }
 
     async fn save_registration(&self, fp: Digest, graph: Registration) -> Result<Digest> {

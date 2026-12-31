@@ -89,25 +89,29 @@ fn next(change: &Change, now: i64) -> Result<Head> {
     match change.ownership {
         Ownership::Unowned if head.owner.is_none() => {},
         Ownership::TerminalEvidence if change.expected.is_some() => {},
-        Ownership::Wake { owner, until_ms }
-            if head.owner.is_none() && head.eligible_ms > 0 && until_ms > now =>
-        {
-            head.fence = increment(head.fence)?;
-            head.owner = Some(owner);
-            head.eligible_ms = until_ms;
-        },
-        Ownership::Acquire { owner, until_ms } if now >= head.eligible_ms && until_ms > now => {
-            head.fence = increment(head.fence)?;
-            head.owner = Some(owner);
-            head.eligible_ms = until_ms;
+        Ownership::Acquire { owner, until_ms } if now >= head.eligible_ms => {
+            acquire(&mut head, owner, until_ms, now)?
         },
         ownership => update_lease(&mut head, ownership, now)?,
     }
     Ok(head)
 }
 
+fn acquire(head: &mut Head, owner: super::Digest, until: i64, now: i64) -> Result<()> {
+    if until <= now {
+        return Err(StoreError::Fenced);
+    }
+    head.fence = increment(head.fence)?;
+    head.owner = Some(owner);
+    head.eligible_ms = until;
+    Ok(())
+}
+
 fn update_lease(head: &mut Head, ownership: Ownership, now: i64) -> Result<()> {
     match ownership {
+        Ownership::Wake { owner, until_ms } if head.owner.is_none() && head.eligible_ms > 0 => {
+            acquire(head, owner, until_ms, now)?
+        },
         Ownership::Held(lease) => held(head, lease, now)?,
         Ownership::Park(lease, wake) => {
             held(head, lease, now)?;

@@ -42,12 +42,11 @@ impl SqliteStore {
         run: &RunId,
         ids: Vec<String>,
     ) -> Result<Option<Vec<StoredRecord>>, StoreError> {
-        if ids.len() < 2
-            || ids.len()
-                > self
-                    .config
-                    .max_page_size
-                    .min(self.options.checkpoint_group_size)
+        if !(2..=self
+            .config
+            .max_page_size
+            .min(self.options.checkpoint_group_size))
+            .contains(&ids.len())
         {
             return Err(StoreError::Invalid);
         }
@@ -107,7 +106,10 @@ impl SqliteStore {
                     protection(&r.payload, labels, &self.config.limits)
                 });
         }
-        let run = run.clone();
+        self.sql_protection(run.clone()).await
+    }
+
+    async fn sql_protection(&self, run: RunId) -> Result<SecurityLabels, StoreError> {
         let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -156,8 +158,16 @@ impl SqliteStore {
                 })
                 .collect();
         }
-        let fields = fields.to_vec();
-        let run = run.clone();
+        self.sql_projection(run.clone(), family, fields.to_vec())
+            .await
+    }
+
+    async fn sql_projection(
+        &self,
+        run: RunId,
+        family: RecordFamily,
+        fields: Vec<&'static str>,
+    ) -> Result<Vec<StoredRecord>, StoreError> {
         let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -209,7 +219,7 @@ impl SqliteStore {
         after: Option<&RunId>,
         page_size: usize,
     ) -> Result<Vec<RunId>, StoreError> {
-        if page_size == 0 || page_size > self.config.max_page_size {
+        if !(1..=self.config.max_page_size).contains(&page_size) {
             return Err(StoreError::Invalid);
         }
         if let Some(p) = self.partition()? {

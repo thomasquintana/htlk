@@ -52,7 +52,18 @@ impl SqliteStore {
                 .portable_artifacts(p, lease, referenced, observed, slots)
                 .await;
         }
-        let lease = lease.clone();
+        self.sql_artifacts(lease.clone(), referenced, observed, slots, limits)
+            .await
+    }
+
+    async fn sql_artifacts(
+        &self,
+        lease: RunLease,
+        referenced: Vec<ArtifactId>,
+        observed: i64,
+        slots: Slots,
+        limits: Limits,
+    ) -> Result<(), StoreError> {
         let check = move |db: &mut rusqlite::Connection| -> Result<(), StoreError> {
             let tx = match slots {
                 Slots::Verify => db.transaction()?,
@@ -85,9 +96,23 @@ impl SqliteStore {
         if header.status.is_terminal() {
             return Err(StoreError::Terminal);
         }
+        self.verify_inventory(p, view.state(), referenced, slots)
+            .await?;
+        if p.storage.current(lease.run_id()).await? != view.head() {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn verify_inventory(
+        &self,
+        p: &portable::Handle,
+        state: &ReplayState,
+        referenced: Vec<ArtifactId>,
+        slots: Slots,
+    ) -> Result<(), StoreError> {
         let mut ids = std::collections::BTreeSet::from_iter(referenced);
-        for record in view
-            .state()
+        for record in state
             .records()
             .filter(|r| r.key.family == RecordFamily::Artifact)
         {
@@ -99,10 +124,7 @@ impl SqliteStore {
         };
         for id in ids {
             transitions::check_processing(deadline)?;
-            self.verify_portable(p, view.state(), id).await?;
-        }
-        if p.storage.current(lease.run_id()).await? != view.head() {
-            return Err(StoreError::Conflict);
+            self.verify_portable(p, state, id).await?;
         }
         transitions::check_processing(deadline)
     }
@@ -117,15 +139,13 @@ impl SqliteStore {
         if let Some(r) = state.record(&RecordKey {
             family: RecordFamily::Artifact,
             id: id.to_string(),
-        }) {
-            if !r.final_record
-                || metadata
-                    .to_value(&self.config.limits)
-                    .map_err(StoreError::corrupt)?
-                    != r.payload
-            {
-                return Err(StoreError::Corrupt);
-            }
+        }) && (!r.final_record
+            || metadata
+                .to_value(&self.config.limits)
+                .map_err(StoreError::corrupt)?
+                != r.payload)
+        {
+            return Err(StoreError::Corrupt);
         }
         let bytes = self
             .artifact_bytes(id, metadata.storage_reference())

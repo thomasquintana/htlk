@@ -55,6 +55,18 @@ impl SqliteStore {
             let now = self.coordinator_time(observed).await?;
             return p.park(lease, now, sequence, wake_at, command_handoff).await;
         }
+        self.sql_park(lease, observed, sequence, wake_at, command_handoff)
+            .await
+    }
+
+    async fn sql_park(
+        &self,
+        lease: &RunLease,
+        observed: i64,
+        sequence: i64,
+        wake_at: i64,
+        command_handoff: bool,
+    ) -> Result<Option<i64>, StoreError> {
         let limits = self.config.limits.clone();
         let lease = lease.clone();
         self.connection
@@ -125,6 +137,16 @@ impl SqliteStore {
             let now = self.coordinator_time(observed).await?;
             return p.due(now, limit as usize, selected, active).await;
         }
+        self.sql_due(observed, limit, selected, active).await
+    }
+
+    async fn sql_due(
+        &self,
+        observed: i64,
+        limit: i64,
+        selected: Option<Vec<RunId>>,
+        active: Vec<RunId>,
+    ) -> Result<DueRuns, StoreError> {
         let limits = self.config.limits.clone();
         self.connection
             .read(move |db| {
@@ -165,7 +187,16 @@ impl SqliteStore {
             };
             return Ok(SchedulingPage { header, now, scopes });
         }
-        let run = run.clone();
+        self.sql_schedule(run.clone(), observed, cached_sequence)
+            .await
+    }
+
+    async fn sql_schedule(
+        &self,
+        run: RunId,
+        observed: i64,
+        cached_sequence: Option<i64>,
+    ) -> Result<SchedulingPage, StoreError> {
         let config = self.config.clone();
         self.connection
             .read(move |db| {

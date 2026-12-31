@@ -30,7 +30,11 @@ impl PortableStore {
     async fn binding(&self, key: Key, object: Digest) -> Result<(RunId, Digest, i64)> {
         let bytes = self.blobs.get(object, None).await?;
         let data = cbor::decode(&bytes, &self.limits)?;
-        let [kind, identity, run, request, expires] = fields(&data)?;
+        self.decode_binding(key, &data)
+    }
+
+    fn decode_binding(&self, key: Key, data: &Value) -> Result<(RunId, Digest, i64)> {
+        let [kind, identity, run, request, expires] = fields(data)?;
         require(kind == &text("htlk.start/0.1") && digest(identity)? == key.id)?;
         Ok((
             RunId::new(string(run)?.into(), &self.limits).map_err(|_| StoreError::Corrupt)?,

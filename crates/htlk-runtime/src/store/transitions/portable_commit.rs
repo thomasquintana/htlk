@@ -29,8 +29,9 @@ impl PreparedTransition {
             deadline_ms: self.mount_deadline()?,
             processing,
         };
-        let sequence = p.append(view, vec![entry], window).await?;
-        Ok(CommitReceipt { sequence })
+        p.append(view, vec![entry], window)
+            .await
+            .map(|sequence| CommitReceipt { sequence })
     }
 
     fn mount_deadline(&self) -> Result<Option<i64>, StoreError> {

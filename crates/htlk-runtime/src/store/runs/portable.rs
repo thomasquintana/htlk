@@ -69,6 +69,14 @@ impl Publication {
                 artifact.metadata_at(now).map_err(StoreError::invalid)?,
             );
         }
+        self.verify_inputs(store, staged).await
+    }
+
+    async fn verify_inputs(
+        &self,
+        store: &Store,
+        mut staged: std::collections::BTreeMap<ArtifactId, crate::artifact::ArtifactMetadata>,
+    ) -> Result<(), StoreError> {
         for (_, entry) in self.prepared.inputs.entries() {
             if let ManifestEntry::Value {
                 artifact_id,

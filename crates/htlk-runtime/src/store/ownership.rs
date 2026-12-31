@@ -88,8 +88,16 @@ impl Store {
                 .renew(lease, self.coordinator_time(now_ms).await?, renewal)
                 .await;
         }
+        self.sql_renew(lease.clone(), now_ms, renewal).await
+    }
+
+    async fn sql_renew(
+        &self,
+        lease: RunLease,
+        now_ms: i64,
+        renewal: Renewal,
+    ) -> Result<(), StoreError> {
         let limits = self.config.limits.clone();
-        let lease = lease.clone();
         self.connection.write_run(lease.run_id().to_string(), move |db| -> Result<(), StoreError> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let header = load_header(&tx, &lease.run_id)?;

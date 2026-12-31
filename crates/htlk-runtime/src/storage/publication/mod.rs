@@ -337,9 +337,7 @@ impl Prepared {
         for entry in &segment.batches[0].entries {
             root = self.index_entry(store, &index, root, entry).await?;
         }
-        if self.state.start_receipt().is_some()
-            && (self.expected.is_none() || validation::replaces_root(&segment.batches[0])?)
-        {
+        if self.needs_origin(segment)? {
             let fp = self.manifest.fingerprint;
             let origin = store.registered(fp).await?.envelope;
             root = index
@@ -348,6 +346,11 @@ impl Prepared {
         }
         self.manifest.index = root;
         Ok(())
+    }
+
+    fn needs_origin(&self, segment: &Segment) -> Result<bool> {
+        Ok(self.state.start_receipt().is_some()
+            && (self.expected.is_none() || validation::replaces_root(&segment.batches[0])?))
     }
 
     async fn accept(mut self, store: &PortableStore, object: Digest) -> Result<(RunView, Receipt)> {

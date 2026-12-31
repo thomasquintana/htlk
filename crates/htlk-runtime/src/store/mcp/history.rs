@@ -26,6 +26,10 @@ impl SqliteStore {
         if let Some(p) = self.partition()? {
             return p.check_non_mcp(run_id).await;
         }
+        self.sql_validate_interactions(run_id).await
+    }
+
+    async fn sql_validate_interactions(&self, run_id: &RunId) -> Result<(), StoreError> {
         let (run_id, limits, page_size) = (
             run_id.clone(),
             self.config.limits.clone(),

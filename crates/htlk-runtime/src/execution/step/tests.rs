@@ -79,7 +79,10 @@ async fn portable_discovery_distinguishes_timed_work_from_explicit_host_wakeup()
     let (runtime, actor, lease, wait) = PARTITION.scope(partition, waiting_run()).await;
     let run = lease.run_id();
     let store = &runtime.store;
-    assert_eq!(store.running_runs(None, 1).await.unwrap(), [run.clone()]);
+    assert_eq!(
+        store.running_runs(None, 1).await.unwrap(),
+        std::slice::from_ref(run)
+    );
     let sequence = store.run_header(run).await.unwrap().sequence;
     store
         .park_run(&lease, 1000, sequence, 1200, false)

@@ -49,6 +49,14 @@ impl SqliteStore {
             let bytes = p.storage.blobs().get(object, None).await?;
             return decode_metadata(&bytes, id, &limits);
         }
+        self.sql_metadata(id, limits).await
+    }
+
+    async fn sql_metadata(
+        &self,
+        id: ArtifactId,
+        limits: Limits,
+    ) -> Result<ArtifactMetadata, StoreError> {
         self.connection
             .call(move |db| -> Result<ArtifactMetadata, StoreError> {
                 let mut statement = db.prepare(
@@ -106,6 +114,16 @@ impl SqliteStore {
             p.storage.artifact_reference(id).await?;
             return Ok(Some(bytes));
         }
+        self.sql_bytes(id, reference, max_bytes, limits).await
+    }
+
+    async fn sql_bytes(
+        &self,
+        id: ArtifactId,
+        reference: Digest,
+        max_bytes: usize,
+        limits: Limits,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
         self.connection
             .call(move |db| -> Result<Option<Vec<u8>>, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;

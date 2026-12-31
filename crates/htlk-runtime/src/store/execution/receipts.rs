@@ -24,7 +24,17 @@ impl SqliteStore {
         if let Some(p) = self.partition()? {
             return reply.portable(p, run, observed).await;
         }
-        let run = run.clone();
+        self.sql_terminal(run.clone(), reply, observed, limits)
+            .await
+    }
+
+    async fn sql_terminal(
+        &self,
+        run: RunId,
+        reply: Reply,
+        observed: i64,
+        limits: Limits,
+    ) -> Result<Value, StoreError> {
         self.connection
             .call(move |db| -> Result<_, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

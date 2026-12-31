@@ -23,9 +23,6 @@ impl Prepared {
     ) -> Result<Digest> {
         for write in validation::writes(entry)? {
             let (key, revision, payload) = validation::record(write)?;
-            if revision == 1 && key.family == RecordFamily::Wait {
-                self.bind_wait(store, &key.id).await?;
-            }
             root = index
                 .insert(
                     Some(root),
@@ -33,7 +30,7 @@ impl Prepared {
                     self.manifest.segment,
                 )
                 .await?;
-            if let Some(object) = self.reference_write(store, &key, payload).await? {
+            if let Some(object) = self.reference_write(store, &key, revision, payload).await? {
                 root = index
                     .insert(Some(root), IndexKey::Artifact(&key.id), object)
                     .await?;
@@ -126,9 +123,11 @@ impl Prepared {
         &mut self,
         store: &PortableStore,
         key: &RecordKey,
+        revision: i64,
         payload: &Value,
     ) -> Result<Option<Digest>> {
         match key.family {
+            RecordFamily::Wait if revision == 1 => self.bind_wait(store, &key.id).await?,
             RecordFamily::Artifact => return self.artifact(store, key, payload).await.map(Some),
             RecordFamily::Tombstone => self.protect(store, &key.id, true).await?,
             _ => {},

@@ -220,9 +220,8 @@ impl Connection {
                                         .fetch_add(sample.statements, Ordering::Relaxed);
                                 }
                                 let rows = db.affected_rows().saturating_sub(before);
-                                if outcome.is_ok() && rows > 0 {
-                                    writes.operations.fetch_add(1, Ordering::Relaxed);
-                                    writes.rows.fetch_add(rows, Ordering::Relaxed);
+                                if outcome.is_ok() {
+                                    writes.record(rows);
                                 }
                                 outcome.map_err(Error::Error)
                             },
@@ -246,5 +245,14 @@ impl Connection {
         }
         // Another cloned handle may already have closed the connection.
         result.await.unwrap_or(Ok(())).map_err(Error::Error)
+    }
+}
+
+impl WriteMetrics {
+    fn record(&self, rows: u64) {
+        if rows > 0 {
+            self.operations.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(rows, Ordering::Relaxed);
+        }
     }
 }

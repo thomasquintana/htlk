@@ -287,7 +287,11 @@ impl SqliteStore {
                 .cloned()
                 .ok_or(StoreError::Missing);
         }
-        let (run, key, limits) = (run.clone(), key.clone(), self.config.limits.clone());
+        self.sql_record(run.clone(), key.clone()).await
+    }
+
+    async fn sql_record(&self, run: RunId, key: RecordKey) -> Result<StoredRecord, StoreError> {
+        let limits = self.config.limits.clone();
         self.connection.read(move |db|->Result<StoredRecord,StoreError>{
             let (revision, final_record, payload) = db.query_row("SELECT revision,final,payload FROM records WHERE run_id=?1 AND family=?2 AND record_id=?3", params![run.as_str(),key.family.as_str(),key.id], |row| {
                 let payload = row.get_ref(2)?.as_blob().map_err(StoreError::corrupt).and_then(|bytes| decode_stored(bytes, &limits));
