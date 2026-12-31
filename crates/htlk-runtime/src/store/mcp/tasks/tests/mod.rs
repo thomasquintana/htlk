@@ -3,16 +3,47 @@ mod cancellation;
 mod controls;
 mod limits;
 mod receiver;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
+
+#[derive(Default)]
+struct Time(AtomicI64);
+
+impl crate::clock::CoordinatorClock for Time {
+    fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
 
 struct Fixture {
     store: SqliteStore,
     owner: McpOwner,
     source: McpReceiverSession,
+    time: Arc<Time>,
 }
 
 impl Fixture {
     async fn new() -> Self {
         let store = SqliteStore::in_memory(Default::default()).await.unwrap();
+        Self::bind(store, Arc::default()).await
+    }
+
+    async fn portable() -> Self {
+        let time = Arc::new(Time(AtomicI64::new(10)));
+        let storage =
+            crate::storage::PortableStore::ephemeral("receiver", time.clone(), Default::default())
+                .unwrap();
+        let store = Store::portable(storage, Default::default(), Default::default()).unwrap();
+        Self::bind(store, time).await
+    }
+
+    fn advance(&self, now: i64) {
+        self.time.0.fetch_max(now, Ordering::SeqCst);
+    }
+
+    async fn bind(store: Store, time: Arc<Time>) -> Self {
         let actor = HostContext::new("receiver".into(), &Limits::default()).unwrap();
         let owner = store
             .acquire_mcp_owner(&actor, "tasks", 1, 1000)
@@ -21,6 +52,7 @@ impl Fixture {
         let server = Digest::from_bytes([9; 32]);
         let session = store.open_mcp_epoch(&owner, server, 2).await.unwrap().id;
         Self {
+            time,
             store,
             owner,
             source: McpReceiverSession { server, session },
@@ -77,7 +109,11 @@ impl Fixture {
 
 #[actix::test]
 async fn rejected_augmentation_does_not_reserve_a_task_slot() {
-    let mut f = Fixture::new().await;
+    augmentation(Fixture::new().await).await;
+    augmentation(Fixture::portable().await).await;
+}
+
+async fn augmentation(mut f: Fixture) {
     let roots = f.receive(1, "roots/list").await;
     assert!(matches!(f.create(roots).await, Err(StoreError::Invalid)));
     let id = f.receive(2, "elicitation/create").await;

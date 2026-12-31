@@ -2,6 +2,8 @@
 mod admission;
 mod cancellation;
 mod control;
+mod durable;
+use ledger::Ledger;
 mod lifecycle;
 mod records;
 #[cfg(all(test, feature = "sqlite"))]

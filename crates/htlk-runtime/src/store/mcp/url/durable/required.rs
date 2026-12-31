@@ -8,7 +8,7 @@ impl Ledger<'_> {
         session: Digest,
         input: &Required,
     ) -> Result<(Self, Vec<Digest>)> {
-        let epoch = self.url_epoch(server, session).await?;
+        let epoch = self.server_epoch(server, session).await?;
         let scope = self.scope(server, session);
         let (labels, deadline) = self.admit(
             &epoch,

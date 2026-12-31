@@ -3,7 +3,11 @@ use super::*;
 
 #[actix::test]
 async fn work_cancellation_preserves_task_identity_and_reserved_calls() {
-    let f = Fixture::new(2, 2).await;
+    cancellation(Fixture::new(2, 2).await).await;
+    cancellation(Fixture::portable(2, 2).await).await;
+}
+
+async fn cancellation(f: Fixture) {
     let limits = quota(2, 2);
     let method = "sampling/createMessage";
     let first = f.accept(&request("1", method, Some("{}")), 900).await;
@@ -66,6 +70,61 @@ async fn work_cancellation_preserves_task_identity_and_reserved_calls() {
     }
     let usage = f.first.mcp_owner_usage(&f.owner).await.unwrap();
     assert_eq!((usage.calls_spent, usage.outstanding), (2, 2));
+}
+
+#[actix::test]
+async fn expired_pending_work_frees_only_active_capacity_and_never_redispatches() {
+    for f in [Fixture::portable(2, 1).await, Fixture::new(2, 1).await] {
+        let req = |id| request(id, "elicitation/create", Some("{}"));
+        let (first, task) = f.accept(&req("1"), 30).await;
+        let next = f.receive(&req("2"), 900).await;
+        let accept = |id, b| {
+            f.second
+                .create_mcp_received_task(&f.owner, source(&f.session), id, f.now(), b)
+        };
+        assert_eq!(
+            accept(next.id, quota(2, 1)).await.unwrap_err(),
+            StoreError::Budget
+        );
+        f.clock.0.store(30, Ordering::SeqCst);
+        assert_eq!(
+            accept(next.id, quota(1, 1)).await.unwrap_err(),
+            StoreError::Budget
+        );
+        let live = accept(next.id, quota(2, 1)).await.unwrap();
+        assert_ne!(task.task_id(), live.task_id());
+        let read = || {
+            f.first
+                .mcp_received_task(&f.owner, f.session.id, f.session.server, task.task_id(), 30)
+        };
+        let terminal = read().await.unwrap();
+        assert_eq!(terminal.status(), McpReceivedTaskStatus::Failed);
+        assert_eq!(
+            field(terminal.result().unwrap().payload(), "code"),
+            &Value::Integer(-32000)
+        );
+        assert_eq!(
+            read()
+                .await
+                .unwrap()
+                .result()
+                .unwrap()
+                .source_reply_digest(),
+            None
+        );
+        assert_eq!(
+            f.second
+                .mcp_interaction(&f.owner, first.id)
+                .await
+                .unwrap()
+                .state,
+            McpWorkState::Cancelled
+        );
+        assert_eq!(
+            f.first.mcp_owner_usage(&f.owner).await.unwrap().calls_spent,
+            0
+        );
+    }
 }
 
 fn source(session: &McpStoredSession) -> McpReceiverSession {

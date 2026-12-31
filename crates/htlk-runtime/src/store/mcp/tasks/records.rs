@@ -156,7 +156,7 @@ fn status(row: &Row<'_>) -> Result<(McpReceivedTaskStatus, i64), StoreError> {
     ))
 }
 
-fn validate(task: &McpReceivedTask) -> Result<(), StoreError> {
+pub(super) fn validate(task: &McpReceivedTask) -> Result<(), StoreError> {
     if task.status.is_terminal() != task.result.is_some()
         || task.created_ms < 0
         || task.updated_ms < task.created_ms

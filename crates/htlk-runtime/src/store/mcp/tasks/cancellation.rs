@@ -2,9 +2,9 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-struct Receipt {
-    key: Digest,
-    digest: Digest,
+pub(super) struct Receipt {
+    pub key: Digest,
+    pub digest: Digest,
 }
 
 impl SqliteStore {
@@ -74,6 +74,13 @@ impl SqliteStore {
     ) -> Result<Option<McpReceivedTask>, StoreError> {
         timestamp(now_ms)?;
         let (task_id, key, digest) = cancel_request(request, session, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            let tx = Ledger::live(p, owner, now_ms).await?;
+            tx.server_epoch(server, session).await?;
+            return tx
+                .task_receipt(server, &task_id, Receipt { key, digest })
+                .await;
+        }
         self.receiver_write(
             owner,
             McpReceiverSession { session, server },
@@ -93,6 +100,12 @@ impl SqliteStore {
     ) -> Result<McpReceivedTask, StoreError> {
         timestamp(now_ms)?;
         self.check_text(task_id)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.cancel_task(source, task_id, receipt)
+            })
+            .await;
+        }
         let task_id = task_id.to_owned();
         self.receiver_write(owner, source, now_ms, move |r| r.cancel(&task_id, receipt))
             .await

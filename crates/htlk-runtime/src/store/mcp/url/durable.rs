@@ -90,14 +90,6 @@ impl<'a> Ledger<'a> {
         }
     }
 
-    async fn url_epoch(&self, server: Digest, session: Digest) -> Result<McpStoredSession> {
-        let epoch = self.open_session(session).await?;
-        if epoch.server != server {
-            return Err(StoreError::Fenced);
-        }
-        Ok(epoch)
-    }
-
     pub(super) async fn url_addresses(
         &self,
         after: Option<Digest>,
@@ -121,7 +113,7 @@ impl<'a> Ledger<'a> {
         session: Digest,
         elicitation: &str,
     ) -> Result<(Self, McpUrlCompletion)> {
-        self.url_epoch(server, session).await?;
+        self.server_epoch(server, session).await?;
         let id = state::url_id(
             self.scope(server, session),
             elicitation,
@@ -145,7 +137,7 @@ impl<'a> Ledger<'a> {
         maximum: usize,
     ) -> Result<(Self, Digest)> {
         let scope = self.scope(source.server, source.session);
-        self.url_epoch(scope.server, scope.session).await?;
+        self.server_epoch(scope.server, scope.session).await?;
         let record = self.record(source.callback).await?;
         let (r, request) = parse_callback(self.owner, scope.session, record, self.store.limits())?;
         let facts = Facts {
@@ -361,7 +353,7 @@ impl<'a> Ledger<'a> {
         input: &McpUrlSubmission<'_>,
         mut facts: Facts,
     ) -> Result<()> {
-        self.url_epoch(address.server, address.session).await?;
+        self.server_epoch(address.server, address.session).await?;
         if facts.callback.is_some() {
             return Err(StoreError::Invalid);
         }

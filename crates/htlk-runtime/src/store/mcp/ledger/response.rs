@@ -111,13 +111,21 @@ impl Ledger<'_> {
         id: Digest,
     ) -> Result<(Self, McpStoredInteraction)> {
         let mut r = self.record(id).await?;
+        self.stop_work(&mut r).await?;
+        Ok((self, r))
+    }
+
+    pub(in crate::store::mcp) async fn stop_work(
+        &mut self,
+        r: &mut McpStoredInteraction,
+    ) -> Result<()> {
         if matches!(r.state, McpWorkState::Intent | McpWorkState::Pending) {
             r.state = McpWorkState::Cancelled;
-            self.revise(&mut r).await?;
-            self.event("work_cancelled", Some(id), Value::Bool(r.outstanding))
+            self.revise(r).await?;
+            self.event("work_cancelled", Some(r.id), Value::Bool(r.outstanding))
                 .await?;
         }
-        Ok((self, r))
+        Ok(())
     }
 
     pub(in crate::store::mcp) async fn cancelled_reply(

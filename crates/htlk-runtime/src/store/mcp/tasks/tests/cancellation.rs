@@ -61,6 +61,7 @@ impl Fixture {
         request: &JsonDocument,
         now: i64,
     ) -> Result<Option<McpReceivedTask>, StoreError> {
+        self.advance(now);
         let McpReceiverSession { session, server } = self.source;
         self.store
             .mcp_received_task_cancel_receipt(&self.owner, session, server, request, now)
@@ -68,6 +69,7 @@ impl Fixture {
     }
 
     async fn cancel(&self, request: &JsonDocument) -> Result<McpReceivedTask, StoreError> {
+        self.advance(20);
         let McpReceiverSession { session, server } = self.source;
         self.store
             .cancel_mcp_received_task_request(&self.owner, session, server, request, 20)
@@ -77,7 +79,11 @@ impl Fixture {
 
 #[actix::test]
 async fn exact_cancellation_replays_after_expiry_without_reviving_or_retargeting_work() {
-    let f = Fixture::new().await;
+    replay(Fixture::new().await).await;
+    replay(Fixture::portable().await).await;
+}
+
+async fn replay(f: Fixture) {
     let first = f.task(1).await;
     let second = f.task(2).await;
     let rpc = request("3", first.task_id(), "");

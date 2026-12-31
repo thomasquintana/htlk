@@ -11,6 +11,7 @@ const OUTCOME: &str = "native_operation_outcome";
 impl Ledger<'_> {
     pub(super) async fn revise(&mut self, r: &mut McpStoredInteraction) -> Result<()> {
         r.revision = r.revision.checked_add(1).ok_or(StoreError::Invalid)?;
+        self.update_task_slot(r).await?;
         self.save(r).await
     }
 

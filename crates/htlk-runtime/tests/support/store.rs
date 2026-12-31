@@ -25,6 +25,13 @@ fn with_postgres<R: Send + 'static>(
 pub struct TestStore(Store);
 
 impl TestStore {
+    pub fn portable(
+        storage: htlk_runtime::storage::PortableStore,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        Store::portable(storage, config, Default::default()).map(Self)
+    }
+
     pub async fn in_memory(config: StoreConfig) -> Result<Self, StoreError> {
         if postgres_selected() {
             #[cfg(feature = "postgres")]

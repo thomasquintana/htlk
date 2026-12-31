@@ -2,9 +2,14 @@ use super::*;
 
 #[actix::test]
 async fn acceptance_needs_a_send_and_acknowledges_the_latest_attempt_only_once() {
-    let f = Fixture::new().await;
+    deliveries(Fixture::new().await).await;
+    deliveries(Fixture::portable().await).await;
+}
+
+async fn deliveries(f: Fixture) {
     let task = f.task(1).await;
     let record = |accepted, now| {
+        f.advance(now);
         f.store.record_mcp_received_task_acceptance_delivery(
             &f.owner,
             f.source,
@@ -39,9 +44,14 @@ async fn acceptance_needs_a_send_and_acknowledges_the_latest_attempt_only_once()
 
 #[actix::test]
 async fn repeated_input_requests_preserve_revision_time_and_original_expiry() {
-    let f = Fixture::new().await;
+    inputs(Fixture::new().await).await;
+    inputs(Fixture::portable().await).await;
+}
+
+async fn inputs(f: Fixture) {
     let task = f.task(1).await;
     let set = |required, now| {
+        f.advance(now);
         f.store
             .set_mcp_received_task_input(&f.owner, f.source, task.task_id(), required, now)
     };
@@ -68,13 +78,18 @@ async fn repeated_input_requests_preserve_revision_time_and_original_expiry() {
 
 #[actix::test]
 async fn page_capacity_includes_every_live_task_even_without_result_payloads() {
-    let mut f = Fixture::new().await;
+    pages(Fixture::new().await).await;
+    pages(Fixture::portable().await).await;
+}
+
+async fn pages(mut f: Fixture) {
     f.store.config.limits.max_document_bytes = 3071;
     let mut ids = Vec::new();
     for n in 1..=3 {
         let id = f.receive(n, "elicitation/create").await;
         ids.push(f.create_with_capacity(id, 3).await.unwrap().task_id);
     }
+    f.advance(20);
     let page = async |f: &Fixture, count| {
         f.store
             .mcp_received_tasks(&f.owner, f.source, None, count, 20)
@@ -84,10 +99,22 @@ async fn page_capacity_includes_every_live_task_even_without_result_payloads() {
     let one = page(&f, 1).await.unwrap();
     assert_eq!(one.tasks.len(), 1);
     assert_eq!(one.next_cursor.as_deref(), Some(one.tasks[0].task_id()));
+    ids.sort();
+    let two = f
+        .store
+        .mcp_received_tasks(&f.owner, f.source, one.next_cursor.as_deref(), 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(two.tasks[0].task_id(), ids[1]);
+    assert!(matches!(
+        f.store
+            .mcp_received_tasks(&f.owner, f.source, Some(&"f".repeat(64)), 1, 20)
+            .await,
+        Err(StoreError::Missing)
+    ));
     f.store.config.limits.max_document_bytes += 1;
     let all = page(&f, 3).await.unwrap();
     assert!(all.next_cursor.is_none());
-    ids.sort();
     assert_eq!(
         all.tasks
             .iter()

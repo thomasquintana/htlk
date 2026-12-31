@@ -26,6 +26,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   Reconnecting requires an explicit, fenced restoration of the selected resource.
 - Persist protected URL elicitation requests, original errors, consent receipts
   and completion notifications independently on portable storage.
+- Reserve receiver task capacity before acceptance and preserve cancellation
+  receipts, original reply attribution and outstanding work across restarts.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.

@@ -66,7 +66,7 @@ fn completion(
     Ok(None)
 }
 
-fn from_reply(
+pub(super) fn from_reply(
     work: &McpStoredInteraction,
     task: &McpReceivedTask,
     limits: &Limits,
@@ -106,7 +106,7 @@ fn reply_status(
     Ok(status)
 }
 
-fn interrupted(
+pub(super) fn interrupted(
     task: &McpReceivedTask,
     cancelled: bool,
     limits: &Limits,

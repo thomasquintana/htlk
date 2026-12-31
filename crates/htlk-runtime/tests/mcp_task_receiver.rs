@@ -241,6 +241,39 @@ impl Fixture {
         let path = Database::new();
         let first = SqliteStore::open(&path.0, store_config()).await.unwrap();
         let second = SqliteStore::open(&path.0, store_config()).await.unwrap();
+        Self::bind(
+            path,
+            first,
+            second,
+            Arc::new(Clock(AtomicI64::new(20))),
+            records,
+            active,
+        )
+        .await
+    }
+
+    async fn portable(records: usize, active: usize) -> Self {
+        htlk_analyzer::mcp_schema_validators().unwrap();
+        let clock = Arc::new(Clock(AtomicI64::new(20)));
+        let storage = htlk_runtime::storage::PortableStore::ephemeral(
+            "task-receiver",
+            clock.clone(),
+            representation(),
+        )
+        .unwrap();
+        let first = SqliteStore::portable(storage.clone(), store_config()).unwrap();
+        let second = SqliteStore::portable(storage, store_config()).unwrap();
+        Self::bind(Database::new(), first, second, clock, records, active).await
+    }
+
+    async fn bind(
+        path: Database,
+        first: SqliteStore,
+        second: SqliteStore,
+        clock: Arc<Clock>,
+        records: usize,
+        active: usize,
+    ) -> Self {
         let owner = first
             .acquire_mcp_owner(&host("alice"), "receiver", 10, 10_000)
             .await
@@ -249,7 +282,6 @@ impl Fixture {
             .open_mcp_epoch(&owner, hash_bytes(b"server-a"), 10)
             .await
             .unwrap();
-        let clock = Arc::new(Clock(AtomicI64::new(20)));
         let receiver = McpTaskReceiver::new(
             config(first.clone(), clock.clone()),
             settings(records, active),
@@ -364,67 +396,68 @@ impl Fixture {
 #[test]
 fn competing_acceptances_commit_one_opaque_identity_before_any_host_work() {
     actix::System::new().block_on(async {
-        let f = Fixture::new(16, 8).await;
-        let original = request(
-            "0",
-            "sampling/createMessage",
-            Some(r#"{"ttl":99999,"taskId":"requestor-chosen"}"#),
-        );
-        let record = f.receive(&original, 900).await;
-        let (one, two) = tokio::join!(
-            f.first.create_mcp_received_task(
-                &f.owner,
-                McpReceiverSession {
-                    session: f.session.id,
-                    server: f.session.server
-                },
-                record.id,
-                20,
-                quota(16, 8)
-            ),
-            f.second.create_mcp_received_task(
-                &f.owner,
-                McpReceiverSession {
-                    session: f.session.id,
-                    server: f.session.server
-                },
-                record.id,
-                20,
-                quota(16, 8)
-            ),
-        );
-        let one = one.unwrap();
-        let two = two.unwrap();
-        assert_eq!(one.task_id(), two.task_id());
-        assert_eq!(one.task_id().len(), 64);
-        assert_ne!(one.task_id(), "requestor-chosen");
-        assert_eq!(one.ttl_ms(), 1000);
-        let facts = f.second.mcp_journal(&f.owner, 0, 64).await.unwrap();
-        assert_eq!(
-            facts
-                .iter()
-                .filter(|fact| fact.kind == "receiver_task_accepted")
-                .count(),
-            1
-        );
-        let usage = f.second.mcp_owner_usage(&f.owner).await.unwrap();
-        assert_eq!((usage.calls_spent, usage.outstanding), (0, 0));
-        let string_id = request("\"0\"", "elicitation/create", Some("{}"));
-        let record = f.receive(&string_id, 900).await;
-        let other = f
-            .receiver
-            .accept(
-                &f.owner,
-                f.session.server,
-                f.session.id,
-                record.id,
-                &string_id,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(one.task_id(), other.task.task_id());
-        assert_eq!(other.task.ttl_ms(), 500);
+        for f in [Fixture::new(16, 8).await, Fixture::portable(16, 8).await] {
+            let original = request(
+                "0",
+                "sampling/createMessage",
+                Some(r#"{"ttl":99999,"taskId":"requestor-chosen"}"#),
+            );
+            let record = f.receive(&original, 900).await;
+            let (one, two) = tokio::join!(
+                f.first.create_mcp_received_task(
+                    &f.owner,
+                    McpReceiverSession {
+                        session: f.session.id,
+                        server: f.session.server
+                    },
+                    record.id,
+                    20,
+                    quota(16, 8)
+                ),
+                f.second.create_mcp_received_task(
+                    &f.owner,
+                    McpReceiverSession {
+                        session: f.session.id,
+                        server: f.session.server
+                    },
+                    record.id,
+                    20,
+                    quota(16, 8)
+                ),
+            );
+            let one = one.unwrap();
+            let two = two.unwrap();
+            assert_eq!(one.task_id(), two.task_id());
+            assert_eq!(one.task_id().len(), 64);
+            assert_ne!(one.task_id(), "requestor-chosen");
+            assert_eq!(one.ttl_ms(), 1000);
+            let facts = f.second.mcp_journal(&f.owner, 0, 64).await.unwrap();
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|fact| fact.kind == "receiver_task_accepted")
+                    .count(),
+                1
+            );
+            let usage = f.second.mcp_owner_usage(&f.owner).await.unwrap();
+            assert_eq!((usage.calls_spent, usage.outstanding), (0, 0));
+            let string_id = request("\"0\"", "elicitation/create", Some("{}"));
+            let record = f.receive(&string_id, 900).await;
+            let other = f
+                .receiver
+                .accept(
+                    &f.owner,
+                    f.session.server,
+                    f.session.id,
+                    record.id,
+                    &string_id,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(one.task_id(), other.task.task_id());
+            assert_eq!(other.task.ttl_ms(), 500);
+        }
     });
 }
 
@@ -432,7 +465,7 @@ fn competing_acceptances_commit_one_opaque_identity_before_any_host_work() {
 fn result_polling_reads_saved_sampling_elicitation_and_error_payloads_without_redispatch() {
     actix::System::new().block_on(async {
         for (method, error) in [("sampling/createMessage", false), ("elicitation/create", false), ("sampling/createMessage", true)] {
-            let f = Fixture::new(16, 8).await;
+            for f in [Fixture::new(16,8).await,Fixture::portable(16,8).await]{
             let request = request("7", method, Some("{}"));
             let (record, task) = f.accept(&request, 900).await;
             let initial = task.acceptance(&representation()).unwrap();
@@ -466,6 +499,7 @@ fn result_polling_reads_saved_sampling_elicitation_and_error_payloads_without_re
             assert_eq!(again.as_bytes(), reply.as_bytes());
             assert_eq!(error_code(&f.handle(&control("8","tasks/cancel",task.task_id())).await), -32602);
             assert_eq!(f.first.mcp_owner_usage(&f.owner).await.unwrap().calls_spent,1);
+            }
         }
     });
 }
@@ -473,7 +507,7 @@ fn result_polling_reads_saved_sampling_elicitation_and_error_payloads_without_re
 #[test]
 fn cancellation_commits_before_reply_and_preserves_uncertain_work_and_late_evidence() {
     actix::System::new().block_on(async {
-        let f = Fixture::new(16,8).await;
+        for f in [Fixture::new(16,8).await,Fixture::portable(16,8).await]{
         let request = request("1","sampling/createMessage",Some("{}"));
         let (record, task) = f.accept(&request,900).await;
         f.first.begin_mcp_work(&f.owner,record.id,20,16,8).await.unwrap();
@@ -498,13 +532,14 @@ fn cancellation_commits_before_reply_and_preserves_uncertain_work_and_late_evide
         let after = f.handle(&control("3","tasks/result",task.task_id())).await;
         assert_eq!(before.as_bytes(),after.as_bytes());
         assert_eq!(error_code(&f.handle(&control("4","tasks/cancel",task.task_id())).await),-32602);
+        }
     });
 }
 
 #[test]
 fn independent_completion_and_cancellation_writers_choose_one_immutable_terminal_outcome() {
     actix::System::new().block_on(async {
-        let f = Fixture::new(32,32).await;
+        for f in [Fixture::new(32,32).await,Fixture::portable(32,32).await]{
         for id in 0..20 {
             let request = request(&id.to_string(),"sampling/createMessage",Some("{}"));
             let record = f.receive(&request,900).await;
@@ -525,6 +560,7 @@ fn independent_completion_and_cancellation_writers_choose_one_immutable_terminal
             assert_eq!(f.first.mcp_received_task(&f.owner,f.session.id,f.session.server,task.task_id(),20).await.unwrap().result().unwrap().payload().digest(),original);
         }
         assert_eq!(f.first.mcp_owner_usage(&f.owner).await.unwrap().calls_spent,20);
+        }
     });
 }
 
@@ -702,60 +738,60 @@ fn store_scope_isolation_cursor_paging_and_authorized_new_epoch_retrieval() {
 #[test]
 fn ttl_and_admission_bounds_never_release_uncertain_work_or_recreate_expired_tasks() {
     actix::System::new().block_on(async {
-        let f = Fixture::new(16, 1).await;
-        let original = request("1", "sampling/createMessage", Some(r#"{"ttl":10}"#));
-        let (work, task) = f.accept(&original, 900).await;
-        f.first
-            .begin_mcp_work(&f.owner, work.id, 20, 16, 8)
-            .await
-            .unwrap();
-        f.clock.0.store(31, Ordering::SeqCst);
-        assert_eq!(
-            f.second
-                .mcp_received_task(&f.owner, f.session.id, f.session.server, task.task_id(), 31)
-                .await
-                .unwrap_err(),
-            StoreError::Expired
-        );
-        assert_eq!(
-            f.receiver
-                .accept(&f.owner, f.session.server, f.session.id, work.id, &original)
-                .await
-                .unwrap_err()
-                .code(),
-            FailureCode::RetentionExpired
-        );
-        let second = request("2", "sampling/createMessage", Some("{}"));
-        let next = f.receive(&second, 900).await;
-        assert_eq!(
+        for f in [Fixture::new(16, 1).await, Fixture::portable(16, 1).await] {
+            let original = request("1", "sampling/createMessage", Some(r#"{"ttl":10}"#));
+            let (work, task) = f.accept(&original, 900).await;
             f.first
-                .create_mcp_received_task(
-                    &f.owner,
-                    McpReceiverSession {
-                        session: f.session.id,
-                        server: f.session.server
-                    },
-                    next.id,
-                    31,
-                    quota(16, 1)
-                )
+                .begin_mcp_work(&f.owner, work.id, 20, 16, 8)
                 .await
-                .unwrap_err(),
-            StoreError::Budget
-        );
-        assert_eq!(
-            f.first.mcp_owner_usage(&f.owner).await.unwrap().outstanding,
-            1
-        );
-        assert_eq!(
-            f.second
-                .mcp_interaction(&f.owner, work.id)
-                .await
-                .unwrap()
-                .state,
-            McpWorkState::Intent
-        );
-
+                .unwrap();
+            f.clock.0.store(31, Ordering::SeqCst);
+            assert_eq!(
+                f.second
+                    .mcp_received_task(&f.owner, f.session.id, f.session.server, task.task_id(), 31)
+                    .await
+                    .unwrap_err(),
+                StoreError::Expired
+            );
+            assert_eq!(
+                f.receiver
+                    .accept(&f.owner, f.session.server, f.session.id, work.id, &original)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                FailureCode::RetentionExpired
+            );
+            let second = request("2", "sampling/createMessage", Some("{}"));
+            let next = f.receive(&second, 900).await;
+            assert_eq!(
+                f.first
+                    .create_mcp_received_task(
+                        &f.owner,
+                        McpReceiverSession {
+                            session: f.session.id,
+                            server: f.session.server
+                        },
+                        next.id,
+                        31,
+                        quota(16, 1)
+                    )
+                    .await
+                    .unwrap_err(),
+                StoreError::Budget
+            );
+            assert_eq!(
+                f.first.mcp_owner_usage(&f.owner).await.unwrap().outstanding,
+                1
+            );
+            assert_eq!(
+                f.second
+                    .mcp_interaction(&f.owner, work.id)
+                    .await
+                    .unwrap()
+                    .state,
+                McpWorkState::Intent
+            );
+        }
         let f = Fixture::new(16, 8).await;
         for (id, ttl) in [
             (1, r#"{"ttl":-1}"#),

@@ -26,6 +26,12 @@ impl SqliteStore {
         {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.accept_task(source, id, budget, self.options.task_row_bytes)
+            })
+            .await;
+        }
         self.receiver_write(owner, source, now_ms, move |receiver| {
             receiver.create(id, budget)
         })
@@ -138,7 +144,7 @@ impl Receiver<'_> {
     }
 }
 
-fn augmentation(
+pub(super) fn augmentation(
     work: &McpStoredInteraction,
     budget: McpReceivedTaskLimits,
     limits: &Limits,

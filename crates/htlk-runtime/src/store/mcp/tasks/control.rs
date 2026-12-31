@@ -18,22 +18,14 @@ impl SqliteStore {
     ) -> Result<McpReceivedTask, StoreError> {
         timestamp(now_ms)?;
         self.check_text(task_id)?;
-        let (owner, task_id, limits) = (
-            owner.clone(),
-            task_id.to_owned(),
-            self.config.limits.clone(),
-        );
-        self.connection
-            .call(move |db| -> Result<_, StoreError> {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let now = authority(&tx, &owner, now_ms)?;
-                task_session(&tx, &owner, session, server)?;
-                let task = current_task(&tx, &owner, server, &task_id, now, &limits)?;
-                tx.commit()?;
-                Ok(task)
-            })
+        let source = McpReceiverSession { session, server };
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| tx.task_status(source, task_id, None))
+                .await;
+        }
+        let task_id = task_id.to_owned();
+        self.receiver_write(owner, source, now_ms, move |r| r.current(&task_id))
             .await
-            .map_err(StoreError::from_worker)
     }
 
     /// Lists one finite owner/server-scoped page, excluding expired retention.
@@ -53,6 +45,18 @@ impl SqliteStore {
         timestamp(now_ms)?;
         if let Some(cursor) = cursor {
             self.check_text(cursor)?;
+        }
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.task_page(
+                    source,
+                    cursor,
+                    page_size,
+                    self.options.task_row_bytes,
+                    self.config.limits.max_document_bytes,
+                )
+            })
+            .await;
         }
         let cursor = cursor.map(str::to_owned);
         self.receiver_write(owner, source, now_ms, move |receiver| {
@@ -77,6 +81,12 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         timestamp(now_ms)?;
         self.check_text(task_id)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.task_delivery(source, task_id, accepted)
+            })
+            .await;
+        }
         let task_id = task_id.to_owned();
         self.receiver_write(owner, source, now_ms, move |receiver| {
             receiver.delivery(&task_id, accepted)
@@ -100,6 +110,12 @@ impl SqliteStore {
     ) -> Result<McpReceivedTask, StoreError> {
         timestamp(now_ms)?;
         self.check_text(task_id)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.task_status(source, task_id, Some(input_required))
+            })
+            .await;
+        }
         let task_id = task_id.to_owned();
         self.receiver_write(owner, source, now_ms, move |receiver| {
             receiver.input(&task_id, input_required)
@@ -235,7 +251,7 @@ fn record_attempt(tx: &Db, task_id: &str, accepted: bool) -> Result<Option<i64>,
     Ok(Some(attempts))
 }
 
-fn next_attempt(
+pub(super) fn next_attempt(
     attempts: i64,
     was_accepted: bool,
     accepted: bool,
