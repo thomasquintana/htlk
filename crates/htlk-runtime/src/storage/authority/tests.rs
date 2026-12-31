@@ -231,6 +231,62 @@ async fn reject_invalid_coordinates(authority: &ExecutionAuthority) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn corrupted_offsets_and_foreign_log_headers_cannot_skip_work() {
+    use htlk_executable::cbor;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("htlk-offsets-{}", std::process::id()));
+    let authority = ExecutionAuthority::create_local(&root, "ns", Arc::new(Time::default()))
+        .await
+        .unwrap();
+    authority
+        .publish(publication(1, None, Ownership::Unowned))
+        .await
+        .unwrap();
+    let limits = Limits::default();
+    authority.offset(id(9), Some(0)).await.unwrap();
+    let path = root.join(format!("offset-{}.cbor", id(9)));
+    let saved = fs::read(&path).unwrap();
+    let Value::Array(fields) = cbor::decode(&saved, &limits).unwrap() else {
+        unreachable!()
+    };
+    for (field, value) in [
+        (0, Value::Text("v2".into())),
+        (1, Value::Text("foreign".into())),
+        (2, Value::Null),
+        (3, Value::Integer(-1)),
+        (3, Value::Integer(2)),
+    ] {
+        let mut bad = fields.clone();
+        bad[field] = value;
+        fs::write(&path, cbor::encode(&Value::Array(bad), &limits).unwrap()).unwrap();
+        assert_eq!(
+            authority.offset(id(9), None).await,
+            Err(StoreError::Corrupt)
+        );
+    }
+    fs::write(path, saved).unwrap();
+    let control = fs::read(root.join("0000000000000000001.cbor")).unwrap();
+    let Value::Array(fields) = cbor::decode(&control, &limits).unwrap() else {
+        unreachable!()
+    };
+    for i in 0..4 {
+        let mut bad = fields.clone();
+        bad[i] = Value::Text("foreign".into());
+        let bytes = cbor::encode(&Value::Array(bad), &limits).unwrap();
+        assert!(format::decode("ns", None, &bytes).is_err());
+    }
+    assert_eq!(authority.offset(id(9), None).await.unwrap(), 1);
+    assert_eq!(
+        authority.offset(id(9), Some(1)).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(authority.watermark().await.unwrap(), (1, 1));
+    drop(authority);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn failed_local_staging_does_not_advance_the_pointer() {
     use std::fs;
     let clock = Arc::new(Time::default());
