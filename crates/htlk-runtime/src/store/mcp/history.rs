@@ -9,8 +9,14 @@ impl SqliteStore {
         attempt: Option<crate::identity::AttemptId>,
     ) -> Result<(Vec<Digest>, SecurityLabels), StoreError> {
         if let Some(p) = self.partition()? {
-            p.check_no_callbacks(run).await?;
-            return Ok((Vec::new(), SecurityLabels::default()));
+            return ledger::history::metadata(
+                p,
+                run,
+                invocation,
+                attempt,
+                self.config.max_page_size,
+            )
+            .await;
         }
         let (run, limits) = (run.clone(), self.config.limits.clone());
         self.connection
@@ -24,7 +30,7 @@ impl SqliteStore {
         run_id: &RunId,
     ) -> Result<(), StoreError> {
         if let Some(p) = self.partition()? {
-            return p.check_no_callbacks(run_id).await;
+            return ledger::history::validate(p, run_id, self.config.max_page_size).await;
         }
         self.sql_validate_interactions(run_id).await
     }
@@ -142,7 +148,7 @@ pub(in crate::store) fn run_metadata(
     Ok((ids, labels))
 }
 
-fn merge_labels(
+pub(super) fn merge_labels(
     labels: SecurityLabels,
     bytes: &[u8],
     retained: &mut usize,

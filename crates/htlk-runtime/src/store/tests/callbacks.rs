@@ -342,6 +342,57 @@ async fn stale_or_terminal_ancestors_fail_before_callback_publication() {
 #[actix::test]
 async fn nested_callback_requires_a_claim_and_recovers_with_its_reservation() {
     let r = Run::new(|_| {}).await;
+    let (parent, child) = nested(&r).await;
+    accounting::reject_damage(&r, parent, child).await;
+}
+
+#[actix::test]
+async fn nested_portable_history_checks_orphans_and_authorizes_without_opening_wire_values() {
+    let r = Run::portable(|_| {}).await;
+    let (parent, child) = nested(&r).await;
+    let p = r.db.partition().unwrap().unwrap();
+    let storage = p.storage.clone();
+    let record = r.db.mcp_interaction(&r.owner, child).await.unwrap();
+    r.db.close().await.unwrap();
+    let db = Store::portable(
+        storage.clone(),
+        StoreConfig {
+            max_page_size: 1,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let run = &r.origin.run_id;
+    db.validate_run_mcp_interactions(run).await.unwrap();
+    storage.blobs().remove(record.raw_digest).await.unwrap();
+    let (ids, labels) = db
+        .run_client_metadata(run, Some(r.origin.invocation_id), None)
+        .await
+        .unwrap();
+    let mut expected = [parent, child];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert_eq!(labels, record.labels);
+    assert!(db.validate_run_mcp_interactions(run).await.is_err());
+    let orphan = Run::portable(|rows| {
+        rows.push(row(
+            RecordFamily::Reservation,
+            format!("client:{}", hash_bytes(b"orphan")),
+            vec![],
+        ))
+    })
+    .await;
+    assert_eq!(
+        orphan
+            .db
+            .validate_run_mcp_interactions(&orphan.origin.run_id)
+            .await,
+        Err(StoreError::Corrupt)
+    );
+}
+
+async fn nested(r: &Run) -> (Digest, Digest) {
     let parent = r.sample().await.unwrap();
     let child = || {
         r.db.receive_mcp_child_interaction(
@@ -380,5 +431,5 @@ async fn nested_callback_requires_a_claim_and_recovers_with_its_reservation() {
             .unwrap();
     assert_eq!(ids.len(), 2);
     assert_eq!(labels, parent.labels);
-    accounting::reject_damage(&r, parent.id, nested.id).await;
+    (parent.id, nested.id)
 }

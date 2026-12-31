@@ -16,6 +16,7 @@ mod claims;
 mod epochs;
 mod events;
 mod graph;
+pub(super) mod history;
 mod interaction;
 mod late;
 mod receive;

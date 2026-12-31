@@ -8,7 +8,7 @@ pub(in crate::store::mcp) fn validate(
     limits: &Limits,
 ) -> Result<(), StoreError> {
     check_parent(db, owner, interaction, limits)?;
-    validate_from(Source::Sql(db), owner, interaction, limits)
+    validate_from(Source::Sql(db), owner, interaction, limits).map(|_| ())
 }
 
 pub(in crate::store::mcp) fn validate_from(
@@ -16,7 +16,7 @@ pub(in crate::store::mcp) fn validate_from(
     owner: &McpOwner,
     interaction: &McpStoredInteraction,
     limits: &Limits,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let McpOwnerScope::Run(run) = owner.scope() else {
         return Err(StoreError::Invalid);
     };
@@ -24,7 +24,7 @@ pub(in crate::store::mcp) fn validate_from(
     let method = text(request.value(), "method")?;
     let Some(origin) = &interaction.origin else {
         return if method == "roots/list" {
-            Ok(())
+            Ok(false)
         } else {
             Err(StoreError::Corrupt)
         };
@@ -32,8 +32,9 @@ pub(in crate::store::mcp) fn validate_from(
     check_attempt(db, run, interaction, origin, limits)?;
     if interaction.call_charged && method != "roots/list" {
         check_reservation(db, run, interaction, origin, limits)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn check_parent(
@@ -45,14 +46,22 @@ fn check_parent(
     if let Some(parent) = interaction.parent_interaction {
         let parent =
             super::super::interaction(db, owner, parent, limits)?.ok_or(StoreError::Corrupt)?;
-        if parent.origin != interaction.origin
-            || parent.session != interaction.session
-            || parent.depth.checked_add(1) != Some(interaction.depth)
-            || parent.deadline_ms < interaction.deadline_ms
-        {
-            return Err(StoreError::Corrupt);
-        }
+        validate_parent(&parent, interaction)?;
     } else if interaction.depth != 1 {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(())
+}
+
+pub(in crate::store::mcp) fn validate_parent(
+    parent: &McpStoredInteraction,
+    interaction: &McpStoredInteraction,
+) -> Result<(), StoreError> {
+    if parent.origin != interaction.origin
+        || parent.session != interaction.session
+        || parent.depth.checked_add(1) != Some(interaction.depth)
+        || parent.deadline_ms < interaction.deadline_ms
+    {
         return Err(StoreError::Corrupt);
     }
     Ok(())

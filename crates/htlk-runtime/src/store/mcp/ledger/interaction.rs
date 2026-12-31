@@ -174,6 +174,7 @@ impl Ledger<'_> {
             None => None,
             Some(v) => Some(self.put(v).await?),
         };
+        self.link(r, protection).await?;
         let value = Array(vec![
             text("htlk.interaction/0.1"),
             reference(Some(r.id)),

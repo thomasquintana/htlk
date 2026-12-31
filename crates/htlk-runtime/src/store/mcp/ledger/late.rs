@@ -33,6 +33,10 @@ impl Ledger<'_> {
             Value::Bytes(protection),
         ]);
         self.set(&domain(id), &key.to_string(), value).await?;
+        if r.settlement_digest == Some(key) {
+            let updated = self.record(id).await?;
+            self.save(&updated).await?;
+        }
         Ok((self, key))
     }
 

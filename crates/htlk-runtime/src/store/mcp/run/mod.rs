@@ -9,7 +9,7 @@ mod admission;
 mod recovery;
 pub(super) use accounting::{changes, release, reserve};
 pub(super) use admission::{Admission, admit, admit_from};
-pub(super) use recovery::validate;
+pub(super) use recovery::{validate, validate_from, validate_parent};
 
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {

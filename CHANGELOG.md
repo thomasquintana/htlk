@@ -19,6 +19,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   Settling an uncertain call releases concurrency without refunding the call.
 - Commit run-owned callback intent and completion together with the run, scope
   and invocation budgets they affect.
+- Check callback ancestry and reservations on recovery and resolve protection
+  metadata without loading the protected request or reply.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Keep dependent pure decisions in a bounded private scheduling context until publication.
 - Introduce transactional execution authority for portable manifest publication.
