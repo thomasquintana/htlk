@@ -66,9 +66,8 @@ impl portable::Handle {
             }
             for (key, head) in page {
                 after = Some(key.id);
-                let manifest = self.storage.identify(key, head).await?;
-                if !manifest.status.is_terminal() {
-                    visit(manifest.stream.run, head.eligible_ms);
+                if let Some(run) = self.storage.discover(key, head).await? {
+                    visit(run, head.eligible_ms);
                 }
             }
         }

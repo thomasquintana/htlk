@@ -51,6 +51,7 @@ pub struct PortableStore {
     blobs: Blobs,
     limits: Limits,
     checkpoints: CheckpointPolicy,
+    inspection: std::sync::Arc<inspection::Recent>,
 }
 
 /// A verified committed context, bound to its originating authority. Consumed
@@ -184,6 +185,7 @@ impl PortableStore {
             blobs,
             limits,
             checkpoints: CheckpointPolicy::default(),
+            inspection: Default::default(),
         })
     }
 

@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Read portable headers from their exact committed inspection revision. Reuse
+  bounded discovery and change metadata, and combine PostgreSQL control writes.
+
 - Upload independent inspection records and index pages in bounded parallel
   groups before sealing each portable manifest.
 

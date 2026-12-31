@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::runtime::Handle;
-use tokio_postgres::{Client, GenericClient, Transaction};
+use tokio_postgres::{Client, GenericClient, Transaction, types::Type};
 
 struct Shared {
     namespace: String,
@@ -96,7 +96,9 @@ async fn current(
 ) -> Result<BTreeMap<Key, Head>> {
     let names: BTreeMap<_, _> = keys.map(|key| (identity(key), key)).collect();
     let ids: Vec<_> = names.keys().collect();
-    let rows = db.query("SELECT identity,head FROM htlk_authority_heads WHERE namespace=$1 AND identity=ANY($2)", &[&ns,&ids]).await.map_err(database)?;
+    let rows = db.query_typed(
+        "SELECT identity,head FROM htlk_authority_heads WHERE namespace=$1 AND identity=ANY($2)",
+        &[(&ns,Type::TEXT),(&ids,Type::TEXT_ARRAY)]).await.map_err(database)?;
     let mut heads = BTreeMap::new();
     for row in rows {
         let name: &str = row.try_get(0).map_err(database)?;
@@ -112,9 +114,9 @@ async fn current(
 
 async fn lookup(db: &impl GenericClient, ns: &str, id: Digest) -> Result<Option<Receipt>> {
     let row = db
-        .query_opt(
+        .query_typed_opt(
             "SELECT control FROM htlk_authority_commits WHERE namespace=$1 AND request_id=$2",
-            &[&ns, &id.to_string()],
+            &[(&ns, Type::TEXT), (&id.to_string(), Type::TEXT)],
         )
         .await
         .map_err(database)?;
@@ -127,13 +129,11 @@ async fn lookup(db: &impl GenericClient, ns: &str, id: Digest) -> Result<Option<
 }
 
 async fn lock(tx: &Transaction<'_>, ns: &str) -> Result<Clock> {
-    tx.batch_execute("SET LOCAL synchronous_commit = on")
-        .await
-        .map_err(database)?;
     let row = tx
-        .query_one(
-            "SELECT serial,position,time_ms FROM htlk_authority WHERE namespace=$1 FOR UPDATE",
-            &[&ns],
+        .query_typed_one(
+            "SELECT serial,position,time_ms,set_config('synchronous_commit','on',true)
+             FROM htlk_authority WHERE namespace=$1 FOR UPDATE",
+            &[(&ns, Type::TEXT)],
         )
         .await
         .map_err(database)?;
@@ -152,13 +152,18 @@ async fn accept(
 ) -> Result<Receipt> {
     let tx = client.transaction().await.map_err(database)?;
     let watermark = lock(&tx, ns).await?;
-    if let Some(receipt) = lookup(&tx, ns, p.request.id).await? {
+    // Both reads must start after the lock statement: its original snapshot
+    // could precede the release of a concurrent publisher's row lock.
+    let (receipt, heads) = tokio::join!(
+        lookup(&tx, ns, p.request.id),
+        current(&tx, ns, p.changes.keys().copied())
+    );
+    if let Some(receipt) = receipt? {
         return super::decision::reconcile(Some(receipt), p.request)?.ok_or(StoreError::Corrupt);
     }
-    let heads = current(&tx, ns, p.changes.keys().copied()).await?;
     let view = View {
         clock: watermark,
-        heads,
+        heads: heads?,
         ..View::default()
     };
     let commit = prepare(&view, &p, clock)?;
@@ -181,33 +186,27 @@ async fn write(tx: &Transaction<'_>, ns: &str, commit: &Commit) -> Result<()> {
         )?);
         times.push(head.eligible_ms);
     }
-    tx.execute("WITH changes AS (
+    let r = commit.receipt;
+    let control = format::encode(ns, None, commit)?;
+    tx.query_typed_one("WITH changes AS (
             SELECT * FROM unnest($2::text[],$3::bytea[],$4::bigint[],$5::boolean[])
             WITH ORDINALITY AS c(identity,head,eligible_ms,created,n)
         ), history AS (
             INSERT INTO htlk_authority_history(namespace,position,identity,head,created)
             SELECT $1,$6,identity,head,created FROM changes WHERE identity LIKE 'run:%' ORDER BY n
+        ), heads AS (
+            INSERT INTO htlk_authority_heads SELECT $1,identity,head,eligible_ms FROM changes
+            ON CONFLICT(namespace,identity) DO UPDATE SET head=excluded.head,eligible_ms=excluded.eligible_ms
+        ), receipt AS (
+            INSERT INTO htlk_authority_commits VALUES($1,$7,$6,$8,$9)
         )
-        INSERT INTO htlk_authority_heads SELECT $1,identity,head,eligible_ms FROM changes
-        ON CONFLICT(namespace,identity) DO UPDATE SET head=excluded.head,eligible_ms=excluded.eligible_ms",
-        &[&ns,&keys,&heads,&times,&created,&commit.receipt.position]).await.map_err(database)?;
-    let r = commit.receipt;
-    let control = format::encode(ns, None, commit)?;
-    tx.execute(
-        "INSERT INTO htlk_authority_commits VALUES($1,$2,$3,$4,$5)",
+        UPDATE htlk_authority SET serial=$7,position=$6,time_ms=$10 WHERE namespace=$1 RETURNING serial",
         &[
-            &ns,
-            &r.serial,
-            &r.position,
-            &r.request.id.to_string(),
-            &control,
+            (&ns,Type::TEXT), (&keys,Type::TEXT_ARRAY), (&heads,Type::BYTEA_ARRAY),
+            (&times,Type::INT8_ARRAY), (&created,Type::BOOL_ARRAY), (&r.position,Type::INT8),
+            (&r.serial,Type::INT8), (&r.request.id.to_string(),Type::TEXT),
+            (&control,Type::BYTEA), (&r.time_ms,Type::INT8),
         ],
-    )
-    .await
-    .map_err(database)?;
-    tx.execute(
-        "UPDATE htlk_authority SET serial=$2,position=$3,time_ms=$4 WHERE namespace=$1",
-        &[&ns, &r.serial, &r.position, &r.time_ms],
     )
     .await
     .map_err(database)?;
@@ -218,9 +217,9 @@ impl super::Feed for Shared {
     fn watermark(&self) -> Result<(i64, i64, i64)> {
         let client = self.client.lock().map_err(|_| StoreError::Closed)?;
         let row = Handle::current()
-            .block_on(client.query_one(
+            .block_on(client.query_typed_one(
                 "SELECT serial,position,time_ms FROM htlk_authority WHERE namespace=$1",
-                &[&self.namespace],
+                &[(&self.namespace, Type::TEXT)],
             ))
             .map_err(database)?;
         Ok((
@@ -296,7 +295,7 @@ impl Backend for Shared {
                     History::Run(key) => {
                         let sql = format!("{select}position<=$2 AND identity=$3 ORDER BY position DESC LIMIT 1");
                         client
-                            .query(&sql, &[&self.namespace, &position, &identity(key)])
+                            .query_typed(&sql, &[(&self.namespace,Type::TEXT), (&position,Type::INT8), (&identity(key),Type::TEXT)])
                             .await
                     },
                     History::Created(after) | History::Changed(after) => {
@@ -310,7 +309,7 @@ impl Backend for Shared {
                         let sql = format!("SELECT * FROM ({select}{filter}ordinal>$3
                             ORDER BY ordinal LIMIT 128) candidates WHERE position<=$2 ORDER BY ordinal");
                         client
-                            .query(&sql, &[&self.namespace, &position, &after])
+                            .query_typed(&sql, &[(&self.namespace,Type::TEXT), (&position,Type::INT8), (&after,Type::INT8)])
                             .await
                     },
                 }
@@ -336,9 +335,9 @@ impl Backend for Shared {
         let prefix = format!("{}:", format::domain(domain));
         let start = after.map_or_else(|| prefix.clone(), |id| format!("{prefix}{id}"));
         let end = format!("{prefix}~");
-        let rows=Handle::current().block_on(client.query(
+        let rows=Handle::current().block_on(client.query_typed(
             "SELECT identity,head FROM htlk_authority_heads WHERE namespace=$1 AND identity COLLATE \"C\">$2 AND identity COLLATE \"C\"<$3 ORDER BY identity COLLATE \"C\" LIMIT 128",
-            &[&self.namespace,&start,&end])).map_err(database)?;
+            &[(&self.namespace,Type::TEXT),(&start,Type::TEXT),(&end,Type::TEXT)])).map_err(database)?;
         rows.into_iter()
             .map(|row| page_entry(domain, &prefix, row))
             .collect()
