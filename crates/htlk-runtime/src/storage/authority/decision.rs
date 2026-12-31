@@ -1,14 +1,9 @@
 //! Pure arbitration over the locked read set and a trusted time observation.
 use super::{
-    Change, CoordinatorClock, Domain, Head, Key, Lease, Ownership, Publication, Receipt, Request,
-    Result, StoreError, View,
+    Change, Commit, CoordinatorClock, Domain, Head, Lease, Ownership, Publication, Receipt,
+    Request, Result, StoreError, View,
 };
 use std::{collections::BTreeMap, time::Instant};
-
-pub(super) struct Commit {
-    pub receipt: Receipt,
-    pub heads: BTreeMap<Key, Head>,
-}
 
 pub(super) fn reconcile(receipt: Option<Receipt>, request: Request) -> Result<Option<Receipt>> {
     if receipt.is_some_and(|r| r.request != request) {

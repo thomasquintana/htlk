@@ -174,6 +174,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'storage/cache/downloads.rs',
     'storage/cache/resolver.rs',
     'storage/authority/mod.rs', 'storage/authority/decision.rs',
+    'storage/authority/outbox.rs',
     'storage/authority/format.rs', 'storage/authority/local.rs',
     'storage/authority/postgres.rs', 'storage/authority/schema.sql',
     'storage/publication/mod.rs', 'storage/publication/validation.rs', 'storage/publication/references.rs',

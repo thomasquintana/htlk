@@ -33,6 +33,7 @@ struct Local {
 #[derive(Default)]
 struct State {
     view: View,
+    log: Vec<Digest>,
     last: Option<Digest>,
 }
 
@@ -111,7 +112,8 @@ impl Local {
             let commit = format::decode(&self.namespace, state.last, &bytes)?;
             check(&state.view, serial, &commit)?;
             state.view.apply(commit);
-            state.last = Some(hash_bytes(&bytes));
+            state.log.push(hash_bytes(&bytes));
+            state.last = state.log.last().copied();
         }
         require(state.last == expected)?;
         self.directory.sync_all().map_err(io_error)?;
@@ -160,12 +162,70 @@ impl Local {
     fn append(&self, state: &mut State, commit: Commit) -> Result<()> {
         let bytes = format::encode(&self.namespace, state.last, &commit)?;
         let serial = commit.receipt.serial;
-        let digest = Some(hash_bytes(&bytes));
+        let digest = hash_bytes(&bytes);
         self.replace(&name(serial), &bytes)?;
-        self.advance(serial, digest)?;
+        self.advance(serial, Some(digest))?;
         state.view.apply(commit);
-        state.last = digest;
+        state.log.push(digest);
+        state.last = Some(digest);
         Ok(())
+    }
+}
+
+impl super::Feed for Local {
+    fn watermark(&self) -> Result<(i64, i64)> {
+        let clock = self.lock()?.as_ref().ok_or(StoreError::Closed)?.view.clock;
+        Ok((clock.serial, clock.position))
+    }
+
+    fn event(&self, serial: i64) -> Result<Option<Commit>> {
+        let index = usize::try_from(serial - 1).map_err(|_| StoreError::Invalid)?;
+        let (expected, prior) = {
+            let guard = self.lock()?;
+            let state = guard.as_ref().ok_or(StoreError::Closed)?;
+            let Some(&id) = state.log.get(index) else {
+                return Ok(None);
+            };
+            (id, index.checked_sub(1).map(|i| state.log[i]))
+        };
+        let bytes = read(&self.root.join(name(serial)))?;
+        require(hash_bytes(&bytes) == expected)?;
+        format::decode(&self.namespace, prior, &bytes).map(Some)
+    }
+
+    fn offset(&self, consumer: Digest, expected: Option<i64>) -> Result<i64> {
+        let guard = self.lock()?;
+        let serial = guard.as_ref().ok_or(StoreError::Closed)?.view.clock.serial;
+        let file = format!("offset-{consumer}.cbor");
+        let current = self.read_offset(&file, consumer)?;
+        let next = super::outbox::advance(current, expected, serial)?;
+        if current != next {
+            let data = Value::Array(vec![
+                text("htlk.offset/0.1"),
+                text(&self.namespace),
+                reference(Some(consumer)),
+                Value::Integer(next),
+            ]);
+            self.replace(&file, &cbor::encode(&data, &Limits::default())?)?;
+        }
+        Ok(next)
+    }
+}
+
+impl Local {
+    fn read_offset(&self, file: &str, consumer: Digest) -> Result<i64> {
+        let path = self.root.join(file);
+        if !path.try_exists().map_err(io_error)? {
+            return Ok(0);
+        }
+        let value = cbor::decode(&read(&path)?, &Limits::default())?;
+        let [kind, ns, id, n] = fields(&value)?;
+        require(
+            kind == &text("htlk.offset/0.1")
+                && ns == &text(&self.namespace)
+                && id == &reference(Some(consumer)),
+        )?;
+        number(n)
     }
 }
 

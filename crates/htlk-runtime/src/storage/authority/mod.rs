@@ -14,11 +14,14 @@ use std::{
 
 mod decision;
 mod format;
+mod outbox;
+pub use outbox::Notification;
 #[cfg(unix)]
 mod local;
 #[cfg(feature = "postgres")]
 mod postgres;
-use decision::{Commit, prepare};
+use decision::prepare;
+use outbox::{Feed, Notification as Commit};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -164,6 +167,8 @@ struct Clock {
 
 #[derive(Default)]
 struct View {
+    memory_log: Vec<Commit>,
+    offsets: BTreeMap<Digest, i64>,
     clock: Clock,
     heads: BTreeMap<Key, Head>,
     receipts: BTreeMap<Digest, Receipt>,
@@ -185,7 +190,7 @@ impl View {
     }
 }
 
-trait Backend: Send + Sync {
+trait Backend: Send + Sync + Feed {
     fn head(&self, key: Key) -> Result<Option<Head>>;
 
     fn receipt(&self, id: Digest) -> Result<Option<Receipt>>;
@@ -298,6 +303,9 @@ impl Backend for Mutex<View> {
         let mut view = self.lock().map_err(|_| StoreError::Closed)?;
         let commit = prepare(&view, &proposal, clock)?;
         let receipt = commit.receipt;
+        if !commit.heads.is_empty() {
+            view.memory_log.push(commit.clone());
+        }
         view.apply(commit);
         Ok(receipt)
     }

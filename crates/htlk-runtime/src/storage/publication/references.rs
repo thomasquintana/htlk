@@ -30,21 +30,27 @@ impl Prepared {
                     self.manifest.segment,
                 )
                 .await?;
-            match key.family {
-                RecordFamily::Artifact => {
-                    let object = self.artifact(store, &key, payload).await?;
-                    root = index
-                        .insert(Some(root), IndexKey::Artifact(&key.id), object)
-                        .await?;
-                },
-                RecordFamily::Tombstone => {
-                    require(entry.event == crate::store::JournalEvent::ArtifactExpired)?;
-                    self.protect(store, &key.id, true).await?;
-                },
-                _ => {},
+            if let Some(object) = self.reference_write(store, &key, payload).await? {
+                root = index
+                    .insert(Some(root), IndexKey::Artifact(&key.id), object)
+                    .await?;
             }
         }
         Ok(root)
+    }
+
+    async fn reference_write(
+        &mut self,
+        store: &PortableStore,
+        key: &RecordKey,
+        payload: &Value,
+    ) -> Result<Option<Digest>> {
+        match key.family {
+            RecordFamily::Artifact => return self.artifact(store, key, payload).await.map(Some),
+            RecordFamily::Tombstone => self.protect(store, &key.id, true).await?,
+            _ => {},
+        }
+        Ok(None)
     }
 
     async fn artifact(

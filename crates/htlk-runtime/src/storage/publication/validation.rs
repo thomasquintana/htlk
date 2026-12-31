@@ -32,9 +32,7 @@ impl Validation {
                 Some(current) => current.apply(entry, limits)?,
                 None => state = Some(ReplayState::begin(entry, limits)?),
             }
-            for write in writes(entry)? {
-                window.constrain(write)?;
-            }
+            window.check_entry(entry)?;
         }
         Ok(Self {
             state: state.ok_or(StoreError::Invalid)?,
@@ -137,6 +135,17 @@ pub(super) fn record(write: &Value) -> Result<(RecordKey, i64, &Value)> {
 }
 
 impl PublicationWindow {
+    fn check_entry(&mut self, entry: &JournalEntry) -> Result<()> {
+        for write in writes(entry)? {
+            let (key, _, _) = record(write)?;
+            if key.family == RecordFamily::Tombstone {
+                require(entry.event == JournalEvent::ArtifactExpired)?;
+            }
+            self.constrain(write)?;
+        }
+        Ok(())
+    }
+
     fn constrain(&mut self, write: &Value) -> Result<()> {
         let (key, _, value) = record(write)?;
         let Value::Map(map) = value else {

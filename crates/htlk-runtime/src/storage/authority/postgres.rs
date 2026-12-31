@@ -159,7 +159,7 @@ async fn accept(
     let view = View {
         clock: watermark,
         heads,
-        receipts: BTreeMap::new(),
+        ..View::default()
     };
     let commit = prepare(&view, &p, clock)?;
     write(&tx, ns, &commit).await?;
@@ -203,6 +203,76 @@ async fn write(tx: &Transaction<'_>, ns: &str, commit: &Commit) -> Result<()> {
     .await
     .map_err(database)?;
     Ok(())
+}
+
+impl super::Feed for Shared {
+    fn watermark(&self) -> Result<(i64, i64)> {
+        let client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        let row = Handle::current()
+            .block_on(client.query_one(
+                "SELECT serial,position FROM htlk_authority WHERE namespace=$1",
+                &[&self.namespace],
+            ))
+            .map_err(database)?;
+        Ok((
+            row.try_get(0).map_err(database)?,
+            row.try_get(1).map_err(database)?,
+        ))
+    }
+
+    fn event(&self, serial: i64) -> Result<Option<Commit>> {
+        let client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        let row=Handle::current().block_on(client.query_one("SELECT a.serial,c.control FROM htlk_authority a LEFT JOIN htlk_authority_commits c ON a.namespace=c.namespace AND c.serial=$2 WHERE a.namespace=$1",&[&self.namespace,&serial])).map_err(database)?;
+        if serial > row.try_get::<_, i64>(0).map_err(database)? {
+            return Ok(None);
+        }
+        let commit = format::decode(&self.namespace, None, row.try_get(1).map_err(database)?)?;
+        require(commit.receipt.serial == serial)?;
+        Ok(Some(commit))
+    }
+
+    fn offset(&self, consumer: Digest, expected: Option<i64>) -> Result<i64> {
+        let mut client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        Handle::current().block_on(offset(
+            &mut client,
+            &self.namespace,
+            &consumer.to_string(),
+            expected,
+        ))
+    }
+}
+
+async fn offset(
+    client: &mut Client,
+    ns: &str,
+    consumer: &str,
+    expected: Option<i64>,
+) -> Result<i64> {
+    let Some(n) = expected else {
+        let row=client.query_one("SELECT COALESCE((SELECT serial FROM htlk_authority_offsets WHERE namespace=$1 AND consumer=$2),0)",&[&ns,&consumer]).await.map_err(database)?;
+        return row.try_get(0).map_err(database);
+    };
+    let tx = client.transaction().await.map_err(database)?;
+    tx.batch_execute("SET LOCAL synchronous_commit = on")
+        .await
+        .map_err(database)?;
+    let updated = tx
+        .execute(
+            "INSERT INTO htlk_authority_offsets AS o
+        SELECT $1,$2,$3 FROM htlk_authority_commits
+        WHERE namespace=$1 AND serial=$3 AND ($4::bigint=0 OR EXISTS
+            (SELECT 1 FROM htlk_authority_offsets WHERE namespace=$1 AND consumer=$2))
+        ON CONFLICT(namespace,consumer) DO UPDATE SET serial=excluded.serial
+        WHERE o.serial IN ($4,$3)",
+            &[&ns, &consumer, &(n + 1), &n],
+        )
+        .await
+        .map_err(database)?;
+    if updated != 1 {
+        return Err(StoreError::Conflict);
+    }
+    tx.commit().await.map_err(|_| StoreError::CommitUnknown)?;
+    Ok(n + 1)
 }
 
 impl Backend for Shared {

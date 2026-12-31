@@ -25,3 +25,11 @@ CREATE TABLE htlk_authority_commits (
     UNIQUE(namespace, request_id)
 );
 CREATE INDEX htlk_positions ON htlk_authority_commits(namespace, position, serial);
+
+CREATE TABLE htlk_authority_offsets (
+    namespace TEXT NOT NULL REFERENCES htlk_authority(namespace),
+    consumer TEXT NOT NULL,
+    serial BIGINT NOT NULL CHECK (serial > 0),
+    PRIMARY KEY(namespace,consumer),
+    FOREIGN KEY(namespace,serial) REFERENCES htlk_authority_commits(namespace,serial)
+);

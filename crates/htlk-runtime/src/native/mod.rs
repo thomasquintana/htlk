@@ -292,6 +292,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../storage/cache/resolver.rs"),
     include_bytes!("../storage/authority/mod.rs"),
     include_bytes!("../storage/authority/decision.rs"),
+    include_bytes!("../storage/authority/outbox.rs"),
     include_bytes!("../storage/authority/format.rs"),
     include_bytes!("../storage/authority/local.rs"),
     include_bytes!("../storage/authority/postgres.rs"),

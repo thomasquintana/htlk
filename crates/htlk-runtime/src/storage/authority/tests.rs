@@ -51,6 +51,7 @@ async fn postgres_clients_observe_one_owner_and_one_winning_publication() {
         (Ok(_), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(_))
     ));
     assert_eq!(a.head(run()).await.unwrap(), b.head(run()).await.unwrap());
+    feed(&a, &b).await;
     connect()
         .await
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -73,6 +74,7 @@ async fn reopening_recovers_only_the_durable_prefix_and_rejects_damage() {
             .is_err()
     );
     conformance(&original, &clock).await;
+    original.offset(id(8), Some(0)).await.unwrap();
     let committed = original.head(run()).await.unwrap();
     drop(original);
     fs::write(root.join(".pending"), b"incomplete").unwrap();
@@ -86,6 +88,8 @@ async fn reopening_recovers_only_the_durable_prefix_and_rejects_damage() {
         .await
         .unwrap();
     assert_eq!(restored.head(run()).await.unwrap(), committed);
+    assert_eq!(restored.offset(id(8), None).await.unwrap(), 1);
+    assert_eq!(restored.notification(4).await.unwrap(), None);
     let request = publication(1, None, Ownership::Unowned).request;
     assert_eq!(
         restored.reconcile(request).await.unwrap().unwrap().serial,
@@ -100,6 +104,7 @@ async fn reopening_recovers_only_the_durable_prefix_and_rejects_damage() {
             .serial,
         4
     );
+    feed(&restored, &restored).await;
     drop(restored);
     fs::write(root.join("0000000000000000002.cbor"), [0]).unwrap();
     assert!(
@@ -152,6 +157,59 @@ async fn time_fences_and_original_receipts_survive_successors() {
     assert!(ExecutionAuthority::ephemeral("../", clock.clone()).is_err());
     let authority = ExecutionAuthority::ephemeral("ns", clock.clone()).unwrap();
     conformance(&authority, &clock).await;
+    feed(&authority, &authority).await;
+}
+
+async fn feed(a: &ExecutionAuthority, b: &ExecutionAuthority) {
+    let (serial, position) = a.watermark().await.unwrap();
+    let mut change = publication(9, None, Ownership::Unowned);
+    let binding = Key {
+        domain: Domain::Binding,
+        id: id(9),
+    };
+    let other = Key {
+        domain: Domain::Run,
+        id: id(19),
+    };
+    let update = change.changes[&run()];
+    change.changes.insert(binding, update);
+    change.changes.insert(other, update);
+    assert_eq!(a.publish(change.clone()).await, Err(StoreError::Conflict));
+    assert_eq!(b.head(binding).await.unwrap(), None);
+    assert_eq!(b.head(other).await.unwrap(), None);
+    assert_eq!(b.notification(serial + 1).await.unwrap(), None);
+    change.changes.remove(&run());
+    let third = Key {
+        domain: Domain::Run,
+        id: id(29),
+    };
+    change.changes.insert(third, update);
+    let receipt = a.publish(change).await.unwrap();
+    let notification = b.notification(serial + 1).await.unwrap().unwrap();
+    assert_eq!(notification.receipt, receipt);
+    assert_eq!(receipt.position, position + 1);
+    assert_eq!(notification.heads.len(), 3);
+    for key in [third, other, binding] {
+        assert_eq!(notification.heads[&key].object, id(9));
+    }
+    let mut only = publication(10, None, Ownership::Unowned);
+    only.changes.clear();
+    only.changes.insert(
+        Key {
+            domain: Domain::Owner,
+            id: id(11),
+        },
+        update,
+    );
+    assert_eq!(a.publish(only).await.unwrap().position, position + 1);
+    assert_eq!(b.offset(id(12), Some(1)).await, Err(StoreError::Conflict));
+    assert_eq!(a.offset(id(12), Some(0)).await.unwrap(), 1);
+    assert_eq!(b.offset(id(12), Some(0)).await.unwrap(), 1);
+    assert_eq!(b.offset(id(12), Some(1)).await.unwrap(), 2);
+    assert_eq!(a.offset(id(12), None).await.unwrap(), 2);
+    assert_eq!(b.offset(id(13), None).await.unwrap(), 0);
+    assert_eq!(a.offset(id(12), Some(0)).await, Err(StoreError::Conflict));
+    assert_eq!(b.watermark().await.unwrap(), (serial + 2, position + 1));
 }
 
 async fn conformance(authority: &ExecutionAuthority, clock: &Time) {
