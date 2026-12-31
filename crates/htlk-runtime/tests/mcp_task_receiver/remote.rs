@@ -1,6 +1,10 @@
 //! An outbound creation, its acknowledgment and the final operation have separate evidence.
 use super::*;
 
+#[cfg(unix)]
+#[path = "remote/restart.rs"]
+mod restart;
+
 fn address(f: &Fixture) -> McpRemoteTaskAddress {
     McpRemoteTaskAddress {
         session: f.session.id,
