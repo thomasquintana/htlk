@@ -87,6 +87,11 @@ async fn ready(labels: SecurityLabels) -> (Arc<Runtime>, RunLease, Arc<Grants>, 
 
 #[actix::test]
 async fn stale_snapshot_proposal_cannot_commit_and_replay_never_reissues_the_query() {
+    observation().await;
+    PARTITION.scope(partition, observation()).await;
+}
+
+async fn observation() {
     let labels = SecurityLabels::new(vec!["confidential".into()], &Limits::default()).unwrap();
     let (runtime, lease, grants, state) = ready(labels).await;
     let node = &state.definition.fields().nodes[0];
@@ -149,6 +154,11 @@ async fn expired_processing_cannot_dispatch_and_a_replaced_owner_cannot_publish(
 
 #[actix::test]
 async fn cancelling_before_acceptance_fences_the_in_flight_observation() {
+    cancel().await;
+    PARTITION.scope(partition, cancel()).await;
+}
+
+async fn cancel() {
     use crate::execution::control::{Target, stop};
     let labels = SecurityLabels::new(vec!["private".into()], &Limits::default()).unwrap();
     let (runtime, lease, _, state) = ready(labels).await;

@@ -16,6 +16,10 @@ struct Reader {
 impl Reader {
     async fn new() -> Self {
         let store = Store::in_memory(StoreConfig::default()).await.unwrap();
+        Self::open(store).await
+    }
+
+    async fn open(store: Store) -> Self {
         let admitted = graph(&store, "workflow.inspection").await;
         let owner = run(&store, &admitted, "source").await;
         let artifact = artifacts::publish(&store, &admitted, &owner).await;
@@ -210,7 +214,11 @@ async fn run_inputs_have_no_producer_and_the_root_is_an_execution_child() {
 
 #[actix::test]
 async fn workflow_artifact_content_requires_current_grant_and_accumulates_source_labels() {
-    let r = Reader::new().await;
+    check_artifact(Reader::new().await).await;
+    check_artifact(Reader::open(portable().0).await).await;
+}
+
+async fn check_artifact(r: Reader) {
     let mut args = vec![
         r.pin(),
         ("reference", r.token()),
@@ -254,7 +262,11 @@ async fn workflow_artifact_content_requires_current_grant_and_accumulates_source
 
 #[actix::test]
 async fn workflow_pages_keep_history_and_change_continuations_separate() {
-    let r = Reader::new().await;
+    check_pages(Reader::new().await).await;
+    check_pages(Reader::open(portable().0).await).await;
+}
+
+async fn check_pages(r: Reader) {
     let page = r.read(Q::ReadHistory, &[r.pin()]).await;
     assert_eq!(get(&items(&page)[0], "sequence"), &Value::Integer(1));
     let cursor = get(&page, "next").clone();

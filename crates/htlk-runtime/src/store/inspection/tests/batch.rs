@@ -35,7 +35,8 @@ pub(super) async fn batch_abort_contract(store: &Store) {
     );
     assert_eq!(store.pending_outbox(100).await.unwrap(), pending);
     commit_batch(store, &lease, seq).await;
-    let after = check_publication(store, run, &before, &key).await;
+    let after = check_publication(store, &run, &before, &key).await;
+    check_rows(store, run).await;
     check_receipts(store, &lease, seq).await;
     check_notices(store, &lease, seq, pending, &after).await;
 }
@@ -115,9 +116,55 @@ async fn commit_batch(store: &Store, lease: &RunLease, seq: i64) {
     );
 }
 
+#[actix::test]
+async fn portable_pure_batch_exposes_only_its_final_revision_at_one_position() {
+    struct Clock;
+    impl crate::clock::CoordinatorClock for Clock {
+        fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+            Ok(11)
+        }
+    }
+    let storage = crate::storage::PortableStore::ephemeral(
+        "batch",
+        std::sync::Arc::new(Clock),
+        Limits::default(),
+    )
+    .unwrap();
+    let store = Store::portable(storage, Default::default(), Default::default()).unwrap();
+    let run = seed("batch");
+    store.create_run(run.clone()).await.unwrap();
+    assert_eq!(
+        store.create_run(run.clone()).await,
+        Err(StoreError::Conflict)
+    );
+    let lease = store
+        .acquire(&run.run_id, "owner".into(), 10, 100)
+        .await
+        .unwrap();
+    let before = store
+        .open_inspection_snapshot(&run.run_id, None)
+        .await
+        .unwrap();
+    commit_batch(&store, &lease, before.header().sequence).await;
+    let key = write("candidate", None, 1).key;
+    let after = check_publication(&store, &run, &before, &key).await;
+    let page = store
+        .inspection_record_page(&after, key.family, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].record.revision, 2);
+    let journal = store
+        .inspection_journal(&after, before.header().sequence, 2)
+        .await
+        .unwrap();
+    assert_eq!(journal.len(), 2);
+    assert_eq!(journal[1].sequence, after.header().sequence);
+}
+
 async fn check_publication(
     store: &Store,
-    run: RunSeed,
+    run: &RunSeed,
     before: &InspectionSnapshot,
     key: &RecordKey,
 ) -> InspectionSnapshot {
@@ -154,9 +201,12 @@ async fn check_publication(
         store.inspection_record(&after, key).await.unwrap().payload,
         Value::Integer(2)
     );
+    after
+}
+
+async fn check_rows(store: &Store, run: RunSeed) {
     let counts = store.connection.read(move |db| db.query_row("SELECT (SELECT count(*) FROM inspection_record_keys WHERE run_id=?1),(SELECT count(*) FROM inspection_changes v JOIN inspection_record_keys k USING(record_number) WHERE k.run_id=?1)", [run.run_id.as_str()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))).await.unwrap();
     assert_eq!(counts, (1, 1));
-    after
 }
 
 async fn check_receipts(store: &Store, lease: &RunLease, seq: i64) {
