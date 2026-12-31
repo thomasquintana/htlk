@@ -7,6 +7,8 @@ use super::{
 };
 use crate::{records::RunStatus, store::StoreError};
 use htlk_executable::digest::Digest;
+mod worker;
+pub use worker::{CatalogWorker, Progress};
 #[cfg(feature = "postgres")]
 mod postgres;
 #[cfg(feature = "postgres")]

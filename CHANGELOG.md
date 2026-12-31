@@ -46,6 +46,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   and run statuses, counts and references without copying execution payloads.
 - Add a separate PostgreSQL reporting schema with atomic progress, duplicate
   delivery handling and per-graph lifecycle totals.
+- Deliver bounded reporting batches independently with lag, restartable
+  consumer offsets and rebuilds from an empty catalog.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.

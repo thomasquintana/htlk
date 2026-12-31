@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod worker;
 use crate::storage::publication::tests::{Fixed, start};
 use htlk_executable::{cbor::Limits, digest::hash_bytes};
 use std::sync::Arc;
