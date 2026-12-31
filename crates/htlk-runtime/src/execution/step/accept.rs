@@ -168,8 +168,7 @@ impl Acceptance<'_> {
         let value = if let Some(value) = map(value)?.get("value") {
             value.clone()
         } else {
-            runtime
-                .read_artifact(&scope.context, entry(value)?.ok_or_else(err)?)
+            selected_value(runtime, &scope.context, entry(value)?.ok_or_else(err)?)
                 .await?
                 .value
         };

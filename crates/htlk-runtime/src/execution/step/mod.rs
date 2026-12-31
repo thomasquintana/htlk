@@ -105,6 +105,9 @@ async fn commit_with_blobs(
     if PURE_DRAFT.try_with(|_| ()).is_ok() {
         return PURE_DRAFT.with(|draft| {
             let mut draft = draft.borrow_mut();
+            if draft.barrier {
+                return Err(StoreError::Conflict.into());
+            }
             for blob in blobs {
                 draft.stage(blob)?;
             }
@@ -124,6 +127,7 @@ struct PureDraft {
     barrier: bool,
     steps: Vec<Transition>,
     blobs: Vec<PreparedArtifact>,
+    by_id: BTreeMap<ArtifactId, usize>,
     bytes: usize,
     oversize: bool,
 }
@@ -171,7 +175,11 @@ impl PureDraft {
     }
 
     fn stage(&mut self, artifact: PreparedArtifact) -> Result<(), RuntimeError> {
-        self.charge(artifact.bytes().len())?;
+        self.charge(artifact.bytes().len().saturating_add(128))?;
+        let id = artifact.metadata().artifact_id();
+        if self.by_id.insert(id, self.blobs.len()).is_some() {
+            return Err(StoreError::Conflict.into());
+        }
         self.blobs.push(artifact);
         Ok(())
     }
@@ -186,6 +194,50 @@ impl PureDraft {
             payload: write.payload.clone(),
         })
     }
+}
+
+/// Only calculation code may borrow private outputs. Host reads, inspection
+/// and dispatch always go through committed storage.
+pub(super) fn selected(
+    reader: &crate::artifact::access::ArtifactReader,
+    context: &HostContext,
+    id: ArtifactId,
+) -> Option<Result<crate::artifact::AuthorizedValue, RuntimeError>> {
+    let proposal = PURE_DRAFT
+        .try_with(|cell| {
+            let mut draft = cell.borrow_mut();
+            if let Some(&index) = draft.by_id.get(&id) {
+                return Some(Ok((index, draft.blobs[index].metadata().clone())));
+            }
+            if !draft.steps.is_empty() {
+                draft.barrier = true;
+                return Some(Err(StoreError::Conflict.into()));
+            }
+            None
+        })
+        .ok()
+        .flatten()?;
+    Some(proposal.and_then(|(index, metadata)| {
+        reader.authorize(context, &metadata)?;
+        PURE_DRAFT.with(|cell| {
+            let draft = cell.borrow();
+            let bytes = draft.blobs[index].bytes();
+            let value = metadata.verify_value(bytes, reader.limits())?;
+            Ok(crate::artifact::AuthorizedValue { metadata, value })
+        })
+    }))
+}
+
+pub(super) async fn selected_value(
+    runtime: &Runtime,
+    context: &HostContext,
+    id: ArtifactId,
+) -> Result<crate::artifact::AuthorizedValue, RuntimeError> {
+    let reader = runtime.artifact_reader();
+    if let Some(value) = selected(&reader, context, id) {
+        return value;
+    }
+    reader.read(context, id).await
 }
 
 async fn commit_one(

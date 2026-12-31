@@ -125,30 +125,20 @@ impl Tick<'_> {
             // index only before the first decision (checked by the caller).
             let pending =
                 InvocationCheckpoint::parse(record, &self.runtime.config.limits)?.is_pending();
-            if !pending {
-                return self.flush_active(scope, node, record).await;
-            }
-            if admit(self.runtime, self.lease, scope, node, record).await? {
+            let changed = if pending {
+                admit(self.runtime, self.lease, scope, node, record).await?
+            } else if matches!(node.fields().operation, Operation::Eval(_)) {
+                operate(self.runtime, self.lease, scope, node, record).await?
+            } else {
+                return Ok(false);
+            };
+            if changed {
                 let proposed = PURE_DRAFT.with(|draft| draft.borrow().record(&record.key));
                 scope
                     .nodes
                     .extend(proposed.map(|record| (node.id().clone(), record)));
                 return Ok(true);
             }
-        }
-        Ok(false)
-    }
-
-    async fn flush_active(
-        &self,
-        scope: &ScopeState,
-        node: &Node,
-        record: &StoredRecord,
-    ) -> Result<bool, RuntimeError> {
-        // Flush before any external/control operation and before
-        // another decision could read newly produced artifact bytes.
-        if matches!(node.fields().operation, Operation::Eval(_)) {
-            operate(self.runtime, self.lease, scope, node, record).await?;
         }
         Ok(false)
     }

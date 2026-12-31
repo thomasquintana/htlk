@@ -1,6 +1,84 @@
 use super::super::schedule::Tick;
 use super::*;
 
+fn chain() -> Scope {
+    let limits = &Limits::default();
+    let mut fields = review_scope(limits).fields().clone();
+    let mut producer = NodeFields::new(
+        "review".parse().unwrap(),
+        Operation::Eval(Expression::literal(ScalarLiteral::Boolean(true))),
+    );
+    producer.outputs = ports("value", BuiltinType::Boolean);
+    let index = fields
+        .nodes
+        .iter()
+        .position(|n| n.id().as_str() == "review")
+        .unwrap();
+    fields.nodes[index] = Node::new(producer, limits).unwrap();
+    fields
+        .edges
+        .retain(|edge| !matches!(edge.source(), EdgeSource::Input(_)));
+    Scope::new(fields, limits).unwrap()
+}
+
+#[actix::test]
+async fn producer_and_dependent_eval_finish_without_storage_or_public_visibility() {
+    let (runtime, _, lease) = start_scope(chain(), 65536).await;
+    tick(runtime.clone(), lease.clone(), 1).await.unwrap();
+    let scope = root_state(&runtime, &lease).await;
+    let header = runtime.store.run_header(lease.run_id()).await.unwrap();
+    runtime.store.clone().close().await.unwrap();
+    let reducer = Tick {
+        runtime: &runtime,
+        lease: &lease,
+        now: 1000,
+        sequence: header.sequence,
+        pure_batch_steps: 8,
+    };
+    let draft = PureDraft {
+        observed: 1000,
+        max_bytes: 65536,
+        ..Default::default()
+    };
+    let mut plan =
+        std::pin::pin!(PURE_DRAFT.scope(draft.into(), Box::pin(reducer.plan(&scope, 0))));
+    plan.as_mut().await.unwrap();
+    let draft = plan.as_mut().take_value().unwrap().into_inner();
+    assert_eq!(draft.blobs.len(), 2);
+    let first = draft.blobs[0].metadata().artifact_id();
+    let second = &draft.blobs[1];
+    assert_eq!(second.metadata().input_artifact_ids(), &[first]);
+    assert_eq!(
+        second
+            .metadata()
+            .verify_value(second.bytes(), &runtime.config.limits)
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert!(scope.nodes.values().all(|record| !record.final_record));
+    assert!(
+        scope
+            .nodes
+            .values()
+            .all(|record| draft.record(&record.key).unwrap().final_record)
+    );
+}
+
+#[actix::test]
+async fn dependent_outputs_share_one_physical_position_and_replay_individually() {
+    let (runtime, _, lease) = start_scope(chain(), 65536).await;
+    tick(runtime.clone(), lease.clone(), 1).await.unwrap();
+    let before = runtime.store.run_header(lease.run_id()).await.unwrap();
+    let writes = runtime.store.write_metrics().operations;
+    tick(runtime.clone(), lease.clone(), 8).await.unwrap();
+    assert_eq!(runtime.store.write_metrics().operations, writes + 1);
+    let scope = root_state(&runtime, &lease).await;
+    assert!(scope.nodes.values().all(|record| record.final_record));
+    let after = runtime.store.run_header(lease.run_id()).await.unwrap();
+    assert_eq!(after.sequence, before.sequence + 7);
+    assert_replay(&runtime, &lease).await;
+}
+
 #[actix::test]
 async fn resident_guard_and_admission_do_not_need_a_live_connection() {
     let (runtime, _, lease) = start_scope(large_output(), 8 * 1024 * 1024).await;
