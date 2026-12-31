@@ -19,6 +19,9 @@ impl SqliteStore {
         timestamp(now_ms)?;
         validate_keys(&intent.uri, &intent.subscriber, &self.config.limits)?;
         validate_budget(budget, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| tx.subscribe(&intent, budget)).await;
+        }
         self.subscription_write(owner, now_ms, move |write| write.set(intent, budget))
             .await
     }
@@ -39,6 +42,12 @@ impl SqliteStore {
         host_owner(owner)?;
         timestamp(now_ms)?;
         validate_budget(budget, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.claim_subscription(id, session, budget)
+            })
+            .await;
+        }
         self.subscription_write(owner, now_ms, move |write| {
             let record = write.current(id, session)?;
             claim(
@@ -70,6 +79,12 @@ impl SqliteStore {
         host_owner(owner)?;
         timestamp(now_ms)?;
         validate_budget(budget, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.restore_subscription(restore, budget)
+            })
+            .await;
+        }
         self.subscription_write(owner, now_ms, move |write| write.restore(restore, budget))
             .await
     }
@@ -243,7 +258,7 @@ fn claim(
     })
 }
 
-fn desired_action(record: &McpStoredSubscription) -> Option<McpSubscriptionAction> {
+pub(super) fn desired_action(record: &McpStoredSubscription) -> Option<McpSubscriptionAction> {
     match (record.state, record.desired_consumers > 0) {
         (McpSubscriptionState::Inactive, true) => Some(McpSubscriptionAction::Subscribe),
         (McpSubscriptionState::Active, false) => Some(McpSubscriptionAction::Unsubscribe),
@@ -251,7 +266,7 @@ fn desired_action(record: &McpStoredSubscription) -> Option<McpSubscriptionActio
     }
 }
 
-fn operation_id(
+pub(super) fn operation_id(
     record: &McpStoredSubscription,
     owner: &McpOwner,
     action: McpSubscriptionAction,

@@ -2,7 +2,7 @@ use super::*;
 use ingress::Callback;
 
 impl Ledger<'_> {
-    pub(super) async fn open_session(&self, id: Digest) -> Result<McpStoredSession> {
+    pub(in crate::store::mcp) async fn open_session(&self, id: Digest) -> Result<McpStoredSession> {
         let session = self.session(id).await?;
         if session.closed || session.generation != self.generation {
             return Err(StoreError::Fenced);

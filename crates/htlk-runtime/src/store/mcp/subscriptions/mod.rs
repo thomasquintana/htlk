@@ -1,6 +1,8 @@
 //! Subscription transactions verify owner and epoch authority independently.
 //! Claims are uncertain before RPC dispatch, including abandoned futures.
+mod durable;
 mod intent;
+use ledger::Ledger;
 mod records;
 mod settlement;
 #[cfg(all(test, feature = "sqlite"))]

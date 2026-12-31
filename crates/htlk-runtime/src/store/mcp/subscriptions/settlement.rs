@@ -17,6 +17,12 @@ impl SqliteStore {
     ) -> Result<McpStoredSubscription, StoreError> {
         host_owner(owner)?;
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.settle_subscription(operation, outcome)
+            })
+            .await;
+        }
         let operation = operation.clone();
         self.subscription_write(owner, now_ms, move |write| {
             write.settle(&operation, outcome)
@@ -119,7 +125,7 @@ fn prior_state(action: McpSubscriptionAction) -> McpSubscriptionState {
     }
 }
 
-fn transition(
+pub(super) fn transition(
     action: McpSubscriptionAction,
     outcome: McpSubscriptionOutcome,
 ) -> Option<McpSubscriptionState> {

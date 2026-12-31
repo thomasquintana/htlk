@@ -17,17 +17,25 @@ impl SqliteStore {
         host_owner(owner)?;
         timestamp(now_ms)?;
         validate_keys(uri, "inspection", &self.config.limits)?;
-        let (owner, uri, limits) = (owner.clone(), uri.to_string(), self.config.limits.clone());
+        let id = subscription_id(owner, server, uri, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::live(p, owner, now_ms).await?.subscription(id).await;
+        }
+        self.sql_subscription(owner.clone(), id, now_ms).await
+    }
+
+    async fn sql_subscription(
+        &self,
+        owner: McpOwner,
+        id: Digest,
+        now_ms: i64,
+    ) -> Result<Option<McpStoredSubscription>, StoreError> {
+        let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 authority(&tx, &owner, now_ms)?;
-                let record = load(
-                    &tx,
-                    &owner,
-                    subscription_id(&owner, server, &uri, &limits)?,
-                    &limits,
-                )?;
+                let record = load(&tx, &owner, id, &limits)?;
                 tx.commit()?;
                 Ok(record)
             })
@@ -49,11 +57,25 @@ impl SqliteStore {
     ) -> Result<Vec<McpStoredSubscription>, StoreError> {
         host_owner(owner)?;
         timestamp(now_ms)?;
-        if maximum == 0 || maximum > self.config.max_page_size {
-            return Err(StoreError::Invalid);
+        let count = self.page_size(maximum)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::live(p, owner, now_ms)
+                .await?
+                .subscriptions(after, maximum, self.config.limits.max_document_bytes)
+                .await;
         }
-        let count = i64::try_from(maximum).map_err(StoreError::invalid)?;
-        let (owner, limits) = (owner.clone(), self.config.limits.clone());
+        self.sql_subscriptions(owner.clone(), after, count, now_ms)
+            .await
+    }
+
+    async fn sql_subscriptions(
+        &self,
+        owner: McpOwner,
+        after: Option<Digest>,
+        count: i64,
+        now_ms: i64,
+    ) -> Result<Vec<McpStoredSubscription>, StoreError> {
+        let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

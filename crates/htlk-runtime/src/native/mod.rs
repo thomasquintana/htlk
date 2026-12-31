@@ -276,6 +276,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../store/mcp/subscriptions/records.rs"),
     include_bytes!("../store/mcp/subscriptions/intent.rs"),
     include_bytes!("../store/mcp/subscriptions/settlement.rs"),
+    include_bytes!("../store/mcp/subscriptions/durable.rs"),
     include_bytes!("../store/mcp/subscriptions/schema.sql"),
     include_bytes!("../store/mcp/url/mod.rs"),
     include_bytes!("../store/mcp/url/state/mod.rs"),

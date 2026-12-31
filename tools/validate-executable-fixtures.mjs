@@ -168,7 +168,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'store/mcp/ledger/history.rs',
     'store/mcp/ingress.rs', 'store/mcp/decode.rs', 'store/mcp/journal.rs', 'store/mcp/replies/mod.rs', 'store/mcp/replies/late.rs', 'store/mcp/run/mod.rs', 'store/mcp/run/admission.rs', 'store/mcp/run/accounting.rs', 'store/mcp/run/recovery.rs', 'store/mcp/schema.sql',
     'store/mcp/tasks/mod.rs', 'store/mcp/tasks/admission.rs', 'store/mcp/tasks/control.rs', 'store/mcp/tasks/cancellation.rs', 'store/mcp/tasks/lifecycle.rs', 'store/mcp/tasks/records.rs', 'store/mcp/tasks/schema.sql', 'store/mcp/remote/mod.rs', 'store/mcp/remote/intent.rs', 'store/mcp/remote/outcomes.rs', 'store/mcp/remote/errors.rs', 'store/mcp/remote/records.rs', 'store/mcp/remote/schema.sql',
-    'store/mcp/subscriptions/mod.rs', 'store/mcp/subscriptions/records.rs', 'store/mcp/subscriptions/intent.rs', 'store/mcp/subscriptions/settlement.rs', 'store/mcp/subscriptions/schema.sql',
+    'store/mcp/subscriptions/mod.rs', 'store/mcp/subscriptions/records.rs', 'store/mcp/subscriptions/intent.rs', 'store/mcp/subscriptions/settlement.rs', 'store/mcp/subscriptions/durable.rs', 'store/mcp/subscriptions/schema.sql',
     'store/mcp/url/mod.rs', 'store/mcp/url/state/mod.rs', 'store/mcp/url/state/inspection.rs', 'store/mcp/url/state/errors.rs', 'store/mcp/url/state/registration.rs', 'store/mcp/url/state/consent.rs', 'store/mcp/url/schema.sql',
     'storage/mod.rs', 'storage/memory.rs', 'storage/filesystem.rs', 'storage/provider.rs',
     'storage/codec/mod.rs', 'storage/codec/journal.rs',

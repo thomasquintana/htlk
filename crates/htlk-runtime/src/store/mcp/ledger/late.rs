@@ -33,11 +33,16 @@ impl Ledger<'_> {
             Value::Bytes(protection),
         ]);
         self.set(&domain(id), &key.to_string(), value).await?;
+        self.refresh_settlement(&r, key).await?;
+        Ok((self, key))
+    }
+
+    async fn refresh_settlement(&mut self, r: &McpStoredInteraction, key: Digest) -> Result<()> {
         if r.settlement_digest == Some(key) {
-            let updated = self.record(id).await?;
+            let updated = self.record(r.id).await?;
             self.save(&updated).await?;
         }
-        Ok((self, key))
+        Ok(())
     }
 
     async fn merge_late(

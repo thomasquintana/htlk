@@ -20,6 +20,26 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let store = SqliteStore::in_memory(Default::default()).await.unwrap();
+        Self::bind(store).await
+    }
+
+    async fn portable() -> Self {
+        struct Clock;
+        impl crate::clock::CoordinatorClock for Clock {
+            fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+                Ok(10)
+            }
+        }
+        let storage = crate::storage::PortableStore::ephemeral(
+            "subscriptions",
+            std::sync::Arc::new(Clock),
+            Default::default(),
+        )
+        .unwrap();
+        Self::bind(Store::portable(storage, Default::default(), Default::default()).unwrap()).await
+    }
+
+    async fn bind(store: Store) -> Self {
         let actor = HostContext::new("alice".into(), &Limits::default()).unwrap();
         let owner = store
             .acquire_mcp_owner(&actor, "observer", 1, 1000)
@@ -80,7 +100,11 @@ fn subscription_keys_are_nonempty_and_independently_bounded_in_utf8_bytes() {
 
 #[actix::test]
 async fn only_committed_consumer_changes_advance_revision_and_journal_identity() {
-    let mut f = Fixture::new().await;
+    revisions(Fixture::new().await).await;
+    revisions(Fixture::portable().await).await;
+}
+
+async fn revisions(mut f: Fixture) {
     f.store.config.limits.max_document_bytes = 65536;
     let set = async |server, bytes| {
         let intent = McpSubscriptionIntent::new(
@@ -136,7 +160,11 @@ async fn only_committed_consumer_changes_advance_revision_and_journal_identity()
 
 #[actix::test]
 async fn only_the_last_release_can_dispatch_an_unsubscribe() {
-    let f = Fixture::new().await;
+    unsubscribe(Fixture::new().await).await;
+    unsubscribe(Fixture::portable().await).await;
+}
+
+async fn unsubscribe(f: Fixture) {
     let subscribe = f.start(URI).await;
     for (key, desired, count) in [("first", true, 1), ("second", true, 2), ("first", false, 1)] {
         let Retained(record) = f.set(URI, key, desired).await else {
@@ -183,7 +211,11 @@ async fn only_the_last_release_can_dispatch_an_unsubscribe() {
 
 #[actix::test]
 async fn byte_limited_pages_resume_after_whole_subscriptions_only() {
-    let f = Fixture::new().await;
+    pages(Fixture::new().await).await;
+    pages(Fixture::portable().await).await;
+}
+
+async fn pages(f: Fixture) {
     f.start(URI).await;
     f.start("test://b").await;
     let mut reader = f.store.clone();
@@ -209,7 +241,11 @@ async fn byte_limited_pages_resume_after_whole_subscriptions_only() {
 
 #[actix::test]
 async fn another_live_session_cannot_restore_or_unsubscribe_the_original_session() {
-    let mut f = Fixture::new().await;
+    live(Fixture::new().await).await;
+    live(Fixture::portable().await).await;
+}
+
+async fn live(mut f: Fixture) {
     let operation = f.start(URI).await;
     let active = f
         .store
@@ -250,7 +286,11 @@ async fn another_live_session_cannot_restore_or_unsubscribe_the_original_session
 
 #[actix::test]
 async fn reopening_preserves_desire_but_only_explicit_restoration_can_dispatch() {
-    let mut f = Fixture::new().await;
+    reopen(Fixture::new().await).await;
+    reopen(Fixture::portable().await).await;
+}
+
+async fn reopen(mut f: Fixture) {
     let old = f.start(URI).await;
     let previous_session = f.session;
     f.store
@@ -311,4 +351,41 @@ async fn reopening_preserves_desire_but_only_explicit_restoration_can_dispatch()
     assert!(active.converged());
     assert_eq!(active.desired_consumers(), 2);
     assert_eq!(active.gap_count(), 1);
+}
+
+#[tokio::test]
+async fn racing_intents_authorize_one_dispatch_and_uncertainty_survives_reopening() {
+    let f = Fixture::portable().await;
+    let set = || f.set(URI, "first", true);
+    let (a, b) = tokio::join!(set(), set());
+    let (operation, record) = match (a, b) {
+        (Dispatch { operation, .. }, Retained(r)) | (Retained(r), Dispatch { operation, .. }) => {
+            (operation, r)
+        },
+        _ => panic!("expected exactly one dispatch"),
+    };
+    assert_eq!(record.operation(), Some(operation.id()));
+    f.store
+        .settle_mcp_subscription(&f.owner, &operation, McpSubscriptionOutcome::Uncertain, 10)
+        .await
+        .unwrap();
+    let storage = f.store.partition().unwrap().unwrap().storage.clone();
+    f.store.close().await.unwrap();
+    let db = Store::portable(storage, Default::default(), Default::default()).unwrap();
+    let claim = db
+        .claim_mcp_subscription(&f.owner, f.session, record.id(), budget(), 10)
+        .await
+        .unwrap();
+    assert!(matches!(claim,Retained(r) if r.operation()==Some(operation.id())));
+    let settle = |result| db.settle_mcp_subscription(&f.owner, &operation, result, 10);
+    let active = settle(Acknowledged).await.unwrap();
+    assert!(active.converged());
+    assert_eq!(
+        settle(Acknowledged).await.unwrap().revision(),
+        active.revision()
+    );
+    assert_eq!(
+        settle(NotSent).await.err(),
+        Some(StoreError::IdempotencyConflict)
+    );
 }

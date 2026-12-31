@@ -21,7 +21,11 @@ fn subscription_ceilings_bound_each_inventory_independently_of_bytes() {
 
 #[actix::test]
 async fn failed_operation_reservations_roll_back_desire_history_and_revision_together() {
-    let f = Fixture::new().await;
+    rollback(Fixture::new().await).await;
+    rollback(Fixture::portable().await).await;
+}
+
+async fn rollback(f: Fixture) {
     let key = "π";
     let first = 512 + URI.len() + 128 + key.len() + 512;
     let set = async |subscriber: &str, desired, operations, bytes| {

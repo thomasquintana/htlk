@@ -95,7 +95,11 @@ async fn a_not_sent_receipt_cannot_manufacture_the_acknowledged_state() {
 
 #[actix::test]
 async fn changed_claim_fields_cannot_settle_either_of_two_uncertain_operations() {
-    let f = Fixture::new().await;
+    changed_claim(Fixture::new().await).await;
+    changed_claim(Fixture::portable().await).await;
+}
+
+async fn changed_claim(f: Fixture) {
     let a = f.start(URI).await;
     let b = f.start("test://b").await;
     let other = f.store.open_mcp_epoch(&f.owner, SERVER, 10).await.unwrap();

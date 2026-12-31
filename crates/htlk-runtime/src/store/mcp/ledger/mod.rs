@@ -43,8 +43,8 @@ pub(super) async fn transact<'a, T, F: Future<Output = Result<(Ledger<'a>, T)>>>
 }
 
 pub(super) struct Ledger<'a> {
-    store: &'a PortableStore,
-    owner: &'a McpOwner,
+    pub(super) store: &'a PortableStore,
+    pub(super) owner: &'a McpOwner,
     stream: Stream,
     head: Option<Head>,
     root: Option<Digest>,
@@ -234,7 +234,7 @@ impl<'a> Ledger<'a> {
         Ok(self.store.blobs().put(bytes).await?)
     }
 
-    async fn get(&self, domain: &str, id: &str) -> Result<Option<Value>> {
+    pub(super) async fn get(&self, domain: &str, id: &str) -> Result<Option<Value>> {
         let Some(root) = self.root else {
             return Ok(None);
         };
@@ -248,7 +248,7 @@ impl<'a> Ledger<'a> {
         self.load(object).await.map(Some)
     }
 
-    async fn set(&mut self, domain: &str, id: &str, value: Value) -> Result<()> {
+    pub(super) async fn set(&mut self, domain: &str, id: &str, value: Value) -> Result<()> {
         let target = self.put(&value).await?;
         self.root = Some(self.index()?.project(self.root, domain, id, target).await?);
         Ok(())
