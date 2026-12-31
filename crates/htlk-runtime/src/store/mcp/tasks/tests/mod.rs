@@ -60,6 +60,10 @@ impl Fixture {
     }
 
     async fn receive(&self, id: i64, method: &str) -> Digest {
+        self.until(id, method, 900).await
+    }
+
+    async fn until(&self, id: i64, method: &str, deadline_ms: i64) -> Digest {
         let request = format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"message":"Continue?","requestedSchema":{{"type":"object","properties":{{}}}},"task":{{}}}}}}"#
         );
@@ -67,7 +71,7 @@ impl Fixture {
             session: self.source.session,
             request: request.into_bytes(),
             labels: Default::default(),
-            deadline_ms: 900,
+            deadline_ms,
             now_ms: 10,
             maximum_records: 8,
         };

@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Enforce owner journal page byte budgets independently of immutable object
+  decoding limits.
+
 - Persist graph MCP dispatch and response evidence on portable storage, including
   fenced recovery of a response saved by the host.
 - Store MCP owner leases and session histories in immutable, indexed CBOR with
@@ -59,6 +62,8 @@ User-visible changes and compatibility boundaries are recorded here, following
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.
+- Bound resident record scans by both family endpoints and reject invalid
+  control clock coordinates before using them for scheduling.
 - Keep dependent pure decisions in a bounded private scheduling context until publication.
 - Introduce transactional execution authority for portable manifest publication.
 - Add bounded, disposable caches and selective reads of verified execution objects.

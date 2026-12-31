@@ -156,9 +156,14 @@ impl ReplayState {
             family,
             id: after.unwrap_or_default().into(),
         };
+        let upper = family.successor().map_or(Unbounded, |next| {
+            Excluded(RecordKey {
+                family: next,
+                id: String::new(),
+            })
+        });
         self.records
-            .range((Excluded(lower), Unbounded))
-            .take_while(move |(key, _)| key.family == family)
+            .range((Excluded(lower), upper))
             .map(|(_, (record, _))| record)
     }
 

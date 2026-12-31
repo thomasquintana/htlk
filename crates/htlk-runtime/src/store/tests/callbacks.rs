@@ -14,8 +14,22 @@ use crate::{
     records::SecurityLabels,
 };
 use htlk_executable::{ExecutionLimits, JsonDocument, digest::hash_bytes};
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
+
+#[derive(Default)]
+struct Time(AtomicI64);
+
+impl crate::clock::CoordinatorClock for Time {
+    fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
 
 struct Run {
+    time: Arc<Time>,
     db: SqliteStore,
     owner: McpOwner,
     session: Digest,
@@ -115,17 +129,27 @@ fn accounting(seed: &RunSeed, origin: &McpOperationOrigin) -> Vec<RecordWrite> {
 
 impl Run {
     async fn portable(change: impl FnOnce(&mut Vec<RecordWrite>)) -> Self {
+        Self::configured(Limits::default(), change).await
+    }
+
+    async fn bounded() -> Self {
+        Self::configured(
+            Limits {
+                max_document_bytes: 8192,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+    }
+
+    async fn configured(limits: Limits, change: impl FnOnce(&mut Vec<RecordWrite>)) -> Self {
         use crate::storage::{PortableStore, codec::Batch};
-        struct Clock;
-        impl crate::clock::CoordinatorClock for Clock {
-            fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
-                Ok(10)
-            }
-        }
-        let Self { db, owner, origin, .. } = Self::new(change).await;
-        let storage =
-            PortableStore::ephemeral("callbacks", std::sync::Arc::new(Clock), Limits::default())
-                .unwrap();
+        let Self {
+            db, owner, origin, time, ..
+        } = Self::new(change).await;
+        time.0.store(10, Ordering::SeqCst);
+        let storage = PortableStore::ephemeral("callbacks", time.clone(), limits.clone()).unwrap();
         let mut entries = vec![];
         for after in 0..3 {
             entries.extend(db.journal(&origin.run_id, after, 1).await.unwrap());
@@ -148,6 +172,7 @@ impl Run {
             .unwrap();
         db.close().await.unwrap();
         let config = StoreConfig {
+            limits,
             max_page_size: 1,
             ..Default::default()
         };
@@ -158,6 +183,7 @@ impl Run {
             .unwrap()
             .id;
         Self {
+            time,
             db,
             owner,
             origin,
@@ -213,6 +239,7 @@ impl Run {
         .unwrap();
         let session = db.open_mcp_epoch(&owner, server, 3).await.unwrap().id;
         Self {
+            time: Arc::default(),
             db,
             owner,
             session,

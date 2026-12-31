@@ -25,6 +25,7 @@ impl Ledger<'_> {
         &self,
         after: i64,
         count: usize,
+        budget: usize,
     ) -> Result<Vec<McpJournalFact>> {
         let Some(root) = self.root else {
             return Ok(vec![]);
@@ -48,7 +49,7 @@ impl Ledger<'_> {
         for (id, object) in page {
             let fact = self.decode_event(&id, self.load(object).await?)?;
             bytes = journal::charged(bytes, &cbor::encode(&fact.payload, limits)?, &fact.kind)?;
-            if bytes > limits.max_document_bytes {
+            if bytes > budget {
                 if result.is_empty() {
                     return Err(StoreError::Invalid);
                 }

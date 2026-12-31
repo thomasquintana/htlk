@@ -2,7 +2,11 @@ use super::*;
 
 #[actix::test]
 async fn claimed_parent_cannot_be_replaced_or_borrowed_by_another_session() {
-    let r = Run::new(|_| {}).await;
+    parent(Run::new(|_| {}).await).await;
+    parent(Run::portable(|_| {}).await).await;
+}
+
+async fn parent(r: Run) {
     let parent = r.sample().await.unwrap();
     let child = |id| r.request(id, "sampling/createMessage");
     let receive = |parent, origin, req| {
@@ -62,7 +66,11 @@ async fn claimed_parent_cannot_be_replaced_or_borrowed_by_another_session() {
 
 #[actix::test]
 async fn host_ingress_checks_durable_time_and_exact_encoded_label_capacity() {
-    let mut r = Run::new(|_| {}).await;
+    host(Run::new(|_| {}).await).await;
+    host(Run::bounded().await).await;
+}
+
+async fn host(mut r: Run) {
     let owner =
         r.db.acquire_mcp_owner(r.owner.host(), "host", 1, 100)
             .await
