@@ -21,6 +21,9 @@ impl SqliteStore {
     ) -> Result<Value, StoreError> {
         let limits = self.config.limits.clone();
         let reply = self.prepare_reply(write, observed)?;
+        if let Some(p) = self.partition()? {
+            return reply.portable(p, run, observed).await;
+        }
         let run = run.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -115,6 +118,52 @@ fn reply_fields(write: &RecordWrite) -> Result<(String, String, Value), StoreErr
 }
 
 impl Reply {
+    async fn portable(
+        self,
+        p: &portable::Handle,
+        run: &RunId,
+        observed: i64,
+    ) -> Result<Value, StoreError> {
+        for _ in 0..8 {
+            let view = p.view(run).await?;
+            let header = view.state().header();
+            if !header.status.is_terminal() {
+                return Err(StoreError::Conflict);
+            }
+            if let Some(old) = view.state().record(&self.write.key) {
+                if old.payload != self.write.payload {
+                    return Err(StoreError::IdempotencyConflict);
+                }
+                return Ok(self.response);
+            }
+            let entry = self.entry(header, observed, p.storage.limits())?;
+            match p.append(view, vec![entry], Default::default()).await {
+                Err(StoreError::Conflict) => continue,
+                result => return result.map(|_| self.response),
+            }
+        }
+        Err(StoreError::Conflict)
+    }
+
+    fn entry(
+        &self,
+        header: &RunHeader,
+        observed: i64,
+        limits: &Limits,
+    ) -> Result<JournalEntry, StoreError> {
+        Ok(JournalEntry {
+            run_id: header.run_id.clone(),
+            sequence: header.sequence.checked_add(1).ok_or(StoreError::Invalid)?,
+            event: JournalEvent::TerminalReceipt,
+            record_version: "0.1",
+            actor: self.actor.clone(),
+            timestamp_ms: observed.max(header.last_time_ms),
+            causation: self.method.clone(),
+            command_id: Some(self.write.key.id.clone()),
+            payload: cbor::decode(&self.event, limits)?,
+        })
+    }
+
     fn exists(&self, tx: &rusqlite::Transaction<'_>, run: &RunId) -> Result<bool, StoreError> {
         let old: Option<Vec<u8>> = tx
             .query_row(

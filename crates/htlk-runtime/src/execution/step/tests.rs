@@ -613,6 +613,53 @@ fn host_reply_during_external_work_scans_invalidates_the_entire_progress_observa
 }
 
 #[actix::test]
+async fn portable_cancellation_closes_wait_and_terminal_receipt_cannot_restart_it() {
+    use crate::execution::control;
+    let (runtime, actor, lease, wait) = PARTITION.scope(partition, waiting_run()).await;
+    let run = lease.run_id();
+    let (before, due) = runtime.store.deadlines(run, 1000, None).await.unwrap();
+    assert!(due.is_none());
+    let at = before.next.unwrap();
+    assert!(
+        runtime
+            .store
+            .deadlines(run, at, Some(before))
+            .await
+            .unwrap()
+            .1
+            .is_some()
+    );
+    control::stop(
+        &runtime,
+        &lease,
+        control::Target::Run,
+        FailureCode::Cancelled,
+        true,
+        vec![],
+    )
+    .await
+    .unwrap();
+    let header = runtime.store.run_header(run).await.unwrap();
+    assert_eq!(header.status, RunStatus::Cancelled);
+    let closed = runtime
+        .store
+        .record(run, &key(RecordFamily::Wait, wait))
+        .await
+        .unwrap();
+    assert!(closed.final_record);
+    assert_eq!(string(&closed.payload, "state").unwrap(), "cancelled");
+    let cancel = || runtime.cancel_run(&actor, run, "stop", "late");
+    let (x, y) = tokio::join!(cancel(), cancel());
+    assert_eq!(x.unwrap().status, RunStatus::Cancelled);
+    assert_eq!(y.unwrap().status, RunStatus::Cancelled);
+    assert_eq!(
+        runtime.store.run_header(run).await.unwrap().sequence,
+        header.sequence + 1
+    );
+    assert_replay(&runtime, &lease).await;
+}
+
+#[actix::test]
 async fn portable_wait_lookup_is_bound_to_the_accepted_reply_through_completion() {
     let (runtime, actor, lease, wait) = PARTITION.scope(partition, waiting_run()).await;
     assert_eq!(

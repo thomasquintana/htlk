@@ -323,7 +323,9 @@ impl Prepared {
         for entry in &segment.batches[0].entries {
             root = self.index_entry(store, &index, root, entry).await?;
         }
-        if self.expected.is_none() && self.state.start_receipt().is_some() {
+        if self.state.start_receipt().is_some()
+            && (self.expected.is_none() || validation::replaces_root(&segment.batches[0])?)
+        {
             let fp = self.manifest.fingerprint;
             let origin = store.registered(fp).await?.envelope;
             root = index

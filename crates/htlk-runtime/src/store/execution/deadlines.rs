@@ -10,6 +10,11 @@ impl SqliteStore {
         observed: i64,
         cached: Option<DeadlineObservation>,
     ) -> Result<(DeadlineObservation, Option<DeadlineTarget>), StoreError> {
+        if let Some(p) = self.partition()? {
+            let view = p.view(run).await?;
+            let now = self.coordinator_time(observed).await?;
+            return portable_deadlines(view.state(), now, cached);
+        }
         let run = run.clone();
         let limits = self.config.limits.clone();
         self.connection
@@ -22,6 +27,41 @@ impl SqliteStore {
             .await
             .map_err(StoreError::from_worker)
     }
+}
+
+fn portable_deadlines(
+    state: &ReplayState,
+    now: i64,
+    cached: Option<DeadlineObservation>,
+) -> Result<(DeadlineObservation, Option<DeadlineTarget>), StoreError> {
+    let sequence = state.header().sequence;
+    let mut observed = DeadlineObservation {
+        sequence,
+        now,
+        next: None,
+    };
+    if state.header().status.is_terminal() {
+        return Ok((observed, None));
+    }
+    if let Some(old) =
+        cached.filter(|old| old.sequence == sequence && old.next.is_none_or(|d| d > now))
+    {
+        observed.next = old.next;
+        return Ok((observed, None));
+    }
+    for family in [
+        RecordFamily::Usage,
+        RecordFamily::Scope,
+        RecordFamily::Invocation,
+    ] {
+        let records = state.records().filter(|r| r.key.family == family);
+        for record in records {
+            if let Some(target) = observed.visit(record)? {
+                return Ok((observed, Some(target)));
+            }
+        }
+    }
+    Ok((observed, None))
 }
 
 fn observe(
@@ -60,6 +100,31 @@ fn observe(
 }
 
 impl DeadlineObservation {
+    fn visit(&mut self, record: &StoredRecord) -> Result<Option<DeadlineTarget>, StoreError> {
+        let target = match record.key.family {
+            RecordFamily::Usage if record.key.id == "run" => DeadlineTarget::Run,
+            RecordFamily::Scope if !record.final_record => {
+                DeadlineTarget::Scope(record.key.id.clone())
+            },
+            RecordFamily::Invocation if !record.final_record => {
+                DeadlineTarget::Invocation(record.clone())
+            },
+            _ => return Ok(None),
+        };
+        Ok(self.due(&record.payload)?.then_some(target))
+    }
+
+    fn due(&mut self, payload: &Value) -> Result<bool, StoreError> {
+        let Value::Map(fields) = payload else {
+            return Err(StoreError::Corrupt);
+        };
+        let Some(Value::Integer(at)) = fields.get("deadline_ms") else {
+            return Ok(false);
+        };
+        self.next = Some(self.next.map_or(*at, |old| old.min(*at)));
+        Ok(*at <= self.now)
+    }
+
     fn scan(
         &mut self,
         tx: &rusqlite::Transaction<'_>,
@@ -71,14 +136,7 @@ impl DeadlineObservation {
         while let Some(row) = rows.next()? {
             let raw = row.get_ref(3)?.as_blob().map_err(StoreError::corrupt)?;
             let payload = transitions::decode_stored(raw, limits)?;
-            let Value::Map(fields) = &payload else {
-                return Err(StoreError::Corrupt);
-            };
-            let Some(Value::Integer(at)) = fields.get("deadline_ms") else {
-                continue;
-            };
-            self.next = Some(self.next.map_or(*at, |old| old.min(*at)));
-            if *at <= self.now {
+            if self.due(&payload)? {
                 return target(row, payload, limits).map(Some);
             }
         }

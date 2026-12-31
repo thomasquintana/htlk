@@ -108,6 +108,18 @@ fn held_batch(batch: &Batch) -> Result<Ownership> {
     }))
 }
 
+pub(super) fn replaces_root(batch: &Batch) -> Result<bool> {
+    for entry in &batch.entries {
+        if entry.event == JournalEvent::RecordsCommitted {
+            let body = &fields::<3>(&entry.payload)?[2];
+            if !matches!(fields::<4>(body)?[2], Value::Null) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn writes(entry: &JournalEntry) -> Result<&[Value]> {
     use JournalEvent::*;
     let body = match entry.event {

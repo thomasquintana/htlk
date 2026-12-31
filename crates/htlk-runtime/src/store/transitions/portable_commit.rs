@@ -26,11 +26,31 @@ impl PreparedTransition {
             store.stage_artifact(blob).await?;
         }
         let window = PublicationWindow {
-            deadline_ms: None,
+            deadline_ms: self.mount_deadline()?,
             processing,
         };
         let sequence = p.append(view, vec![entry], window).await?;
         Ok(CommitReceipt { sequence })
+    }
+
+    fn mount_deadline(&self) -> Result<Option<i64>, StoreError> {
+        let Some(root) = &self.transition.root else {
+            return Ok(None);
+        };
+        let id = root.root_scope.to_string();
+        let scope = self
+            .transition
+            .writes
+            .iter()
+            .find(|w| w.key.family == RecordFamily::Scope && w.key.id == id)
+            .ok_or(StoreError::Invalid)?;
+        let Value::Map(map) = &scope.payload else {
+            return Err(StoreError::Invalid);
+        };
+        match map.get("deadline_ms") {
+            Some(Value::Integer(at)) => Ok(Some(*at)),
+            _ => Err(StoreError::Invalid),
+        }
     }
 
     fn check_portable(
