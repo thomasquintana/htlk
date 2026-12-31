@@ -276,7 +276,7 @@ impl PortableStore {
                 .insert(inventory(proposal.request), binding)
                 .is_none(),
         )?;
-        if !self.blobs.provider.shares_log(&self.authority) {
+        if !self.joint_publication() {
             self.blobs.provider.flush().await?;
         }
         let receipt = self.authority.confirm(proposal).await?;

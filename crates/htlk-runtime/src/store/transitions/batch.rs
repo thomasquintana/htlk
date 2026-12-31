@@ -16,7 +16,7 @@ impl SqliteStore {
         batch: PureBatch,
     ) -> Result<i64, StoreError> {
         let limits = self.config.limits.clone();
-        let prepared = batch.prepare(lease, &limits)?;
+        let prepared = batch.prepare(lease, &limits, self.joint_publication())?;
         if let Some(p) = self.partition()? {
             return prepared.portable(self, p, lease).await;
         }
@@ -42,7 +42,12 @@ struct PreparedBatch {
 }
 
 impl PureBatch {
-    fn prepare(self, lease: &RunLease, limits: &Limits) -> Result<PreparedBatch, StoreError> {
+    fn prepare(
+        self,
+        lease: &RunLease,
+        limits: &Limits,
+        joint: bool,
+    ) -> Result<PreparedBatch, StoreError> {
         let Self {
             sequence,
             observed,
@@ -51,13 +56,7 @@ impl PureBatch {
             mut blobs,
         } = self;
         timestamp(observed)?;
-        if !(1..=8).contains(&steps.len())
-            || steps
-                .iter()
-                .any(|step| step.next_status.is_some() || step.root.is_some())
-        {
-            return Err(StoreError::Invalid);
-        }
+        check_boundaries(&steps, joint)?;
         let prepared: Vec<_> = steps
             .into_iter()
             .map(|step| PreparedTransition::new(lease, step, limits))
@@ -74,6 +73,27 @@ impl PureBatch {
             blobs,
         })
     }
+}
+
+// A local scope outcome is itself the end of a publication. No provisional
+// successor may run past a status change, and extensions always stand alone.
+fn check_boundaries(steps: &[Transition], joint: bool) -> Result<(), StoreError> {
+    if !(1..=8).contains(&steps.len()) {
+        return Err(StoreError::Invalid);
+    }
+    for (index, step) in steps.iter().enumerate() {
+        if step.root.is_some() {
+            return Err(StoreError::Invalid);
+        }
+        if let Some(status) = step.next_status
+            && (!joint
+                || index + 1 != steps.len()
+                || !matches!(status, RunStatus::Succeeded | RunStatus::Failed))
+        {
+            return Err(StoreError::Invalid);
+        }
+    }
+    Ok(())
 }
 
 impl PreparedBatch {

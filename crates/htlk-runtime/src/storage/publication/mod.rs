@@ -157,6 +157,10 @@ impl RunView {
 }
 
 impl PortableStore {
+    pub(crate) fn joint_publication(&self) -> bool {
+        self.blobs.provider.shares_log(&self.authority)
+    }
+
     pub(crate) fn authority(&self) -> &ExecutionAuthority {
         &self.authority
     }

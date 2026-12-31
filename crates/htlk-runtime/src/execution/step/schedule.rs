@@ -138,6 +138,9 @@ impl Tick<'_> {
             .get("children_instantiated")
             .is_some_and(|v| *v == Value::Bool(true))
         {
+            if self.lifecycle_batch(scope).await? {
+                return Ok(true);
+            }
             self.instantiate(scope).await?;
             return Ok(true);
         }
@@ -179,7 +182,7 @@ impl Tick<'_> {
         Ok(scope)
     }
 
-    async fn instantiate(&self, scope: &ScopeState) -> Result<(), RuntimeError> {
+    pub(super) async fn instantiate(&self, scope: &ScopeState) -> Result<(), RuntimeError> {
         let Self { runtime, lease, .. } = *self;
         let mut writes = Vec::new();
         for node in &scope.definition.fields().nodes {
@@ -218,9 +221,16 @@ impl Tick<'_> {
             }
         }
         if scope.nodes.values().all(|node| node.final_record) {
-            return close_scope(self.runtime, self.lease, scope).await;
+            return self.finish_scope(scope).await;
         }
         Ok(false)
+    }
+
+    async fn finish_scope(&self, scope: &ScopeState) -> Result<bool, RuntimeError> {
+        if self.lifecycle_batch(scope).await? {
+            return Ok(true);
+        }
+        close_scope(self.runtime, self.lease, scope).await
     }
 
     async fn node(

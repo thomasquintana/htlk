@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Batch local scope instantiation and ordinary completion with adjacent
+  pure decisions, retaining each logical revision and the terminal checkpoint.
+
 - Prepare proposed run values at the portable publication barrier. Explicit
   standalone artifact staging still completes its own durable write.
 

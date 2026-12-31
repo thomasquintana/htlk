@@ -22,6 +22,12 @@ impl Handle {
 }
 
 impl Store {
+    pub(crate) fn joint_publication(&self) -> bool {
+        self.portable
+            .as_ref()
+            .is_some_and(|p| p.storage.joint_publication())
+    }
+
     /// Bind the runtime services to an independently configured portable
     /// partition. Use the same codec budgets when constructing the runtime.
     ///
