@@ -161,6 +161,13 @@ the loopback port of a disposable MinIO service configured as in the
 [performance guide](performance.md). Never use an application bucket for
 these tests: conformance and reclamation tests delete objects.
 
+On Unix the supervised-start test races duplicate requests with two free
+coordinator slots. It checks the initial inspection boundary, fence, final
+checkpoint and full replay after reopening the directory. The same request
+under an attached-only engine stays unowned. A separate cold-input case
+checks that a worker without the confirmed inline handoff still publishes
+its pending decisions before fetching the value.
+
 The shared authority test writes marked graph bytes, provenance, journal
 causation, a late response and its protection labels. An independent client
 checks the table inventory and all columns, including binary fields, for those
