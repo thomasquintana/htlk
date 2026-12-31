@@ -9,15 +9,26 @@ impl Tick<'_> {
         scope: &ScopeState,
         first: usize,
     ) -> Result<Option<bool>, RuntimeError> {
+        let budget = self
+            .runtime
+            .options
+            .max_draft_bytes
+            .min(self.runtime.config.limits.max_document_bytes);
+        let Some(guards) = self
+            .runtime
+            .store
+            .guard_keys(self.lease.run_id(), budget / 4)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let index_bytes = guards.iter().map(|id| id.len() + 96).sum::<usize>();
         let mut plan = std::pin::pin!(
             PURE_DRAFT.scope(
                 PureDraft {
                     observed: self.now,
-                    max_bytes: self
-                        .runtime
-                        .options
-                        .max_draft_bytes
-                        .min(self.runtime.config.limits.max_document_bytes),
+                    guards,
+                    max_bytes: budget - index_bytes,
                     ..Default::default()
                 }
                 .into(),
@@ -30,7 +41,9 @@ impl Tick<'_> {
         if draft.oversize {
             return Ok(None);
         }
-        result?;
+        if !draft.barrier {
+            result?;
+        }
         if draft.steps.is_empty() {
             return Ok(Some(false));
         }
@@ -73,7 +86,11 @@ impl Tick<'_> {
         Ok(())
     }
 
-    async fn plan(&self, original: &ScopeState, first: usize) -> Result<(), RuntimeError> {
+    pub(super) async fn plan(
+        &self,
+        original: &ScopeState,
+        first: usize,
+    ) -> Result<(), RuntimeError> {
         let nodes = &original.definition.fields().nodes;
         let mut scope = original.clone();
         for step in 0..self.pure_batch_steps {

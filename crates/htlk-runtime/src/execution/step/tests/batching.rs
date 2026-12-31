@@ -1,6 +1,49 @@
 use super::super::schedule::Tick;
 use super::*;
 
+#[actix::test]
+async fn resident_guard_and_admission_do_not_need_a_live_connection() {
+    let (runtime, _, lease) = start_scope(large_output(), 8 * 1024 * 1024).await;
+    tick(runtime.clone(), lease.clone(), 1).await.unwrap();
+    let scope = root_state(&runtime, &lease).await;
+    let header = runtime.store.run_header(lease.run_id()).await.unwrap();
+    let guards = runtime
+        .store
+        .guard_keys(lease.run_id(), 4096)
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.store.clone().close().await.unwrap();
+    let reducer = Tick {
+        runtime: &runtime,
+        lease: &lease,
+        now: 1000,
+        sequence: header.sequence,
+        pure_batch_steps: 2,
+    };
+    let draft = PureDraft {
+        observed: 1000,
+        guards,
+        max_bytes: 8192,
+        ..Default::default()
+    };
+    let mut plan =
+        std::pin::pin!(PURE_DRAFT.scope(draft.into(), Box::pin(reducer.plan(&scope, 0))));
+    plan.as_mut().await.unwrap();
+    let draft = plan.as_mut().take_value().unwrap().into_inner();
+    assert_eq!(draft.steps.len(), 2);
+    assert_eq!(draft.steps[0].writes[0].key.family, RecordFamily::Guard);
+    let node = scope.nodes.values().next().unwrap();
+    assert!(
+        InvocationCheckpoint::parse(node, &runtime.config.limits)
+            .unwrap()
+            .is_pending()
+    );
+    let staged = draft.record(&node.key).unwrap();
+    assert_eq!(string(&staged.payload, "status").unwrap(), "active");
+    assert_eq!(staged.revision, node.revision + 1);
+}
+
 #[test]
 fn cumulative_draft_budget_accepts_the_last_byte_then_selects_fallback() {
     let mut draft = PureDraft {

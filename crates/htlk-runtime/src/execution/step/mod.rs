@@ -120,6 +120,8 @@ struct PureDraft {
     // Points into steps, so overlay lookup never duplicates a payload.
     latest: BTreeMap<crate::store::RecordKey, (usize, usize)>,
     observed: i64,
+    guards: std::collections::BTreeSet<String>,
+    barrier: bool,
     steps: Vec<Transition>,
     blobs: Vec<PreparedArtifact>,
     bytes: usize,
@@ -209,6 +211,18 @@ async fn commit_one(
     Ok(())
 }
 
+async fn decision_time(runtime: &Runtime) -> Result<i64, RuntimeError> {
+    let now = runtime.clock.now_ms()?;
+    if let Ok(observed) = PURE_DRAFT.try_with(|draft| {
+        let mut draft = draft.borrow_mut();
+        draft.observed = draft.observed.max(now);
+        draft.observed
+    }) {
+        return Ok(observed);
+    }
+    Ok(runtime.store.coordinator_time(now).await?)
+}
+
 async fn scheduling_record(
     runtime: &Runtime,
     lease: &RunLease,
@@ -219,6 +233,21 @@ async fn scheduling_record(
     }
     if let Some(record) = working::with(|set| set.get(key)).flatten() {
         return Ok(record);
+    }
+    if key.family == RecordFamily::Guard
+        && let Ok(result) = PURE_DRAFT.try_with(|draft| {
+            let mut draft = draft.borrow_mut();
+            if !draft.guards.contains(&key.id) {
+                return Err(StoreError::Missing);
+            }
+            if !draft.steps.is_empty() {
+                draft.barrier = true;
+                return Err(StoreError::Conflict);
+            }
+            Ok(())
+        })
+    {
+        result?;
     }
     let record = runtime.store.record(lease.run_id(), key).await?;
     working::with(|set| set.retain(record.clone(), &runtime.config.limits));
