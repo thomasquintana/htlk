@@ -1,0 +1,250 @@
+//! Single-owner local authority. The durable HEAD selects a hash-linked prefix;
+//! a fully synced but unreferenced next file is safe to replace after restart.
+use super::{
+    Backend, Commit, ExecutionAuthority, Head, Key, Publication, Receipt, Result, StoreError, View,
+    format, prepare,
+};
+use crate::{
+    clock::CoordinatorClock,
+    storage::{
+        codec::{digest, fields, number, optional, reference, require, text},
+        valid_namespace,
+    },
+};
+use htlk_executable::{
+    cbor::{self, Limits, Value},
+    digest::{Digest, hash_bytes},
+};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+struct Local {
+    root: PathBuf,
+    directory: File,
+    namespace: String,
+    state: Mutex<Option<State>>,
+}
+
+#[derive(Default)]
+struct State {
+    view: View,
+    last: Option<Digest>,
+}
+
+impl ExecutionAuthority {
+    /// Initialize a new dedicated Unix authority directory. Its parent must
+    /// already exist. Do not share it with the object provider or a cache.
+    ///
+    /// # Errors
+    /// Rejects existing directories, unsupported locking or failed durable writes.
+    pub async fn create_local(
+        root: impl AsRef<Path>,
+        namespace: &str,
+        clock: Arc<dyn CoordinatorClock>,
+    ) -> Result<Self> {
+        Self::local(root.as_ref().to_path_buf(), namespace, clock, true).await
+    }
+
+    /// Exclusively reopen and check a local authority. Replays only coordination
+    /// records. A directory missing its authoritative pointer is never reset.
+    ///
+    /// # Errors
+    /// Wrong namespace, a competing owner or damaged committed history.
+    pub async fn open_local(
+        root: impl AsRef<Path>,
+        namespace: &str,
+        clock: Arc<dyn CoordinatorClock>,
+    ) -> Result<Self> {
+        Self::local(root.as_ref().to_path_buf(), namespace, clock, false).await
+    }
+
+    async fn local(
+        root: PathBuf,
+        namespace: &str,
+        clock: Arc<dyn CoordinatorClock>,
+        create: bool,
+    ) -> Result<Self> {
+        if !valid_namespace(namespace) {
+            return Err(StoreError::Invalid);
+        }
+        let name = namespace.to_owned();
+        let local = tokio::task::spawn_blocking(move || Local::open(root, name, create))
+            .await
+            .map_err(|_| StoreError::Closed)??;
+        Self::bind(namespace, Arc::new(local), clock)
+    }
+}
+
+impl Local {
+    fn open(root: PathBuf, namespace: String, create: bool) -> Result<Self> {
+        let root = std::path::absolute(root).map_err(io_error)?;
+        if create {
+            fs::create_dir(&root).map_err(io_error)?;
+            sync_parent(&root)?;
+        }
+        require(root.symlink_metadata().map_err(io_error)?.is_dir())?;
+        let directory = File::open(&root).map_err(io_error)?;
+        directory.try_lock().map_err(|_| StoreError::Conflict)?;
+        let local = Self {
+            root,
+            directory,
+            namespace,
+            state: Mutex::new(None),
+        };
+        let state = local.recover(create)?;
+        *local.lock()? = Some(state);
+        Ok(local)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Option<State>>> {
+        self.state.lock().map_err(|_| StoreError::Closed)
+    }
+
+    fn recover(&self, create: bool) -> Result<State> {
+        let mut state = State::default();
+        if create {
+            self.advance(0, None)?;
+            return Ok(state);
+        }
+        let (through, expected) = self.pointer()?;
+        for serial in 1..=through {
+            let bytes = read(&self.root.join(name(serial)))?;
+            let commit = format::decode(&self.namespace, state.last, &bytes)?;
+            check(&state.view, serial, &commit)?;
+            state.view.apply(commit);
+            state.last = Some(hash_bytes(&bytes));
+        }
+        require(state.last == expected)?;
+        self.directory.sync_all().map_err(io_error)?;
+        Ok(state)
+    }
+
+    fn pointer(&self) -> Result<(i64, Option<Digest>)> {
+        let bytes = read(&self.root.join("HEAD"))?;
+        let value = cbor::decode(&bytes, &Limits::default())?;
+        let [kind, ns, serial, id] = fields(&value)?;
+        require(kind == &text("htlk.authority/0.1") && ns == &text(&self.namespace))?;
+        Ok((number(serial)?, optional(id, digest)?))
+    }
+
+    fn advance(&self, serial: i64, id: Option<Digest>) -> Result<()> {
+        let pointer = Value::Array(vec![
+            text("htlk.authority/0.1"),
+            text(&self.namespace),
+            Value::Integer(serial),
+            reference(id),
+        ]);
+        self.replace("HEAD", &cbor::encode(&pointer, &Limits::default())?)
+    }
+
+    fn replace(&self, target: &str, bytes: &[u8]) -> Result<()> {
+        let tmp = self.root.join(".pending");
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
+            _ => {},
+        }
+        let mut file = File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(io_error)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(io_error)?;
+        fs::rename(tmp, self.root.join(target)).map_err(io_error)?;
+        self.directory
+            .sync_all()
+            .map_err(|_| StoreError::CommitUnknown)
+    }
+
+    fn append(&self, state: &mut State, commit: Commit) -> Result<()> {
+        let bytes = format::encode(&self.namespace, state.last, &commit)?;
+        let serial = commit.receipt.serial;
+        let digest = Some(hash_bytes(&bytes));
+        self.replace(&name(serial), &bytes)?;
+        self.advance(serial, digest)?;
+        state.view.apply(commit);
+        state.last = digest;
+        Ok(())
+    }
+}
+
+impl Backend for Local {
+    fn head(&self, key: Key) -> Result<Option<Head>> {
+        Ok(self
+            .lock()?
+            .as_ref()
+            .ok_or(StoreError::Closed)?
+            .view
+            .heads
+            .get(&key)
+            .copied())
+    }
+
+    fn receipt(&self, id: Digest) -> Result<Option<Receipt>> {
+        Ok(self
+            .lock()?
+            .as_ref()
+            .ok_or(StoreError::Closed)?
+            .view
+            .receipts
+            .get(&id)
+            .copied())
+    }
+
+    fn publish(&self, proposal: Publication, clock: &dyn CoordinatorClock) -> Result<Receipt> {
+        let mut guard = self.lock()?;
+        let state = guard.as_mut().ok_or(StoreError::Closed)?;
+        let commit = prepare(&state.view, &proposal, clock)?;
+        let receipt = commit.receipt;
+        if !commit.heads.is_empty()
+            && let Err(error) = self.append(state, commit)
+        {
+            if error == StoreError::CommitUnknown {
+                *guard = None;
+            }
+            return Err(error);
+        }
+        Ok(receipt)
+    }
+}
+
+fn check(view: &View, serial: i64, commit: &Commit) -> Result<()> {
+    require(commit.receipt.serial == serial && commit.receipt.time_ms >= view.clock.time_ms)?;
+    require(!view.receipts.contains_key(&commit.receipt.request.id))?;
+    let visible = commit.heads.keys().any(|k| k.domain == super::Domain::Run);
+    require(view.clock.position.checked_add(i64::from(visible)) == Some(commit.receipt.position))
+}
+
+fn name(serial: i64) -> String {
+    format!("{serial:019}.cbor")
+}
+
+fn sync_parent(root: &Path) -> Result<()> {
+    let parent = root.parent().ok_or(StoreError::Invalid)?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(io_error)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    require(path.symlink_metadata().map_err(io_error)?.is_file())?;
+    let file = File::open(path).map_err(io_error)?;
+    let mut bytes = Vec::new();
+    let limit = Limits::default().max_document_bytes;
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    require(bytes.len() <= limit)?;
+    Ok(bytes)
+}
+
+fn io_error(_: std::io::Error) -> StoreError {
+    StoreError::Closed
+}

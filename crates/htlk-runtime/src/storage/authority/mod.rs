@@ -13,6 +13,9 @@ use std::{
 };
 
 mod decision;
+mod format;
+#[cfg(unix)]
+mod local;
 use decision::{Commit, prepare};
 
 type Result<T> = std::result::Result<T, StoreError>;

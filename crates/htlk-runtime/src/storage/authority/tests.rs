@@ -1,4 +1,57 @@
 use super::*;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reopening_recovers_only_the_durable_prefix_and_rejects_damage() {
+    use std::fs;
+    let clock = Arc::new(Time::default());
+    let root = std::env::temp_dir().join(format!("htlk-authority-{}", std::process::id()));
+    let original = ExecutionAuthority::create_local(&root, "ns", clock.clone())
+        .await
+        .unwrap();
+    assert!(
+        ExecutionAuthority::open_local(&root, "ns", clock.clone())
+            .await
+            .is_err()
+    );
+    conformance(&original, &clock).await;
+    let committed = original.head(run()).await.unwrap();
+    drop(original);
+    fs::write(root.join(".pending"), b"incomplete").unwrap();
+    fs::write(root.join("0000000000000000004.cbor"), b"orphan").unwrap();
+    assert!(
+        ExecutionAuthority::open_local(&root, "other", clock.clone())
+            .await
+            .is_err()
+    );
+    let restored = ExecutionAuthority::open_local(&root, "ns", clock.clone())
+        .await
+        .unwrap();
+    assert_eq!(restored.head(run()).await.unwrap(), committed);
+    let request = publication(1, None, Ownership::Unowned).request;
+    assert_eq!(
+        restored.reconcile(request).await.unwrap().unwrap().serial,
+        1
+    );
+    let park = Ownership::Park(Lease { owner: id(44), fence: 2 }, 90);
+    assert_eq!(
+        restored
+            .publish(publication(4, committed, park))
+            .await
+            .unwrap()
+            .serial,
+        4
+    );
+    drop(restored);
+    fs::write(root.join("0000000000000000002.cbor"), [0]).unwrap();
+    assert!(
+        ExecutionAuthority::open_local(&root, "ns", clock)
+            .await
+            .is_err()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 use std::sync::atomic::{AtomicI64, Ordering};
 
 #[derive(Default)]

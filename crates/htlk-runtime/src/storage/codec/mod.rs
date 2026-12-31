@@ -48,15 +48,15 @@ impl Stream {
     }
 }
 
-fn require(valid: bool) -> Result<()> {
+pub(super) fn require(valid: bool) -> Result<()> {
     valid.then_some(()).ok_or(INVALID)
 }
 
-fn text(value: &str) -> Value {
+pub(super) fn text(value: &str) -> Value {
     Value::Text(value.into())
 }
 
-fn string(value: &Value) -> Result<&str> {
+pub(super) fn string(value: &Value) -> Result<&str> {
     match value {
         Value::Text(s) => Ok(s),
         _ => Err(INVALID),
@@ -70,35 +70,35 @@ fn bytes(value: &Value) -> Result<&[u8]> {
     }
 }
 
-fn list(value: &Value) -> Result<&[Value]> {
+pub(super) fn list(value: &Value) -> Result<&[Value]> {
     match value {
         Value::Array(items) => Ok(items),
         _ => Err(INVALID),
     }
 }
 
-fn fields<const N: usize>(value: &Value) -> Result<&[Value; N]> {
+pub(super) fn fields<const N: usize>(value: &Value) -> Result<&[Value; N]> {
     list(value)?.try_into().map_err(|_| INVALID)
 }
 
-fn number(value: &Value) -> Result<i64> {
+pub(super) fn number(value: &Value) -> Result<i64> {
     match value {
         Value::Integer(n) if *n >= 0 => Ok(*n),
         _ => Err(INVALID),
     }
 }
 
-fn positive(value: &Value) -> Result<i64> {
+pub(super) fn positive(value: &Value) -> Result<i64> {
     let n = number(value)?;
     require(n > 0)?;
     Ok(n)
 }
 
-fn digest(value: &Value) -> Result<Digest> {
+pub(super) fn digest(value: &Value) -> Result<Digest> {
     string(value)?.parse().map_err(|_| INVALID)
 }
 
-fn optional<'a, T>(
+pub(super) fn optional<'a, T>(
     value: &'a Value,
     read: impl FnOnce(&'a Value) -> Result<T>,
 ) -> Result<Option<T>> {
@@ -109,7 +109,7 @@ fn optional<'a, T>(
     }
 }
 
-fn reference(digest: Option<Digest>) -> Value {
+pub(super) fn reference(digest: Option<Digest>) -> Value {
     digest.map_or(Value::Null, |d| text(&d.to_string()))
 }
 
