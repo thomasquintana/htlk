@@ -34,6 +34,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   executable origins, provenance, artifact references and MCP evidence.
 - Publish periodic, parked, terminal or explicitly requested checkpoints in
   the same fenced operation as the batch they cover.
+- Check checkpoint boundaries and historical dependencies against committed
+  indexes before lease acquisition. Reconcile ambiguous publications by receipt.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.

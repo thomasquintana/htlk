@@ -121,6 +121,10 @@ impl<'a> Index<'a> {
         })
     }
 
+    pub(crate) async fn check_root(&self, root: Digest) -> Result<()> {
+        self.read(root, None).await.map(|_| ())
+    }
+
     async fn read(&self, root: Digest, child: Option<Child>) -> Result<Page> {
         let data = self.blobs.get(root, None).await?;
         let value = cbor::decode(&data, self.limits)?;

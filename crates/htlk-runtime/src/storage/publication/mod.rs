@@ -233,8 +233,7 @@ impl PortableStore {
         let key = self.run_key(&stream)?;
         let head = self.authority.head(key).await?.ok_or(StoreError::Missing)?;
         let manifest = self.load(&stream, head).await?;
-        let codec = Checkpoint::new(&stream, &self.blobs, &self.limits, 4096, 65536)?;
-        let state = codec.replay(&manifest, max_segments).await?;
+        let state = self.restore(&manifest, max_segments).await?;
         validation::verify_owner(head, &state)?;
         Ok(RunView {
             store: self.clone(),
@@ -454,16 +453,7 @@ impl Prepared {
 
     async fn accept(mut self, store: &PortableStore, object: Digest) -> Result<(RunView, Receipt)> {
         self.bind_run(object);
-        let request = self.proposal.request;
-        let receipt = match store.authority.publish(self.proposal).await {
-            Err(StoreError::CommitUnknown) => store
-                .authority
-                .reconcile(request)
-                .await
-                .map_err(|_| StoreError::CommitUnknown)?
-                .ok_or(StoreError::CommitUnknown)?,
-            result => result?,
-        };
+        let receipt = store.authority.confirm(self.proposal).await?;
         let header = self.state.header();
         let head = Head {
             object,

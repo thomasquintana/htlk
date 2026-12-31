@@ -10,6 +10,7 @@ use crate::{
 use htlk_executable::cbor;
 use std::collections::BTreeSet;
 use std::num::NonZeroU16;
+mod restore;
 
 /// Automatic checkpoints for initialized runs. The default checkpoints every
 /// 256 committed batches, on parking and at the transition to terminal status.

@@ -60,6 +60,25 @@ pub(super) struct Ledger<'a> {
     entry: Option<JournalEntry>,
 }
 
+pub(crate) struct OwnerProjection {
+    pub revision: i64,
+    pub generation: i64,
+    pub root: Digest,
+}
+
+impl OwnerProjection {
+    pub(crate) fn parse(namespace: &str, key: Digest, value: &Value) -> Result<Self> {
+        let [kind, ns, owner, revision, _, generation, root] = fields(value)?;
+        require(kind == &text("htlk.owner/0.1") && ns == &text(namespace))?;
+        require(owner == &reference(Some(key)))?;
+        Ok(Self {
+            revision: positive(revision)?,
+            generation: positive(generation)?,
+            root: digest(root)?,
+        })
+    }
+}
+
 fn key(owner: &McpOwner) -> Key {
     Key {
         domain: Domain::Owner,
@@ -124,11 +143,10 @@ impl<'a> Ledger<'a> {
 
     async fn restore(&mut self, h: Head) -> Result<()> {
         let value = self.load(h.object).await?;
-        let [kind, ns, owner, revision, _, generation, root] = fields(&value)?;
-        require(kind == &text("htlk.owner/0.1") && ns == &text(&self.stream.namespace))?;
-        require(owner == &reference(Some(self.owner.key())) && revision == &Integer(h.generation))?;
-        self.generation = positive(generation)?;
-        self.root = Some(digest(root)?);
+        let pin = OwnerProjection::parse(&self.stream.namespace, self.owner.key(), &value)?;
+        require(pin.revision == h.generation)?;
+        self.generation = pin.generation;
+        self.root = Some(pin.root);
         self.original = self.root;
         Ok(())
     }
@@ -350,14 +368,6 @@ impl<'a> Ledger<'a> {
     async fn commit(self) -> Result<()> {
         let authority = self.store.authority();
         let proposal = self.proposal().await?;
-        let request = proposal.request;
-        match authority.publish(proposal).await {
-            Err(StoreError::CommitUnknown)
-                if matches!(authority.reconcile(request).await, Ok(Some(_))) =>
-            {
-                Ok(())
-            },
-            result => result.map(|_| ()),
-        }
+        authority.confirm(proposal).await.map(|_| ())
     }
 }

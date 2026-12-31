@@ -137,6 +137,70 @@ async fn automatic_barriers_bound_replay_on_interval_park_and_completion() {
 }
 
 #[tokio::test]
+async fn missing_historical_evidence_blocks_a_new_owner_even_with_newer_projection_available() {
+    let storage = partition();
+    let (rt, actor, lease, _) = waiting(&storage).await;
+    let run = lease.run_id();
+    let owner = McpOwner::new(
+        actor,
+        McpOwnerScope::Run(run.clone()),
+        lease.fence(),
+        storage.limits(),
+    )
+    .unwrap();
+    let epoch = |bytes: &[u8]| {
+        rt.store
+            .open_mcp_epoch(&owner, htlk_executable::digest::hash_bytes(bytes), 1000)
+    };
+    epoch(b"one").await.unwrap();
+    let before = storage.open(run.clone(), 128).await.unwrap();
+    let batch = renewal(&before, &lease);
+    let (snapshot, _) = before
+        .append_checkpoint(batch, Default::default())
+        .await
+        .unwrap();
+    epoch(b"two").await.unwrap();
+    let m = snapshot.manifest();
+    let codec = Checkpoint::new(&m.stream, storage.blobs(), storage.limits(), 4096, 65536).unwrap();
+    let deps = codec
+        .restore(m.checkpoint.unwrap())
+        .await
+        .unwrap()
+        .dependencies;
+    let historical = deps.objects[&("mcp".into(), owner.key().to_string())];
+    let manual = storage.clone().with_checkpoint_policy(CheckpointPolicy {
+        on_park: false,
+        ..Default::default()
+    });
+    let open =
+        || SqliteStore::portable(manual.clone(), Default::default(), Default::default()).unwrap();
+    open()
+        .park_run(&lease, 1000, m.through, 1500, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let watermark = storage.authority().watermark().await.unwrap();
+    let blobs = storage.blobs();
+    let bytes = blobs.get(historical, None).await.unwrap();
+    blobs.remove(historical).await.unwrap();
+    assert!(matches!(
+        open().acquire(run, "next".into(), 1000, 20000).await,
+        Err(StoreError::Missing)
+    ));
+    assert_eq!(storage.authority().watermark().await.unwrap(), watermark);
+    blobs.put(bytes).await.unwrap();
+    let fresh = open()
+        .acquire(run, "next".into(), 1000, 20000)
+        .await
+        .unwrap();
+    assert_eq!(fresh.fence(), lease.fence() + 1);
+    assert_eq!(
+        rt.store.renew(&lease, 1000, 22000).await,
+        Err(StoreError::Fenced)
+    );
+}
+
+#[tokio::test]
 async fn export_pins_the_wait_origin_and_protected_evidence_without_issuing_a_position() {
     let storage = partition();
     let (runtime, actor, lease, wait) = waiting(&storage).await;

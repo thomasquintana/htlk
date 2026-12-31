@@ -314,6 +314,20 @@ impl ExecutionAuthority {
         decision::reconcile(receipt, request)
     }
 
+    /// Submit exactly once. On transport ambiguity only the original durable
+    /// receipt permits the caller to continue, including after a lost dispatch claim.
+    pub(crate) async fn confirm(&self, proposal: Publication) -> Result<Receipt> {
+        let request = proposal.request;
+        match self.publish(proposal).await {
+            Err(StoreError::CommitUnknown) => self
+                .reconcile(request)
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?
+                .ok_or(StoreError::CommitUnknown),
+            result => result,
+        }
+    }
+
     /// Compare and publish verified references, never raw payloads. Callers
     /// must preserve staging protection through reconciliation on uncertainty.
     ///

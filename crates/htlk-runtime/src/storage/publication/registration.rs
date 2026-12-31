@@ -127,24 +127,16 @@ impl PortableStore {
             id: hash_bytes(bytes.as_bytes()),
             digest: change.object,
         };
-        let result = self
-            .authority
-            .publish(Publication {
+        self.authority
+            .confirm(Publication {
                 request,
                 observed_ms: 0,
                 deadline_ms: None,
                 processing: None,
                 changes: BTreeMap::from([(key, change)]),
             })
-            .await;
-        match result {
-            Err(StoreError::CommitUnknown)
-                if matches!(self.authority.reconcile(request).await, Ok(Some(_))) =>
-            {
-                Ok(())
-            },
-            other => other.map(|_| ()),
-        }
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn provenance(

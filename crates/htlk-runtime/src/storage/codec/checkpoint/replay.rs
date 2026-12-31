@@ -15,6 +15,15 @@ impl Checkpoint<'_> {
     /// excessive segment count, missing dependencies or a mismatched final head.
     pub async fn replay(&self, manifest: &Manifest, max_segments: usize) -> Result<ReplayState> {
         let base = self.base(manifest).await?;
+        self.suffix(manifest, max_segments, base).await
+    }
+
+    pub(crate) async fn suffix(
+        &self,
+        manifest: &Manifest,
+        max_segments: usize,
+        base: Option<super::Snapshot>,
+    ) -> Result<ReplayState> {
         let stop = base.as_ref().map(|s| s.segment);
         let chain = self.ancestry(manifest.segment, stop, max_segments).await?;
         let mut state = base.map(|s| s.state);
@@ -27,7 +36,7 @@ impl Checkpoint<'_> {
         Ok(state)
     }
 
-    async fn base(&self, manifest: &Manifest) -> Result<Option<super::Snapshot>> {
+    pub(crate) async fn base(&self, manifest: &Manifest) -> Result<Option<super::Snapshot>> {
         require(self.stream == &manifest.stream)?;
         match manifest.checkpoint {
             Some(id) => self.restore(id).await.map(Some),
