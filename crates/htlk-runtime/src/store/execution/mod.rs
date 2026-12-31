@@ -3,6 +3,7 @@ use super::*;
 
 mod checkpoints;
 mod deadlines;
+mod discovery;
 mod receipts;
 use checkpoints::record_page;
 
@@ -33,6 +34,9 @@ pub(crate) enum DeadlineTarget {
 
 impl SqliteStore {
     pub(crate) async fn parked_deadline(&self, run: &RunId) -> Result<Option<i64>, StoreError> {
+        if let Some(p) = self.partition()? {
+            return p.parked(run, None).await;
+        }
         let run = run.clone();
         self.connection.read(move |db| {
             Ok(db.query_row("SELECT eligible_at_ms FROM runs WHERE run_id=?1 AND status='running' AND owner IS NULL AND eligible_at_ms>0", [run.as_str()], |r| r.get(0)).optional()?)
@@ -47,6 +51,10 @@ impl SqliteStore {
         wake_at: i64,
         command_handoff: bool,
     ) -> Result<Option<i64>, StoreError> {
+        if let Some(p) = self.partition()? {
+            let now = self.coordinator_time(observed).await?;
+            return p.park(lease, now, sequence, wake_at, command_handoff).await;
+        }
         let limits = self.config.limits.clone();
         let lease = lease.clone();
         self.connection
@@ -80,6 +88,12 @@ impl SqliteStore {
         sequence: i64,
         now: i64,
     ) -> Result<bool, StoreError> {
+        if let Some(p) = self.partition()? {
+            return Ok(p
+                .parked(run, Some(sequence))
+                .await?
+                .is_some_and(|at| at > now));
+        }
         let run = run.clone();
         self.connection.read(move |db| {
             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?1 AND status='running' AND owner IS NULL AND sequence=?2 AND eligible_at_ms>?3)", params![run.as_str(), sequence, now], |r| r.get(0))?)
@@ -106,6 +120,10 @@ impl SqliteStore {
                 runs: Vec::new(),
                 next_eligible: None,
             });
+        }
+        if let Some(p) = self.partition()? {
+            let now = self.coordinator_time(observed).await?;
+            return p.due(now, limit as usize, selected, active).await;
         }
         let limits = self.config.limits.clone();
         self.connection

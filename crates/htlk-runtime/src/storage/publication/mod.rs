@@ -190,6 +190,20 @@ impl PortableStore {
         self.authority.head(key).await?.ok_or(StoreError::Missing)
     }
 
+    pub(crate) async fn identify(&self, key: Key, head: Head) -> Result<Manifest> {
+        let data = self.blobs.get(head.object, None).await?;
+        let value = htlk_executable::cbor::decode(&data, &self.limits)?;
+        let Some(Value::Text(id)) = super::codec::list(&value)?.get(3) else {
+            return Err(StoreError::Corrupt);
+        };
+        let stream =
+            self.stream(RunId::new(id.clone(), &self.limits).map_err(|_| StoreError::Corrupt)?);
+        require(self.run_key(&stream)? == key)?;
+        let manifest = Manifest::decode(&stream, &data, &self.limits)?;
+        require(manifest.generation == head.generation)?;
+        Ok(manifest)
+    }
+
     pub(crate) async fn journal(
         &self,
         run: &RunId,
@@ -305,7 +319,7 @@ impl Prepared {
             proposal,
             key,
             expected,
-            ownership: validation.ownership,
+            ownership: validation::waking(expected, validation.ownership),
         })
     }
 

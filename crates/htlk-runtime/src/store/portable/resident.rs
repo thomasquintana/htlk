@@ -10,6 +10,19 @@ use htlk_executable::digest::Digest;
 use std::{collections::BTreeSet, sync::Arc};
 
 impl Handle {
+    pub async fn check_non_mcp(&self, run: &RunId) -> Result<(), StoreError> {
+        if self
+            .view(run)
+            .await?
+            .state()
+            .records()
+            .any(|r| r.key.family == RecordFamily::Attempt)
+        {
+            return Err(StoreError::Invalid);
+        }
+        Ok(())
+    }
+
     pub async fn view(&self, run: &RunId) -> Result<Arc<RunView>, StoreError> {
         let head = self.storage.current(run).await?;
         if let Some(hit) = self

@@ -278,6 +278,19 @@ pub(super) fn reference(store: &PortableStore, id: &str) -> Result<Key> {
 }
 
 impl PortableStore {
+    pub(crate) async fn verify_slot(&self, metadata: &ArtifactMetadata) -> Result<()> {
+        let value = metadata
+            .to_value(&self.limits)
+            .map_err(|_| StoreError::Corrupt)?;
+        let Value::Map(fields) = &value else {
+            return Err(StoreError::Corrupt);
+        };
+        let producer = fields.get("producer").ok_or(StoreError::Corrupt)?;
+        let key = Key::new(Domain::Reference, producer, &self.limits)?;
+        let slot = self.authority.head(key).await?.ok_or(StoreError::Corrupt)?;
+        require(slot.object == hash_bytes(&cbor::encode(&value, &self.limits)?))
+    }
+
     fn wait_key(&self, id: &str) -> Result<Key> {
         Key::new(
             Domain::Binding,

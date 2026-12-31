@@ -74,6 +74,40 @@ impl RuntimePolicy for Policy {
 struct Clock(i64);
 
 #[tokio::test]
+async fn portable_discovery_distinguishes_timed_work_from_explicit_host_wakeup() {
+    use crate::store::{Acquisition, StoreError};
+    let (runtime, actor, lease, wait) = PARTITION.scope(partition, waiting_run()).await;
+    let run = lease.run_id();
+    let store = &runtime.store;
+    assert_eq!(store.running_runs(None, 1).await.unwrap(), [run.clone()]);
+    let sequence = store.run_header(run).await.unwrap().sequence;
+    store
+        .park_run(&lease, 1000, sequence, 1200, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = store.due_runs(1000, 1, None, vec![]).await.unwrap();
+    assert!(page.runs.is_empty());
+    assert_eq!(page.next_eligible, Some(1200));
+    assert!(matches!(
+        store
+            .acquire_inner(run, "scan".into(), 1000, 2000, Acquisition::Due)
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    let new = store
+        .acquire_inner(run, "command".into(), 1000, 2000, Acquisition::Parked)
+        .await
+        .unwrap();
+    assert!(new.fence() > lease.fence());
+    recovery::drive(runtime.clone(), new.clone(), true, 1)
+        .await
+        .unwrap();
+    accept_reply(&runtime, &actor, &new, wait).await;
+    assert_completed_reply(runtime, actor, new, wait).await;
+}
+
+#[tokio::test]
 async fn discovery_does_not_reacquire_a_run_reparked_after_the_scan() {
     use crate::store::{Acquisition, StoreError};
     let (runtime, _, lease, _) = waiting_run().await;

@@ -102,6 +102,13 @@ pub enum Ownership {
         /// Exclusive expiry.
         until_ms: i64,
     },
+    /// An explicit host command can wake an unowned, parked run early.
+    Wake {
+        /// New owner.
+        owner: Digest,
+        /// Exclusive expiry.
+        until_ms: i64,
+    },
     /// Require the live lease.
     Held(Lease),
     /// Extend an unexpired lease.
@@ -175,6 +182,23 @@ struct View {
 }
 
 impl View {
+    fn page(&self, domain: Domain, after: Option<Digest>) -> Vec<(Key, Head)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = match after {
+            Some(id) => Excluded(Key { domain, id }),
+            None => Included(Key {
+                domain,
+                id: Digest::from_bytes([0; 32]),
+            }),
+        };
+        self.heads
+            .range((start, Unbounded))
+            .take_while(|(key, _)| key.domain == domain)
+            .take(128)
+            .map(|(k, h)| (*k, *h))
+            .collect()
+    }
+
     fn apply(&mut self, commit: Commit) {
         if commit.heads.is_empty() {
             return;
@@ -191,6 +215,8 @@ impl View {
 }
 
 trait Backend: Send + Sync + Feed {
+    fn page(&self, domain: Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>>;
+
     fn head(&self, key: Key) -> Result<Option<Head>>;
 
     fn receipt(&self, id: Digest) -> Result<Option<Receipt>>;
@@ -209,6 +235,17 @@ pub struct ExecutionAuthority {
 }
 
 impl ExecutionAuthority {
+    pub(crate) async fn page(
+        &self,
+        domain: Domain,
+        after: Option<Digest>,
+    ) -> Result<Vec<(Key, Head)>> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || backend.page(domain, after))
+            .await
+            .map_err(|_| StoreError::Closed)?
+    }
+
     /// Create an ephemeral coordination domain for tests.
     ///
     /// # Errors
@@ -281,6 +318,13 @@ impl ExecutionAuthority {
 }
 
 impl Backend for Mutex<View> {
+    fn page(&self, domain: Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>> {
+        Ok(self
+            .lock()
+            .map_err(|_| StoreError::Closed)?
+            .page(domain, after))
+    }
+
     fn head(&self, key: Key) -> Result<Option<Head>> {
         Ok(self
             .lock()

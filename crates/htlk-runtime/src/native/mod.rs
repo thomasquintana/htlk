@@ -304,6 +304,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../store/portable/mod.rs"),
     include_bytes!("../store/portable/resident.rs"),
     include_bytes!("../store/portable/lease.rs"),
+    include_bytes!("../store/execution/discovery.rs"),
     include_bytes!("../store/transitions/portable_commit.rs"),
     include_bytes!("../storage/publication/start.rs"),
     include_bytes!("../store/runs/portable.rs"),

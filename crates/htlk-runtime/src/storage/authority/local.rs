@@ -230,6 +230,15 @@ impl Local {
 }
 
 impl Backend for Local {
+    fn page(&self, domain: super::Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>> {
+        Ok(self
+            .lock()?
+            .as_ref()
+            .ok_or(StoreError::Closed)?
+            .view
+            .page(domain, after))
+    }
+
     fn head(&self, key: Key) -> Result<Option<Head>> {
         Ok(self
             .lock()?

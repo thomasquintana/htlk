@@ -94,6 +94,17 @@ fn claim(batch: &Batch) -> Result<Ownership> {
     })
 }
 
+pub(super) fn waking(expected: Option<Head>, claim: Ownership) -> Ownership {
+    match claim {
+        Ownership::Acquire { owner, until_ms }
+            if expected.is_some_and(|h| h.owner.is_none() && h.eligible_ms > 0) =>
+        {
+            Ownership::Wake { owner, until_ms }
+        },
+        other => other,
+    }
+}
+
 fn held_batch(batch: &Batch) -> Result<Ownership> {
     require(
         batch

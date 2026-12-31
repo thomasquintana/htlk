@@ -212,6 +212,9 @@ impl SqliteStore {
         if page_size == 0 || page_size > self.config.max_page_size {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return p.running(after, page_size).await;
+        }
         let after = after.map(ToString::to_string);
         let limits = self.config.limits.clone();
         let first = "SELECT run_id FROM runs WHERE status='running' ORDER BY run_id LIMIT ?1";

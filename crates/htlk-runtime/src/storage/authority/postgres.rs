@@ -277,6 +277,19 @@ async fn offset(
 }
 
 impl Backend for Shared {
+    fn page(&self, domain: super::Domain, after: Option<Digest>) -> Result<Vec<(Key, Head)>> {
+        let client = self.client.lock().map_err(|_| StoreError::Closed)?;
+        let prefix = format!("{}:", format::domain(domain));
+        let start = after.map_or_else(|| prefix.clone(), |id| format!("{prefix}{id}"));
+        let end = format!("{prefix}~");
+        let rows=Handle::current().block_on(client.query(
+            "SELECT identity,head FROM htlk_authority_heads WHERE namespace=$1 AND identity COLLATE \"C\">$2 AND identity COLLATE \"C\"<$3 ORDER BY identity COLLATE \"C\" LIMIT 128",
+            &[&self.namespace,&start,&end])).map_err(database)?;
+        rows.into_iter()
+            .map(|row| page_entry(domain, &prefix, row))
+            .collect()
+    }
+
     fn head(&self, key: Key) -> Result<Option<Head>> {
         let client = self.client.lock().map_err(|_| StoreError::Closed)?;
         Ok(Handle::current()
@@ -293,4 +306,22 @@ impl Backend for Shared {
         let mut client = self.client.lock().map_err(|_| StoreError::Closed)?;
         Handle::current().block_on(accept(&mut client, &self.namespace, proposal, clock))
     }
+}
+
+fn page_entry(
+    domain: super::Domain,
+    prefix: &str,
+    row: tokio_postgres::Row,
+) -> Result<(Key, Head)> {
+    let name: &str = row.try_get(0).map_err(database)?;
+    let id = name
+        .strip_prefix(prefix)
+        .ok_or(StoreError::Corrupt)?
+        .parse()
+        .map_err(|_| StoreError::Corrupt)?;
+    let bytes: &[u8] = row.try_get(1).map_err(database)?;
+    Ok((
+        Key { domain, id },
+        format::decode_head(&cbor::decode(bytes, &Limits::default())?)?,
+    ))
 }

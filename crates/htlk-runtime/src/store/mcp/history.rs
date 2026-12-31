@@ -8,6 +8,10 @@ impl SqliteStore {
         invocation: Option<crate::identity::InvocationId>,
         attempt: Option<crate::identity::AttemptId>,
     ) -> Result<(Vec<Digest>, SecurityLabels), StoreError> {
+        if let Some(p) = self.partition()? {
+            p.check_non_mcp(run).await?;
+            return Ok((Vec::new(), SecurityLabels::default()));
+        }
         let (run, limits) = (run.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| run_metadata(db, &run, invocation, attempt, &limits))
@@ -19,6 +23,9 @@ impl SqliteStore {
         &self,
         run_id: &RunId,
     ) -> Result<(), StoreError> {
+        if let Some(p) = self.partition()? {
+            return p.check_non_mcp(run_id).await;
+        }
         let (run_id, limits, page_size) = (
             run_id.clone(),
             self.config.limits.clone(),
