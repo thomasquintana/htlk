@@ -72,8 +72,10 @@ async fn local(first_start: bool) -> Result<htlk_runtime::store::Store, htlk_run
 }
 ```
 
-Release all handles before reopening. Keep `objects` and `authority`
-together. Use `PortableStore::ephemeral` only for tests or demonstrations.
+Release all handles, including blob handles, before reopening. The local
+log commits prepared bytes with the authority update. Recovery finishes
+outstanding object writes. Back up `objects` and `authority` together,
+including hidden files. Use `PortableStore::ephemeral` only for tests or demonstrations.
 For shared execution, bind durable `Blobs` and an `ExecutionAuthority` with
 `PortableStore::new`. The optional catalog is independent of this path.
 

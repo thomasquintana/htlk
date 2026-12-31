@@ -88,10 +88,13 @@ establish a trusted hard meter.
 ## Choose and provision storage
 
 On Unix, [create an exclusive local partition](../crates/htlk-runtime/README.md#storage-backends)
-with `PortableStore::create_local`. Use `open_local` on subsequent starts
-and retain both directories in a consistent backup. A failed open is not
+with `PortableStore::create_local`. Its transaction log commits prepared
+objects with each authority update. The background worker copies those
+bytes to individual files. Close all handles, including blob handles, and
+back up the entire root, including hidden files. Use `open_local` on
+subsequent starts to recover unfinished copies. A failed open is not
 permission to create a replacement. This path runs with `default-features = false`.
-Check the [measured storage costs](performance.md#qualification-and-cutover)
+Check the [measured storage costs](performance.md#paired-local-log-5039754)
 before sizing a deployment.
 
 For multiple hosts, select the `postgres` feature and supply a dedicated

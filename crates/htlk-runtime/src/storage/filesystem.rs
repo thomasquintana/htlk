@@ -18,7 +18,7 @@ const PENDING: &str = ".htlk-pending";
 type Directories = Mutex<BTreeSet<PathBuf>>;
 
 impl PortableStore {
-    /// Create a new exclusive Unix partition under a stable, private parent.
+    /// Create a new exclusive logged Unix partition under a stable, private parent.
     /// Keep the `objects` and `authority` directories together across restarts.
     ///
     /// # Errors
@@ -36,13 +36,14 @@ impl PortableStore {
         spawn_blocking(move || initialize(&init))
             .await
             .map_err(|_| StoreError::Closed)??;
-        let blobs = local_blobs(&root, namespace, &limits).await?;
-        let authority =
-            ExecutionAuthority::create_local(root.join("authority"), namespace, clock).await?;
+        let (authority, provider) =
+            ExecutionAuthority::create_logged(root, namespace, clock).await?;
+        let blobs = Blobs::new(namespace, provider, limits.max_document_bytes)?;
         Self::new(authority, blobs, limits)
     }
 
-    /// Reopen a local partition. Release all handles before opening it again.
+    /// Recover a logged local partition, replaying any outstanding object writes.
+    /// Release all handles, including blob handles, before opening it again.
     ///
     /// # Errors
     /// Rejects missing roots, competing owners, namespace mismatch, broken
@@ -54,10 +55,8 @@ impl PortableStore {
         limits: Limits,
     ) -> Result<Self, StoreError> {
         validate_partition(namespace, &limits)?;
-        let root = root.as_ref();
-        let blobs = local_blobs(root, namespace, &limits).await?;
-        let authority =
-            ExecutionAuthority::open_local(root.join("authority"), namespace, clock).await?;
+        let (authority, provider) = ExecutionAuthority::open_logged(root, namespace, clock).await?;
+        let blobs = Blobs::new(namespace, provider, limits.max_document_bytes)?;
         Self::new(authority, blobs, limits)
     }
 }
@@ -83,19 +82,6 @@ fn validate_partition(namespace: &str, limits: &Limits) -> Result<(), StoreError
         return Err(StoreError::Invalid);
     }
     Ok(())
-}
-
-async fn local_blobs(root: &Path, namespace: &str, limits: &Limits) -> Result<Blobs, StoreError> {
-    let path = root.to_owned();
-    spawn_blocking(move || directory(&path))
-        .await
-        .map_err(|_| StoreError::Closed)??;
-    let files = FileBlobs::open(root.join("objects")).await?;
-    Ok(Blobs::new(
-        namespace,
-        Arc::new(files),
-        limits.max_document_bytes,
-    )?)
 }
 
 /// Local storage for filesystems supporting directory sync, hard links and

@@ -108,6 +108,43 @@ pub(super) fn s3(port: u16) -> Arc<dyn BlobProvider> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn local_blob_handles_keep_the_lease_and_swapped_objects_cannot_reopen() {
+    use crate::clock::SystemClock;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("htlk-swap-{}", getrandom::u64().unwrap()));
+    fs::create_dir(&root).unwrap();
+    let create = |name| {
+        PortableStore::create_local(
+            root.join(name),
+            "ns",
+            Arc::new(SystemClock),
+            Default::default(),
+        )
+    };
+    let open = || {
+        PortableStore::open_local(
+            root.join("a"),
+            "ns",
+            Arc::new(SystemClock),
+            Default::default(),
+        )
+    };
+    let blobs = create("a").await.unwrap().blobs().clone();
+    assert!(open().await.is_err());
+    drop(blobs);
+    drop(open().await.unwrap());
+    drop(create("b").await.unwrap());
+    fs::rename(root.join("a/objects"), root.join("saved")).unwrap();
+    fs::rename(root.join("b/objects"), root.join("a/objects")).unwrap();
+    assert!(open().await.is_err());
+    fs::rename(root.join("a/objects"), root.join("b/objects")).unwrap();
+    fs::rename(root.join("saved"), root.join("a/objects")).unwrap();
+    drop(open().await.unwrap());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn local_partition_never_initializes_a_missing_or_conflicting_half() {
     use crate::clock::SystemClock;
     use htlk_executable::cbor::Limits;

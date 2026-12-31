@@ -8,7 +8,7 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
-- Create or reopen a Unix execution partition with `PortableStore::create_local`
+- Create or recover a paired Unix log with `PortableStore::create_local`
   and `PortableStore::open_local`. Run the planning and approval workflow
   example without a database driver.
 
