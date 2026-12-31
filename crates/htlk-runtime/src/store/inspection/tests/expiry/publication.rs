@@ -1,6 +1,7 @@
 use super::*;
 use crate::{identity::ValueDigest, records::ManifestEntry};
 use htlk_executable::Port;
+mod portable;
 
 fn alias(artifact: &PreparedArtifact, case: &str) -> InputManifest {
     let limits = Limits::default();

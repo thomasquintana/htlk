@@ -3,12 +3,14 @@
 use super::BlobError;
 mod disk;
 mod downloads;
+mod resolver;
 pub use disk::DiskCache;
 pub use downloads::Downloads;
 use htlk_executable::{
     cbor::{self, Limits, Value},
     digest::{Digest, hash_bytes},
 };
+pub use resolver::{ArtifactAccess, Resolver};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -31,6 +33,7 @@ struct Resident {
 
 struct Entry {
     digest: Digest,
+    encoded_len: usize,
     value: Arc<Value>,
     weight: usize,
 }
@@ -53,10 +56,14 @@ impl EntityCache {
 
     /// Get the exact version, promoting a hit. A poisoned cache is a miss.
     pub fn get(&self, digest: Digest) -> Option<Arc<Value>> {
+        self.lookup(digest).map(|(value, _)| value)
+    }
+
+    fn lookup(&self, digest: Digest) -> Option<(Arc<Value>, usize)> {
         let mut state = self.state.lock().ok()?;
         let pos = state.entries.iter().position(|e| e.digest == digest)?;
         let entry = state.entries.remove(pos)?;
-        let value = entry.value.clone();
+        let value = (entry.value.clone(), entry.encoded_len);
         state.entries.push_back(entry);
         Some(value)
     }
@@ -77,6 +84,7 @@ impl EntityCache {
             state.retain(
                 Entry {
                     digest,
+                    encoded_len: bytes.len(),
                     weight,
                     value: value.clone(),
                 },
