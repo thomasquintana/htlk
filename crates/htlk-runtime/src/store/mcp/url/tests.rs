@@ -200,11 +200,15 @@ impl Fixture {
 
 #[actix::test]
 async fn only_the_exact_saved_consent_can_be_retrieved_after_the_epoch_closes() {
-    receipts(Fixture::new().await).await;
-    receipts(Fixture::portable().await).await;
+    for f in [Fixture::new().await, Fixture::portable().await] {
+        let id = receipts(&f).await;
+        let stored = f.inspect(id).await;
+        assert_eq!(stored.consent, McpUrlConsent::Accepted);
+        assert_eq!(stored.completed_ms, None);
+    }
 }
 
-async fn receipts(f: Fixture) {
+async fn receipts(f: &Fixture) -> Digest {
     let id = f.require(50).await.unwrap();
     let digest = f.inspect(id).await.request.params().digest();
     assert_eq!(
@@ -232,9 +236,7 @@ async fn receipts(f: Fixture) {
             Err(StoreError::IdempotencyConflict)
         );
     }
-    let stored = f.inspect(id).await;
-    assert_eq!(stored.consent, McpUrlConsent::Accepted);
-    assert_eq!(stored.completed_ms, None);
+    id
 }
 
 #[actix::test]

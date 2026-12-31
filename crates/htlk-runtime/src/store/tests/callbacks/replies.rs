@@ -44,6 +44,12 @@ async fn quotas(r: Run) {
         r.db.retain_mcp_late_reply(&r.owner, first, evidence, 1)
             .await
             .unwrap();
+    assert!(
+        r.db.mcp_late_replies(&r.owner, second.id, None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     r.db.settle_mcp_work(&r.owner, first, digest, 7)
         .await
         .unwrap();
