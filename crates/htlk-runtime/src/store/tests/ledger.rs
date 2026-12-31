@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::client::McpWorkDelivery;
 use crate::{HostContext, mcp::client::McpOwner, records::SecurityLabels, storage::PortableStore};
 use std::sync::Arc;
 
@@ -45,6 +46,80 @@ async fn admit(db: &Store, owner: &McpOwner, session: Digest) -> Digest {
         .await
         .unwrap()
         .id
+}
+
+#[tokio::test]
+async fn cancellation_and_transport_ack_do_not_release_work_until_explicit_settlement() {
+    let (storage, db, owner, session) = start().await;
+    let id = admit(&db, &owner, session).await;
+    db.begin_mcp_work(&owner, id, 10, 1, 1).await.unwrap();
+    let cancelled = db.cancel_mcp_work(&owner, id, 10).await.unwrap();
+    assert!(cancelled.outstanding);
+    let refusal = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"cancelled"}}"#.to_vec();
+    db.record_mcp_cancelled_reply(&owner, id, refusal.clone(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.record_mcp_delivery(&owner, id, true, 10).await,
+        Err(StoreError::Invalid)
+    );
+    db.record_mcp_delivery(&owner, id, false, 10).await.unwrap();
+    db.record_mcp_delivery(&owner, id, true, 10).await.unwrap();
+    db.release_mcp_owner(&owner, 10).await.unwrap();
+    let next = db
+        .acquire_mcp_owner(owner.host(), "client", 10, 200)
+        .await
+        .unwrap();
+    let late = async |delivery, label: &str| {
+        db.retain_mcp_late_reply(
+            &owner,
+            id,
+            McpLateEvidence {
+                reply: br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec(),
+                labels: SecurityLabels::new(vec![label.into()], storage.limits()).unwrap(),
+                usage: Some(Value::Integer(9)),
+                work_delivery: delivery,
+            },
+            2,
+        )
+        .await
+        .unwrap()
+    };
+    let unknown = late(McpWorkDelivery::Uncertain, "model").await;
+    assert_eq!(
+        db.settle_mcp_work(&next, id, unknown, 10)
+            .await
+            .unwrap_err(),
+        StoreError::Invalid
+    );
+    let known = late(McpWorkDelivery::Completed, "model").await;
+    assert_eq!(late(McpWorkDelivery::Completed, "result").await, known);
+    assert_eq!(
+        db.mcp_late_replies(&next, id, None, 5).await.unwrap().len(),
+        2
+    );
+    assert_eq!(db.mcp_owner_usage(&next).await.unwrap().outstanding, 1);
+    let settled = db.settle_mcp_work(&next, id, known, 10).await.unwrap();
+    assert_eq!(settled.state, McpWorkState::Cancelled);
+    assert_eq!(settled.reply, Some(refusal));
+    assert!(settled.transport_accepted);
+    db.close().await.unwrap();
+    verify_settled(&storage, &next, id, known).await;
+}
+
+async fn verify_settled(storage: &PortableStore, next: &McpOwner, id: Digest, known: Digest) {
+    let recovered = open(storage);
+    let (saved, evidence) = recovered.mcp_work_outcome(next, id).await.unwrap();
+    assert_eq!(evidence.unwrap().usage, Some(Value::Integer(9)));
+    assert_eq!(saved.settlement_digest, Some(known));
+    let expected = SecurityLabels::new(
+        vec!["model".into(), "request".into(), "result".into()],
+        storage.limits(),
+    )
+    .unwrap();
+    assert_eq!(saved.labels, expected);
+    let usage = recovered.mcp_owner_usage(next).await.unwrap();
+    assert_eq!((usage.calls_spent, usage.outstanding), (1, 0));
 }
 
 #[tokio::test]

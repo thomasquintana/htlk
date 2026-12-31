@@ -7,6 +7,17 @@ impl SqliteStore {
         owner: &McpOwner,
         id: Digest,
     ) -> Result<(McpStoredInteraction, Option<McpLateReply>), StoreError> {
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner).await?.work_outcome(id).await;
+        }
+        self.sql_outcome(owner, id).await
+    }
+
+    async fn sql_outcome(
+        &self,
+        owner: &McpOwner,
+        id: Digest,
+    ) -> Result<(McpStoredInteraction, Option<McpLateReply>), StoreError> {
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -37,6 +48,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<McpStoredInteraction, StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| tx.settle(id, late_digest)).await;
+        }
         self.with_work(owner, id, now_ms, move |work| work.settle(late_digest))
             .await
     }

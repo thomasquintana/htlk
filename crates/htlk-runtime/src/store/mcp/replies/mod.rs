@@ -1,6 +1,6 @@
 //! Check wire correlation and commit responder receipts before dispatch.
 use super::*;
-mod late;
+pub(super) mod late;
 pub use late::McpLateEvidence;
 pub(super) use late::late_reply;
 
@@ -26,16 +26,16 @@ enum Completion {
     },
 }
 
-struct Reply {
-    id: Digest,
-    responder: HostContext,
-    idempotency_key: String,
-    reply: Vec<u8>,
-    labels: SecurityLabels,
-    usage: Option<Vec<u8>>,
-    work_delivery: McpWorkDelivery,
-    live_reply: bool,
-    digest: Digest,
+pub(super) struct Reply {
+    pub(super) id: Digest,
+    pub(super) responder: HostContext,
+    pub(super) idempotency_key: String,
+    pub(super) reply: Vec<u8>,
+    pub(super) labels: SecurityLabels,
+    pub(super) usage: Option<Vec<u8>>,
+    pub(super) work_delivery: McpWorkDelivery,
+    pub(super) live_reply: bool,
+    pub(super) digest: Digest,
 }
 
 impl SqliteStore {
@@ -89,6 +89,18 @@ impl SqliteStore {
     ) -> Result<McpStoredInteraction, StoreError> {
         let now_ms = submission.now_ms;
         let reply = self.prepare_mcp_reply(id, submission, completion)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| tx.reply(&reply)).await;
+        }
+        self.sql_reply(owner, now_ms, reply).await
+    }
+
+    async fn sql_reply(
+        &self,
+        owner: &McpOwner,
+        now_ms: i64,
+        reply: Reply,
+    ) -> Result<McpStoredInteraction, StoreError> {
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -140,7 +152,10 @@ impl SqliteStore {
     }
 }
 
-fn encode_usage(usage: Option<Value>, limits: &Limits) -> Result<Option<Vec<u8>>, StoreError> {
+pub(super) fn encode_usage(
+    usage: Option<Value>,
+    limits: &Limits,
+) -> Result<Option<Vec<u8>>, StoreError> {
     let usage = usage
         .map(|value| cbor::encode(&value, limits))
         .transpose()?;
@@ -279,14 +294,19 @@ impl Reply {
         old: &McpStoredInteraction,
         now: i64,
     ) -> Result<(), StoreError> {
-        let Self {
-            work_delivery,
-            live_reply,
-            ..
-        } = *self;
-        if live_reply {
+        if self.live_reply {
             session_authority(tx, owner, old.session, true)?;
         }
+        self.check_current(owner, old, now)
+    }
+
+    pub(super) fn check_current(
+        &self,
+        owner: &McpOwner,
+        old: &McpStoredInteraction,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let work_delivery = self.work_delivery;
         if old.state != McpWorkState::Intent
             && !(old.state == McpWorkState::Pending && work_delivery == McpWorkDelivery::NotStarted)
         {

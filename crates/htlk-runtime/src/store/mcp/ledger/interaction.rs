@@ -82,6 +82,10 @@ impl Ledger<'_> {
     }
 
     pub(in crate::store::mcp) async fn record(&self, id: Digest) -> Result<McpStoredInteraction> {
+        self.work_outcome(id).await.map(|(r, _)| r)
+    }
+
+    pub(super) async fn read_record(&self, id: Digest) -> Result<McpStoredInteraction> {
         let value = self
             .get("interaction", &id.to_string())
             .await?

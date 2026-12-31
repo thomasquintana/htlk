@@ -1,7 +1,7 @@
 //! Mutating work commands recheck ownership and load the exact interaction under one lock.
 use super::*;
 pub(super) mod claims;
-mod delivery;
+pub(super) mod delivery;
 mod settlement;
 
 struct Work<'a, 'db> {

@@ -14,6 +14,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<McpStoredInteraction, StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| tx.cancel(id)).await;
+        }
         self.with_work(owner, id, now_ms, move |work| work.cancel())
             .await
     }
@@ -35,6 +38,10 @@ impl SqliteStore {
         if reply.len() > self.config.limits.max_document_bytes / 8 {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| tx.cancelled_reply(id, &reply))
+                .await;
+        }
         self.with_work(owner, id, now_ms, move |work| work.cancelled_reply(reply))
             .await
     }
@@ -52,6 +59,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| tx.delivery(id, accepted)).await;
+        }
         self.with_work(owner, id, now_ms, move |work| work.delivery(accepted))
             .await
     }
@@ -155,7 +165,10 @@ impl Work<'_, '_> {
     }
 }
 
-fn attempts(old: &McpStoredInteraction, accepted: bool) -> Result<Option<u64>, StoreError> {
+pub(in crate::store::mcp) fn attempts(
+    old: &McpStoredInteraction,
+    accepted: bool,
+) -> Result<Option<u64>, StoreError> {
     if old.reply.is_none() || (accepted && old.send_attempts == 0) {
         return Err(StoreError::Invalid);
     }

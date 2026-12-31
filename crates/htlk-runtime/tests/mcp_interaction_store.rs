@@ -70,14 +70,43 @@ fn reply(id: &str) -> Vec<u8> {
 
 #[test]
 fn competing_claims_and_lost_reply_acknowledgements_never_authorize_duplicate_work() {
+    competing_claims(None);
+}
+
+#[test]
+fn portable_claims_and_lost_acknowledgements_do_not_redispatch() {
+    struct Clock;
+    impl htlk_runtime::clock::CoordinatorClock for Clock {
+        fn now_ms(&self) -> Result<i64, htlk_runtime::failure::RuntimeFailure> {
+            Ok(100)
+        }
+    }
+    let storage = htlk_runtime::storage::PortableStore::ephemeral(
+        "callback",
+        std::sync::Arc::new(Clock),
+        Limits::default(),
+    )
+    .unwrap();
+    competing_claims(Some(storage));
+}
+
+fn competing_claims(storage: Option<htlk_runtime::storage::PortableStore>) {
     let path = Database::new();
     actix::System::new().block_on(async {
-        let first = SqliteStore::open(&path.0, StoreConfig::default())
-            .await
-            .unwrap();
-        let second = SqliteStore::open(&path.0, StoreConfig::default())
-            .await
-            .unwrap();
+        let open = async || match &storage {
+            Some(p) => htlk_runtime::store::Store::portable(
+                p.clone(),
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap(),
+            None => SqliteStore::open(&path.0, StoreConfig::default())
+                .await
+                .unwrap()
+                .into(),
+        };
+        let first = open().await;
+        let second = open().await;
         let alice = host("alice");
         let owner = first
             .acquire_mcp_owner(&alice, "ide", 10, 1000)
@@ -196,9 +225,7 @@ fn competing_claims_and_lost_reply_acknowledgements_never_authorize_duplicate_wo
         second.close().await.unwrap();
 
         // A fresh connection sees saved work after a lost send acknowledgement.
-        let recovered = SqliteStore::open(&path.0, StoreConfig::default())
-            .await
-            .unwrap();
+        let recovered = open().await;
         let McpWorkClaim::Existing(saved) = recovered
             .begin_mcp_work(&owner, record.id, 70, 2, 1)
             .await

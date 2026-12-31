@@ -27,13 +27,30 @@ impl SqliteStore {
         evidence: McpLateEvidence,
         maximum_replies: usize,
     ) -> Result<Digest, StoreError> {
+        self.check_evidence_bounds(evidence.reply.len(), maximum_replies)?;
+        if let Some(p) = self.partition()? {
+            return ledger::transact(|| async {
+                let tx = ledger::Ledger::evidence(p, owner, 0).await?;
+                tx.retain_late(id, &evidence, maximum_replies).await
+            })
+            .await;
+        }
+        self.sql_late(owner, id, evidence, maximum_replies).await
+    }
+
+    async fn sql_late(
+        &self,
+        owner: &McpOwner,
+        id: Digest,
+        evidence: McpLateEvidence,
+        maximum_replies: usize,
+    ) -> Result<Digest, StoreError> {
         let McpLateEvidence {
             reply,
             labels,
             work_delivery,
             usage,
         } = evidence;
-        self.check_evidence_bounds(reply.len(), maximum_replies)?;
         let usage = encode_usage(usage, &self.config.limits)?;
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection.call(move |db| -> Result<_, StoreError> {
@@ -71,6 +88,12 @@ impl SqliteStore {
         page_size: usize,
     ) -> Result<Vec<McpLateReply>, StoreError> {
         let count = self.page_size(page_size)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner)
+                .await?
+                .late_page(id, after, page_size)
+                .await;
+        }
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -121,7 +144,7 @@ fn evidence_target(
     Ok(old)
 }
 
-fn retained_size(
+pub(in crate::store::mcp) fn retained_size(
     retained: usize,
     result: &McpLateReply,
     limits: &Limits,
@@ -179,7 +202,7 @@ fn merge_protection(
     encode_protection(&protection, limits)
 }
 
-fn late_identity(
+pub(in crate::store::mcp) fn late_identity(
     id: Digest,
     raw: Digest,
     delivery: McpWorkDelivery,

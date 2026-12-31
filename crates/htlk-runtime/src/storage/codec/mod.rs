@@ -63,7 +63,7 @@ pub(crate) fn string(value: &Value) -> Result<&str> {
     }
 }
 
-fn bytes(value: &Value) -> Result<&[u8]> {
+pub(crate) fn bytes(value: &Value) -> Result<&[u8]> {
     match value {
         Value::Bytes(b) => Ok(b),
         _ => Err(INVALID),
