@@ -1,5 +1,6 @@
 //! Bounded journal pages and independently acknowledged outbox hints.
 use super::*;
+mod logical;
 
 impl SqliteStore {
     /// Reads a bounded journal page after an exclusive sequence cursor. A page may
@@ -46,9 +47,20 @@ impl SqliteStore {
     /// the same hints until their delivery is acknowledged.
     ///
     /// # Errors
-    /// Returns invalid page size, corrupt IDs or SQLite failure.
+    /// Returns invalid page size, corrupt IDs or storage failure.
     pub async fn pending_outbox(&self, page_size: usize) -> Result<Vec<OutboxNotice>, StoreError> {
         let count = self.page_size(page_size)?;
+        if let Some(p) = self.partition()? {
+            return logical::pending(&p.storage, page_size).await;
+        }
+        self.sql_pending(count, page_size).await
+    }
+
+    async fn sql_pending(
+        &self,
+        count: i64,
+        page_size: usize,
+    ) -> Result<Vec<OutboxNotice>, StoreError> {
         let limits = self.config.limits.clone();
         self.connection
             .read(move |db| -> Result<Vec<OutboxNotice>, StoreError> {
@@ -72,8 +84,11 @@ impl SqliteStore {
     /// or journal outcome and grants no graph-execution authority.
     ///
     /// # Errors
-    /// Returns an unknown notice or SQLite failure.
+    /// Returns an unknown notice or storage failure.
     pub async fn acknowledge(&self, notice: &OutboxNotice) -> Result<(), StoreError> {
+        if let Some(p) = self.partition()? {
+            return logical::acknowledge(&p.storage, notice).await;
+        }
         let notice = notice.clone();
         self.connection
             .write_run(

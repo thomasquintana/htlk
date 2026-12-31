@@ -160,6 +160,10 @@ async fn portable_pure_batch_exposes_only_its_final_revision_at_one_position() {
         .unwrap();
     assert_eq!(journal.len(), 2);
     assert_eq!(journal[1].sequence, after.header().sequence);
+    let notices = store.pending_outbox(100).await.unwrap();
+    assert_eq!(notices.len(), 4);
+    assert!(notices.iter().map(|n| n.sequence).eq(1..=4));
+    acknowledge(&store, notices[..2].to_vec(), &notices[2..], &after).await;
 }
 
 async fn check_publication(

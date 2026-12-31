@@ -48,6 +48,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../store/transitions/batch.rs"),
     include_bytes!("../store/transitions/response.rs"),
     include_bytes!("../store/transitions/delivery.rs"),
+    include_bytes!("../store/transitions/delivery/logical.rs"),
     include_bytes!("../store/replay/mod.rs"),
     include_bytes!("../store/replay/initialization.rs"),
     include_bytes!("../store/replay/records.rs"),

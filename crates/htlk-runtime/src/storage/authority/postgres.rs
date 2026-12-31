@@ -241,7 +241,7 @@ impl super::Feed for Shared {
         Ok(Some(commit))
     }
 
-    fn offset(&self, consumer: Digest, expected: Option<i64>) -> Result<i64> {
+    fn offset(&self, consumer: super::Offset, expected: Option<i64>) -> Result<i64> {
         let mut client = self.client.lock().map_err(|_| StoreError::Closed)?;
         Handle::current().block_on(offset(
             &mut client,

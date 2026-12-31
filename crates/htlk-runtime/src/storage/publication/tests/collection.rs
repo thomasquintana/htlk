@@ -110,6 +110,7 @@ async fn race(a: ExecutionAuthority, b: ExecutionAuthority, backend: Arc<dyn Blo
     let writer = PortableStore::bind(b, blobs, limits).unwrap();
     let data = b"reused across uploads";
     let id = writer.blobs.put(data.to_vec()).await.unwrap();
+    let reader = collector.clone();
     let task = tokio::spawn(async move { collector.collect(None, 16).await });
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -139,6 +140,30 @@ async fn race(a: ExecutionAuthority, b: ExecutionAuthority, backend: Arc<dyn Blo
     assert_eq!(writer.collect(None, 128).await.unwrap().removed, 0);
     assert_eq!(writer.graph_bytes(id).await.unwrap(), data);
     assert_eq!(writer.open(run(), 2).await.unwrap().head, view.head);
+    delivery(reader, writer).await;
+}
+
+async fn delivery(a: PortableStore, b: PortableStore) {
+    use crate::store::Store;
+    let authority = a.authority().clone();
+    let before = authority.watermark().await.unwrap();
+    let bind = |s| Store::portable(s, Default::default(), Default::default()).unwrap();
+    let (reader, writer) = (bind(a), bind(b));
+    let notices = reader.pending_outbox(10).await.unwrap();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(writer.pending_outbox(10).await.unwrap(), notices);
+    let (a, b) = tokio::join!(
+        reader.acknowledge(&notices[1]),
+        writer.acknowledge(&notices[1])
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(reader.pending_outbox(10).await.unwrap(), notices[..1]);
+    reader.acknowledge(&notices[0]).await.unwrap();
+    let (a, b) = tokio::join!(reader.pending_outbox(10), writer.pending_outbox(10));
+    assert!(a.unwrap().is_empty());
+    assert!(b.unwrap().is_empty());
+    assert_eq!(authority.watermark().await.unwrap(), before);
 }
 
 #[cfg(feature = "postgres")]

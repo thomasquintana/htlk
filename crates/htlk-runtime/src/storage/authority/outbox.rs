@@ -12,12 +12,31 @@ pub struct Notification {
     pub heads: BTreeMap<Key, Head>,
 }
 
+// Disjoint from application-chosen digests. Each logical acknowledgment is
+// a one-step cursor; Prefix skips only fully delivered physical publications.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Offset {
+    Consumer(Digest),
+    Prefix,
+    Delivered(Digest),
+}
+
+impl std::fmt::Display for Offset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Consumer(id) => write!(f, "{id}"),
+            Self::Prefix => f.write_str("delivered-prefix"),
+            Self::Delivered(id) => write!(f, "delivered-{id}"),
+        }
+    }
+}
+
 pub(super) trait Feed {
     fn watermark(&self) -> Result<(i64, i64, i64)>;
 
     fn event(&self, serial: i64) -> Result<Option<Notification>>;
 
-    fn offset(&self, consumer: Digest, advance: Option<i64>) -> Result<i64>;
+    fn offset(&self, consumer: Offset, advance: Option<i64>) -> Result<i64>;
 }
 
 impl ExecutionAuthority {
@@ -62,6 +81,10 @@ impl ExecutionAuthority {
     /// # Errors
     /// Rejects gaps, regressions, uncommitted serials and unavailable storage.
     pub async fn offset(&self, consumer: Digest, advance_from: Option<i64>) -> Result<i64> {
+        self.cursor(Offset::Consumer(consumer), advance_from).await
+    }
+
+    pub(crate) async fn cursor(&self, consumer: Offset, advance_from: Option<i64>) -> Result<i64> {
         if advance_from.is_some_and(|n| !(0..i64::MAX).contains(&n)) {
             return Err(StoreError::Invalid);
         }
@@ -100,7 +123,7 @@ impl Feed for Mutex<View> {
             .cloned())
     }
 
-    fn offset(&self, consumer: Digest, expected: Option<i64>) -> Result<i64> {
+    fn offset(&self, consumer: Offset, expected: Option<i64>) -> Result<i64> {
         let mut state = self.lock().map_err(|_| StoreError::Closed)?;
         let current = state.offsets.get(&consumer).copied().unwrap_or(0);
         let next = advance(current, expected, state.clock.serial)?;

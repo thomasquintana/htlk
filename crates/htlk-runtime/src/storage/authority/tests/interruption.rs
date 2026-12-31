@@ -15,7 +15,7 @@ impl Feed for LostReply {
         self.view.event(serial)
     }
 
-    fn offset(&self, consumer: Digest, advance: Option<i64>) -> Result<i64> {
+    fn offset(&self, consumer: Offset, advance: Option<i64>) -> Result<i64> {
         self.view.offset(consumer, advance)
     }
 }

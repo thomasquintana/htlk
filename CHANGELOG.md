@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Deliver pending journal hints on portable partitions with durable, independent
+  acknowledgments for each decision in a batch.
+
 - Group Apple filesystem device-cache flushes at publication boundaries while
   synchronizing each prepared immutable file and directory before acceptance.
 

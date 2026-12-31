@@ -204,7 +204,7 @@ impl super::Feed for Local {
         format::decode(&self.namespace, prior, &bytes).map(Some)
     }
 
-    fn offset(&self, consumer: Digest, expected: Option<i64>) -> Result<i64> {
+    fn offset(&self, consumer: super::Offset, expected: Option<i64>) -> Result<i64> {
         let guard = self.lock()?;
         let serial = guard.as_ref().ok_or(StoreError::Closed)?.view.clock.serial;
         let file = format!("offset-{consumer}.cbor");
@@ -214,7 +214,7 @@ impl super::Feed for Local {
             let data = Value::Array(vec![
                 text("htlk.offset/0.1"),
                 text(&self.namespace),
-                reference(Some(consumer)),
+                offset_id(consumer),
                 Value::Integer(next),
             ]);
             self.replace(&file, &cbor::encode(&data, &Limits::default())?)?;
@@ -223,8 +223,15 @@ impl super::Feed for Local {
     }
 }
 
+fn offset_id(consumer: super::Offset) -> Value {
+    match consumer {
+        super::Offset::Consumer(id) => reference(Some(id)),
+        _ => text(&consumer.to_string()),
+    }
+}
+
 impl Local {
-    fn read_offset(&self, file: &str, consumer: Digest) -> Result<i64> {
+    fn read_offset(&self, file: &str, consumer: super::Offset) -> Result<i64> {
         let path = self.root.join(file);
         if !path.try_exists().map_err(io_error)? {
             return Ok(0);
@@ -234,7 +241,7 @@ impl Local {
         require(
             kind == &text("htlk.offset/0.1")
                 && ns == &text(&self.namespace)
-                && id == &reference(Some(consumer)),
+                && id == &offset_id(consumer),
         )?;
         number(n)
     }

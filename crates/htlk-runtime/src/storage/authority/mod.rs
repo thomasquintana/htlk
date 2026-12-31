@@ -18,6 +18,7 @@ mod history;
 pub use history::{Boundary, History};
 mod outbox;
 pub use outbox::Notification;
+pub(crate) use outbox::Offset;
 #[cfg(unix)]
 mod local;
 #[cfg(feature = "postgres")]
@@ -190,7 +191,7 @@ struct Clock {
 struct View {
     history: history::Timeline,
     memory_log: Vec<Commit>,
-    offsets: BTreeMap<Digest, i64>,
+    offsets: BTreeMap<Offset, i64>,
     clock: Clock,
     heads: BTreeMap<Key, Head>,
     receipts: BTreeMap<Digest, Receipt>,

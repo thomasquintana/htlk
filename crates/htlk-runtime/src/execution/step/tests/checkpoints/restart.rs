@@ -83,6 +83,13 @@ async fn park(root: &Path) -> crate::identity::RunId {
     assert_eq!(unchanged.manifest().through, sequence);
     assert!(unchanged.manifest().checkpoint.is_none());
     assert_eq!(release().await.unwrap(), Some(sequence + 1));
+    let reader = SqliteStore::portable(storage, Default::default(), Default::default()).unwrap();
+    let pending = reader.pending_outbox(100).await.unwrap();
+    assert_eq!(pending.last().unwrap().sequence, sequence + 1);
+    for i in [0, 2] {
+        rt.store.acknowledge(&pending[i]).await.unwrap();
+    }
+    assert_eq!(rt.store.pending_outbox(1).await.unwrap(), pending[1..2]);
     run.clone()
 }
 
@@ -97,6 +104,14 @@ async fn finish(root: &Path) {
         panic!("expected a single run");
     };
     let view = storage.open(run.clone(), 1).await.unwrap();
+    let pending = store.pending_outbox(100).await.unwrap();
+    assert!(
+        pending
+            .iter()
+            .map(|n| n.sequence)
+            .eq((2..=view.manifest().through).filter(|s| *s != 3))
+    );
+    assert!(pending.iter().all(|n| n.run_id == *run));
     let wait = view
         .state()
         .records()

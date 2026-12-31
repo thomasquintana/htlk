@@ -112,6 +112,13 @@ is a separate, rebuildable summary with independent progress; it receives no
 serialized context, journal payload, value or protected response. Catalog lag
 cannot alter an authoritative query or authorize work.
 
+The logical outbox delivers one hint per committed `(run, sequence)`, including
+every decision inside an atomic publication. Acknowledge these hints durably,
+idempotently and in arbitrary order. A contiguous physical cursor may skip a
+publication only after all its run hints have been acknowledged. Keep both
+forms of progress disjoint from application consumer offsets. Neither changes
+the inspection position, emits a notification or grants execution rights.
+
 ## Expiry and collection
 
 Commit tombstones under the same authority as new references. Check the
