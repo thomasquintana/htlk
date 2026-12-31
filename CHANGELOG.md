@@ -8,6 +8,7 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Add bounded, disposable caches and selective reads of verified execution objects.
 - Add portable execution history codecs and capability-free reconstruction.
 - Add bounded, namespace-scoped immutable object storage to `htlk-runtime`.
   The source-pinned native identity changes; recompile new admissions.

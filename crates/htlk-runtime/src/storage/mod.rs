@@ -4,6 +4,7 @@ use htlk_executable::digest::{Digest, hash_bytes};
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+pub mod cache;
 pub mod codec;
 
 #[cfg(unix)]

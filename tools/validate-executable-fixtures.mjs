@@ -169,6 +169,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'storage/codec/checkpoint/mod.rs', 'storage/codec/checkpoint/items.rs',
     'storage/codec/checkpoint/replay.rs',
     'storage/codec/legacy.rs',
+    'storage/cache/mod.rs',
   ]),
   Buffer.from('aws-sdk-s3=1.168.0'),
   Buffer.from('rusqlite=0.43.0;features=bundled,cache,fallible_uint'),
