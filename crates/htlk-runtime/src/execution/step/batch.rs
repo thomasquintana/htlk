@@ -2,6 +2,11 @@
 use super::schedule::Tick;
 use super::*;
 use crate::execution::control;
+use std::time::{Duration, Instant};
+
+// Yield between decisions even on a fully resident graph. Never interrupt an
+// individual pure evaluation; its own evaluator budgets remain authoritative.
+const SLICE: Duration = Duration::from_millis(100);
 
 impl Tick<'_> {
     pub(super) async fn batch_local(
@@ -9,6 +14,32 @@ impl Tick<'_> {
         scope: &ScopeState,
         first: usize,
     ) -> Result<Option<bool>, RuntimeError> {
+        processing::check_proposal()?;
+        if self.runtime.processing.is_some() || processing::deadline().is_some() {
+            return Ok(None);
+        }
+        let Some(draft) = self.begin_draft().await? else {
+            return Ok(None);
+        };
+        let mut plan =
+            std::pin::pin!(PURE_DRAFT.scope(draft.into(), Box::pin(self.plan(scope, first))));
+        let result = plan.as_mut().await;
+        let draft = plan.as_mut().take_value().ok_or_else(err)?.into_inner();
+        processing::check_proposal()?;
+        if draft.oversize {
+            return Ok(None);
+        }
+        if !draft.barrier {
+            result?;
+        }
+        if draft.steps.is_empty() {
+            return Ok(Some(false));
+        }
+        self.publish(scope, draft).await?;
+        Ok(Some(true))
+    }
+
+    async fn begin_draft(&self) -> Result<Option<PureDraft>, RuntimeError> {
         let budget = self
             .runtime
             .options
@@ -23,32 +54,12 @@ impl Tick<'_> {
             return Ok(None);
         };
         let index_bytes = guards.iter().map(|id| id.len() + 96).sum::<usize>();
-        let mut plan = std::pin::pin!(
-            PURE_DRAFT.scope(
-                PureDraft {
-                    observed: self.now,
-                    guards,
-                    max_bytes: budget - index_bytes,
-                    ..Default::default()
-                }
-                .into(),
-                // Keep the planner out of the enclosing wake future's layout.
-                Box::pin(self.plan(scope, first)),
-            )
-        );
-        let result = plan.as_mut().await;
-        let draft = plan.as_mut().take_value().ok_or_else(err)?.into_inner();
-        if draft.oversize {
-            return Ok(None);
-        }
-        if !draft.barrier {
-            result?;
-        }
-        if draft.steps.is_empty() {
-            return Ok(Some(false));
-        }
-        self.publish(scope, draft).await?;
-        Ok(Some(true))
+        Ok(Some(PureDraft {
+            observed: self.now,
+            guards,
+            max_bytes: budget - index_bytes,
+            ..Default::default()
+        }))
     }
 
     async fn publish(&self, scope: &ScopeState, draft: PureDraft) -> Result<(), RuntimeError> {
@@ -63,7 +74,7 @@ impl Tick<'_> {
             .iter()
             .filter_map(|step| control::earliest(&step.writes))
             .min();
-        processing::check()?;
+        processing::check_proposal()?;
         let end = runtime
             .store
             .commit_pure_batch(
@@ -93,7 +104,16 @@ impl Tick<'_> {
     ) -> Result<(), RuntimeError> {
         let nodes = &original.definition.fields().nodes;
         let mut scope = original.clone();
-        for step in 0..self.pure_batch_steps {
+        let start = Instant::now();
+        for step in 0..self.pure_batch_steps.min(8) {
+            processing::check_proposal()?;
+            if step > 0 && start.elapsed() >= SLICE {
+                break;
+            }
+            let now = decision_time(self.runtime).await?;
+            if due(&scope.record.payload, now)? {
+                return Err(StoreError::Deadline(FailureCode::Timeout).into());
+            }
             // The unbatched reducer starts its scan again after each decision.
             // Later guards must observe an earlier sibling's proposed disposition.
             let candidates = if step == 0 {
@@ -118,18 +138,13 @@ impl Tick<'_> {
             if record.final_record {
                 continue;
             }
-            if due(&record.payload, self.now)? {
+            let now = PURE_DRAFT.with(|draft| draft.borrow().observed);
+            if due(&record.payload, now)? {
                 return Ok(false);
             }
             // A draft can change dependencies, so use the committed waiting
             // index only before the first decision (checked by the caller).
-            let pending =
-                InvocationCheckpoint::parse(record, &self.runtime.config.limits)?.is_pending();
-            let changed = if pending {
-                admit(self.runtime, self.lease, scope, node, record).await?
-            } else if matches!(node.fields().operation, Operation::Eval(_)) {
-                operate(self.runtime, self.lease, scope, node, record).await?
-            } else {
+            let Some(changed) = self.local_decision(scope, node, record).await? else {
                 return Ok(false);
             };
             if changed {
@@ -141,5 +156,24 @@ impl Tick<'_> {
             }
         }
         Ok(false)
+    }
+
+    async fn local_decision(
+        &self,
+        scope: &ScopeState,
+        node: &Node,
+        record: &StoredRecord,
+    ) -> Result<Option<bool>, RuntimeError> {
+        if InvocationCheckpoint::parse(record, &self.runtime.config.limits)?.is_pending() {
+            return admit(self.runtime, self.lease, scope, node, record)
+                .await
+                .map(Some);
+        }
+        if matches!(node.fields().operation, Operation::Eval(_)) {
+            return operate(self.runtime, self.lease, scope, node, record)
+                .await
+                .map(Some);
+        }
+        Ok(None)
     }
 }

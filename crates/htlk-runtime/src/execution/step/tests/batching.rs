@@ -1,6 +1,42 @@
 use super::super::schedule::Tick;
 use super::*;
 
+#[actix::test]
+async fn stopped_workers_and_metered_grants_cannot_publish_a_speculative_slice() {
+    let (runtime, _, lease) = start_scope(chain(), 65536).await;
+    tick(runtime.clone(), lease.clone(), 1).await.unwrap();
+    let scope = root_state(&runtime, &lease).await;
+    let before = runtime.store.run_header(lease.run_id()).await.unwrap();
+    let reducer = Tick {
+        runtime: &runtime,
+        lease: &lease,
+        now: 1000,
+        sequence: before.sequence,
+        pure_batch_steps: 8,
+    };
+    let stop = Arc::new(crate::mcp::McpCancellation::new());
+    stop.cancel();
+    let result = processing::STOP
+        .scope(stop, reducer.batch_local(&scope, 0))
+        .await;
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Storage(StoreError::Fenced))
+    ));
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        processing::DEADLINE
+            .scope(end, reducer.batch_local(&scope, 0))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        runtime.store.run_header(lease.run_id()).await.unwrap(),
+        before
+    );
+}
+
 fn chain() -> Scope {
     let limits = &Limits::default();
     let mut fields = review_scope(limits).fields().clone();
