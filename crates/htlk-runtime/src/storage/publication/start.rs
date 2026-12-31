@@ -135,7 +135,7 @@ impl Prepared {
         ]);
         let object = store
             .blobs
-            .put(cbor::encode(&binding, &store.limits)?)
+            .stage_dependency(cbor::encode(&binding, &store.limits)?)
             .await?;
         self.proposal.changes.insert(
             key,

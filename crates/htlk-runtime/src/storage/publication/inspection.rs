@@ -82,7 +82,7 @@ impl Prepared {
         ]);
         let object = store
             .blobs
-            .projection(cbor::encode(&data, &store.limits)?)
+            .stage_dependency(cbor::encode(&data, &store.limits)?)
             .await?;
         index
             .project(Some(root), "inspection", "boundary", object)

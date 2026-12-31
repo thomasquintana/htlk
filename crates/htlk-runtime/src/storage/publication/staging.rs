@@ -51,9 +51,9 @@ struct Pages {
 }
 
 impl Blobs {
-    // These bodies are never read during preparation. An oversized projection
+    // These bodies are never read during preparation. An oversized dependency
     // spills directly to the provider instead of extending the staging budget.
-    pub(super) async fn projection(&self, data: Vec<u8>) -> Result<Digest> {
+    pub(super) async fn stage_dependency(&self, data: Vec<u8>) -> Result<Digest> {
         if data.len() > self.limit() {
             return Err(StoreError::Invalid);
         }

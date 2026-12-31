@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Transfer portable journal segments, request bindings and artifact metadata
+  alongside index pages before writing the manifest.
+
 - Reuse synchronized filesystem directories and order Apple control writes
   before pointer replacement, with a full media flush before acknowledgment.
 

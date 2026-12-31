@@ -50,10 +50,10 @@ async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
     let store = PortableStore::bind(authority, blobs, Limits::default()).unwrap();
     let staged = store.stage().await.unwrap();
     for i in 0..20 {
-        staged.blobs.projection(vec![i]).await.unwrap();
-        staged.blobs.projection(vec![i]).await.unwrap();
+        staged.blobs.stage_dependency(vec![i]).await.unwrap();
+        staged.blobs.stage_dependency(vec![i]).await.unwrap();
     }
-    assert!(staged.blobs.projection(vec![0; 65]).await.is_err());
+    assert!(staged.blobs.stage_dependency(vec![0; 65]).await.is_err());
     let writer = tokio::spawn(async move { staged.blobs.flush_indexes().await });
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -75,6 +75,44 @@ async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
             [i]
         );
     }
+}
+
+#[tokio::test]
+async fn corrupt_segment_collision_blocks_the_manifest_and_the_entire_publication() {
+    let store = PortableStore::ephemeral("collision", Arc::new(Fixed), Limits::default()).unwrap();
+    let view = start(&store).await;
+    let before = store.authority.watermark().await.unwrap();
+    let next = batch(decision(3, Null, true));
+    let stage = store.stage().await.unwrap();
+    let mut prepared = stage
+        .prepare(
+            view.manifest.stream.clone(),
+            Some((view.head, view.manifest.clone(), view.state)),
+            next.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let manifest = hash_bytes(&prepared.manifest.encode(&store.limits).unwrap());
+    let segment = prepared.manifest.segment;
+    let key = store.blobs.key(segment);
+    assert!(store.blobs.provider.create(&key, vec![0]).await.unwrap() == Creation::Created);
+    assert!(prepared.seal(&stage, None, false).await.is_err());
+    assert_eq!(store.blobs.length(manifest).await, Err(BlobError::Missing));
+    let prior = store.open(run(), 2).await.unwrap();
+    assert_eq!(prior.head(), view.head);
+    assert!(prior.append(next, Default::default()).await.is_err());
+    assert_eq!(store.authority.watermark().await.unwrap(), before);
+    assert_eq!(
+        store
+            .open(run(), 2)
+            .await
+            .unwrap()
+            .state()
+            .header()
+            .sequence,
+        2
+    );
 }
 
 struct Paused {

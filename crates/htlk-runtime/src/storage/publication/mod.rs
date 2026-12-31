@@ -355,7 +355,7 @@ impl PortableStore {
         if prepared.expected.is_none() && prepared.state.start_receipt().is_some() {
             prepared.bind_start(self).await?;
         }
-        self.blobs.put(data).await?;
+        self.blobs.stage_dependency(data).await?;
         prepared.index(self, &segment).await?;
         Ok(prepared)
     }

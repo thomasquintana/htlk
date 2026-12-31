@@ -23,7 +23,7 @@ impl Prepared {
             let id = hash_bytes(&name);
             if *new {
                 cursor += 1;
-                store.blobs.projection(name).await?;
+                store.blobs.stage_dependency(name).await?;
                 let ordinal = format!("{cursor:019}");
                 let order = IndexKey::Evidence(key.family.as_str(), &ordinal);
                 root = index.insert(Some(root), order, id).await?;
@@ -48,7 +48,7 @@ impl PortableStore {
             record.payload.clone(),
         ]);
         self.blobs
-            .projection(cbor::encode(&data, &self.limits)?)
+            .stage_dependency(cbor::encode(&data, &self.limits)?)
             .await
     }
 
