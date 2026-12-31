@@ -15,6 +15,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let address = self.error_address(owner, address, now_ms, &bytes)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| tx.retrieval_error(address, &bytes)).await;
+        }
         self.remote_write(owner, address, now_ms, move |remote| {
             remote.retrieval_error(bytes)
         })
@@ -34,6 +37,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let address = self.error_address(owner, address, now_ms, &bytes)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| tx.reject_remote(address, &bytes)).await;
+        }
         self.remote_write(owner, address, now_ms, move |remote| {
             remote.creation_error(bytes)
         })

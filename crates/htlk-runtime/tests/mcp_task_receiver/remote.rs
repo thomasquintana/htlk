@@ -49,18 +49,32 @@ async fn accept(f: &Fixture, task: McpTaskState, bytes: Vec<u8>) -> Result<(), S
         .await
 }
 
-async fn accepted() -> Fixture {
-    let f = Fixture::new(2, 1).await;
+async fn accepted(f: Fixture) -> Fixture {
     assert!(claim(&f, intent()).await.unwrap());
     accept(&f, state("remote", "working"), receipt("remote"))
         .await
         .unwrap();
+    f.clock.0.store(22, Ordering::SeqCst);
     f
+}
+
+async fn fixtures() -> [Fixture; 2] {
+    [Fixture::new(2, 1).await, Fixture::portable(2, 1).await]
+}
+
+async fn established() -> [Fixture; 2] {
+    let [sql, portable] = fixtures().await;
+    [accepted(sql).await, accepted(portable).await]
 }
 
 #[actix::test]
 async fn malformed_or_over_budget_intent_does_not_reserve_the_logical_key() {
-    let f = Fixture::new(2, 1).await;
+    for f in fixtures().await {
+        malformed(f).await;
+    }
+}
+
+async fn malformed(f: Fixture) {
     let large = doc(&format!(r#"{{"padding":"{}"}}"#, "x".repeat(8192)));
     let unsupported = doc(r#"{"name":"work","inputSchema":{"type":"object"}}"#);
     for bad in [
@@ -118,7 +132,12 @@ async fn malformed_or_over_budget_intent_does_not_reserve_the_logical_key() {
 
 #[actix::test]
 async fn duplicate_intents_bind_descriptor_and_arguments_while_receipts_bind_exact_bytes() {
-    let f = accepted().await;
+    for f in established().await {
+        duplicates(f).await;
+    }
+}
+
+async fn duplicates(f: Fixture) {
     let descriptor = doc(
         r#"{"name":"work","inputSchema":{"type":"object"},"execution":{"taskSupport":"optional"}}"#,
     );
@@ -156,7 +175,12 @@ async fn duplicate_intents_bind_descriptor_and_arguments_while_receipts_bind_exa
 
 #[actix::test]
 async fn acceptance_must_match_the_working_snapshot_before_the_expiry_clock_starts() {
-    let f = Fixture::new(2, 1).await;
+    for f in fixtures().await {
+        expiry(f).await;
+    }
+}
+
+async fn expiry(f: Fixture) {
     assert!(claim(&f, intent()).await.unwrap());
     let task = state("remote", "working");
     for bad in [receipt("other"), vec![b' '; 8193], b"{}".to_vec()] {
@@ -171,6 +195,7 @@ async fn acceptance_must_match_the_working_snapshot_before_the_expiry_clock_star
     );
     accept(&f, task.clone(), receipt("remote")).await.unwrap();
     for now in [119, 120, 900] {
+        f.clock.0.store(now, Ordering::SeqCst);
         let resolved = f
             .first
             .resolve_mcp_remote_task(&f.owner, f.session.id, f.session.server, "remote", now)
@@ -195,8 +220,14 @@ fn rpc_error(n: usize) -> Vec<u8> {
 
 #[actix::test]
 async fn creation_rejection_excludes_acceptance_but_keeps_the_intent_consumed() {
-    let f = Fixture::new(2, 1).await;
+    for f in fixtures().await {
+        rejected(f).await;
+    }
+}
+
+async fn rejected(f: Fixture) {
     assert!(claim(&f, intent()).await.unwrap());
+    f.clock.0.store(21, Ordering::SeqCst);
     let a = address(&f);
     let reject = |bytes| {
         f.first
@@ -241,7 +272,12 @@ async fn finish(f: &Fixture, bytes: Vec<u8>) -> Result<(), StoreError> {
 
 #[actix::test]
 async fn retrieval_ceiling_counts_distinct_errors_and_preserves_the_deferred_result_slot() {
-    let f = accepted().await;
+    for f in established().await {
+        ceiling(f).await;
+    }
+}
+
+async fn ceiling(f: Fixture) {
     let a = address(&f);
     let record = |n| {
         f.first
@@ -287,7 +323,12 @@ async fn retrieval_ceiling_counts_distinct_errors_and_preserves_the_deferred_res
 
 #[actix::test]
 async fn encoded_retrieval_bytes_are_bounded_even_below_the_count_ceiling() {
-    let f = accepted().await;
+    for f in established().await {
+        bounded(f).await;
+    }
+}
+
+async fn bounded(f: Fixture) {
     let a = address(&f);
     let record = |n| {
         let mut bytes = rpc_error(n);
@@ -305,7 +346,12 @@ async fn encoded_retrieval_bytes_are_bounded_even_below_the_count_ceiling() {
 
 #[actix::test]
 async fn execution_error_needs_both_a_failed_snapshot_and_matching_association() {
-    let f = accepted().await;
+    for f in established().await {
+        execution_error(f).await;
+    }
+}
+
+async fn execution_error(f: Fixture) {
     let a = address(&f);
     let bytes = br#"{"code":-32001,"message":"operation","_meta":{"io.modelcontextprotocol/related-task":{"taskId":"remote"}}}"#;
     let publish = |value| {
@@ -335,31 +381,129 @@ async fn terminal_snapshot_constrains_later_result_classification() {
         ("completed", McpTaskStatus::Completed, false),
         ("cancelled", McpTaskStatus::Cancelled, true),
     ] {
-        let f = accepted().await;
+        for f in established().await {
+            let a = address(&f);
+            f.first
+                .update_mcp_remote_task(&f.owner, a, Some(state("remote", status)), None, 21)
+                .await
+                .unwrap();
+            assert_eq!(
+                f.second
+                    .resolve_mcp_remote_task(&f.owner, a.session, a.server, "remote", 21)
+                    .await
+                    .unwrap_err(),
+                StoreError::Terminal
+            );
+            if status != "cancelled" {
+                assert_eq!(
+                    finish(&f, result("remote", !failed)).await,
+                    Err(StoreError::Terminal)
+                );
+            }
+            finish(&f, result("remote", failed)).await.unwrap();
+            let saved = f
+                .first
+                .inspect_mcp_remote_task_intent(&f.owner, a.server, a.key)
+                .await
+                .unwrap();
+            assert_eq!(saved.result_status, Some(expected));
+        }
+    }
+}
+
+#[actix::test]
+async fn a_lost_acceptance_never_reissues_creation_even_on_a_different_epoch() {
+    for f in fixtures().await {
         let a = address(&f);
-        f.first
-            .update_mcp_remote_task(&f.owner, a, Some(state("remote", status)), None, 21)
+        let (left, right) = tokio::join!(
+            claim(&f, intent()),
+            f.second.claim_mcp_remote_task(&f.owner, a, intent(), 20)
+        );
+        assert_ne!(left.unwrap(), right.unwrap());
+        let next = f
+            .second
+            .open_mcp_epoch(&f.owner, a.server, 20)
             .await
             .unwrap();
+        let changed = McpRemoteTaskAddress { session: next.id, ..a };
+        assert!(
+            !f.first
+                .claim_mcp_remote_task(&f.owner, changed, intent(), 20)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             f.second
-                .resolve_mcp_remote_task(&f.owner, a.session, a.server, "remote", 21)
-                .await
-                .unwrap_err(),
-            StoreError::Terminal
+                .accept_mcp_remote_task(
+                    &f.owner,
+                    changed,
+                    state("remote", "working"),
+                    receipt("remote"),
+                    20
+                )
+                .await,
+            Err(StoreError::Missing)
         );
-        if status != "cancelled" {
-            assert_eq!(
-                finish(&f, result("remote", !failed)).await,
-                Err(StoreError::Terminal)
-            );
-        }
-        finish(&f, result("remote", failed)).await.unwrap();
         let saved = f
             .first
             .inspect_mcp_remote_task_intent(&f.owner, a.server, a.key)
             .await
             .unwrap();
-        assert_eq!(saved.result_status, Some(expected));
+        assert_eq!(saved.deadline_ms, 900);
+        assert!(saved.task.is_none() && saved.acceptance.is_none());
+        let journal = f.first.mcp_journal(&f.owner, 0, 32).await.unwrap();
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|fact| fact.kind == "remote_task_intent")
+                .count(),
+            1
+        );
     }
+}
+
+#[actix::test]
+async fn only_one_portable_intent_can_bind_a_remote_id_and_a_result_fences_regression() {
+    let f = accepted(Fixture::portable(2, 1).await).await;
+    let a = address(&f);
+    let b = McpRemoteTaskAddress {
+        key: hash_bytes(b"second"),
+        ..a
+    };
+    let proposed = McpRemoteTaskIntent { maximum: 2, ..intent() };
+    assert!(
+        f.first
+            .claim_mcp_remote_task(&f.owner, b, proposed, 22)
+            .await
+            .unwrap()
+    );
+    let task = state("remote", "working");
+    assert_eq!(
+        f.second
+            .accept_mcp_remote_task(&f.owner, b, task.clone(), receipt("remote"), 22)
+            .await,
+        Err(StoreError::IdempotencyConflict)
+    );
+    let resolve = |id| {
+        f.second
+            .resolve_mcp_remote_task(&f.owner, a.session, a.server, id, 22)
+    };
+    assert_eq!(resolve("unknown").await.unwrap_err(), StoreError::Missing);
+    let active = resolve("remote").await.unwrap();
+    finish(&f, result("remote", false)).await.unwrap();
+    assert_eq!(resolve("remote").await.unwrap_err(), StoreError::Terminal);
+    assert_eq!(
+        f.first
+            .update_mcp_remote_task(&f.owner, a, Some(task), None, 22)
+            .await,
+        Err(StoreError::Terminal)
+    );
+    assert_eq!(
+        active.key,
+        f.second
+            .inspect_mcp_remote_task_intent(&f.owner, a.server, a.key)
+            .await
+            .unwrap()
+            .key
+    );
 }

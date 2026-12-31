@@ -19,6 +19,12 @@ impl SqliteStore {
         if acceptance.len() > self.config.limits.max_document_bytes / 8 {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.accept_remote(address, &task, &acceptance)
+            })
+            .await;
+        }
         self.remote_write(owner, address, now_ms, move |remote| {
             remote.accept(task, acceptance)
         })
@@ -39,6 +45,12 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         let address = address.scoped(owner, now_ms, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.update_remote(address, task.as_ref(), final_payload.as_ref())
+            })
+            .await;
+        }
         self.remote_write(owner, address, now_ms, move |remote| {
             remote.update(task, final_payload)
         })
@@ -48,7 +60,7 @@ impl SqliteStore {
 
 impl Remote<'_> {
     fn accept(&self, task: McpTaskState, acceptance: Vec<u8>) -> Result<(), StoreError> {
-        if repeated(self.record()?, &task, &acceptance)? {
+        if repeated(&self.record()?, &task, &acceptance)? {
             return Ok(());
         }
         let Self { tx, now, limits, .. } = *self;
@@ -76,15 +88,7 @@ impl Remote<'_> {
         if let Some(task) = &task {
             let tx = self.tx;
             let key = self.address.key;
-            previous
-                .validate_successor(task)
-                .map_err(|_| StoreError::Terminal)?;
-            if old
-                .result_status
-                .is_some_and(|status| status != task.status())
-            {
-                return Err(StoreError::Terminal);
-            }
+            successor(&previous, task, old.result_status)?;
             tx.execute(
                 "UPDATE mcp_remote_tasks SET snapshot=?2,snapshot_digest=?3 WHERE intent_key=?1",
                 params![
@@ -107,39 +111,56 @@ impl Remote<'_> {
         error: bool,
         bytes: Vec<u8>,
     ) -> Result<(), StoreError> {
-        let limits = self.limits;
-        if bytes.len() > limits.max_document_bytes / 8 {
-            return Err(StoreError::Invalid);
-        }
-        let document = JsonDocument::new(&bytes, limits).map_err(StoreError::invalid)?;
-        // An RPC error needs an already observed terminal state. A tool
-        // result must agree with the snapshot this transaction will publish.
-        if error {
-            validate_execution_error(&bytes, previous, limits)?;
-        } else {
-            self.result(successor.unwrap_or(previous), &document)?;
+        if let Some(status) = classification(previous, successor, error, &bytes, self.limits)? {
+            self.tx.execute(
+                "UPDATE mcp_remote_tasks SET result_status=?2 WHERE intent_key=?1",
+                params![self.address.key.to_string(), status],
+            )?;
         }
         persist(self.tx, self.address.key, error, bytes)
     }
+}
 
-    fn result(&self, previous: &McpTaskState, document: &JsonDocument) -> Result<(), StoreError> {
-        let tx = self.tx;
-        let key = self.address.key;
-        let limits = self.limits;
-        crate::validate_mcp_tool_result(document, limits).map_err(StoreError::invalid)?;
-        if crate::mcp::client::mcp_related_task_id(document.value()).map_err(StoreError::invalid)?
-            != Some(previous.task_id())
-        {
-            return Err(StoreError::Invalid);
-        }
-        let failed = map(document.value())?.get("isError") == Some(&Value::Bool(true));
-        let status = status(previous, failed)?;
-        tx.execute(
-            "UPDATE mcp_remote_tasks SET result_status=?2 WHERE intent_key=?1",
-            params![key.to_string(), status],
-        )?;
-        Ok(())
+pub(super) fn successor(
+    previous: &McpTaskState,
+    task: &McpTaskState,
+    result: Option<crate::mcp::client::McpTaskStatus>,
+) -> Result<(), StoreError> {
+    previous
+        .validate_successor(task)
+        .map_err(|_| StoreError::Terminal)?;
+    if result.is_some_and(|status| status != task.status()) {
+        return Err(StoreError::Terminal);
     }
+    Ok(())
+}
+
+pub(super) fn classification(
+    previous: &McpTaskState,
+    successor: Option<&McpTaskState>,
+    error: bool,
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<Option<&'static str>, StoreError> {
+    if bytes.len() > limits.max_document_bytes / 8 {
+        return Err(StoreError::Invalid);
+    }
+    let document = JsonDocument::new(bytes, limits).map_err(StoreError::invalid)?;
+    // An RPC error needs an already observed terminal state. A tool
+    // result must agree with the snapshot this transaction will publish.
+    if error {
+        validate_execution_error(bytes, previous, limits)?;
+        return Ok(None);
+    }
+    let previous = successor.unwrap_or(previous);
+    crate::validate_mcp_tool_result(&document, limits).map_err(StoreError::invalid)?;
+    if crate::mcp::client::mcp_related_task_id(document.value()).map_err(StoreError::invalid)?
+        != Some(previous.task_id())
+    {
+        return Err(StoreError::Invalid);
+    }
+    let failed = map(document.value())?.get("isError") == Some(&Value::Bool(true));
+    status(previous, failed).map(Some)
 }
 
 fn status(previous: &McpTaskState, failed: bool) -> Result<&'static str, StoreError> {
@@ -172,15 +193,15 @@ fn persist(tx: &Db, key: Digest, error: bool, bytes: Vec<u8>) -> Result<(), Stor
     Ok(())
 }
 
-fn repeated(
-    old: McpRemoteTaskRecord,
+pub(super) fn repeated(
+    old: &McpRemoteTaskRecord,
     task: &McpTaskState,
     acceptance: &[u8],
 ) -> Result<bool, StoreError> {
     if old.create_error.is_some() {
         return Err(StoreError::IdempotencyConflict);
     }
-    if let Some(previous) = old.task {
+    if let Some(previous) = &old.task {
         if previous.task_id() != task.task_id() || old.acceptance.as_deref() != Some(acceptance) {
             return Err(StoreError::IdempotencyConflict);
         }
@@ -189,7 +210,7 @@ fn repeated(
     Ok(false)
 }
 
-fn validate_acceptance(
+pub(super) fn validate_acceptance(
     task: &McpTaskState,
     acceptance: &[u8],
     limits: &Limits,

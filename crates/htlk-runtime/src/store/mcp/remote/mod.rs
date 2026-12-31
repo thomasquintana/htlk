@@ -3,7 +3,9 @@
 use super::*;
 use crate::mcp::{McpAttemptContext, client::McpTaskState};
 
+mod durable;
 mod errors;
+use ledger::Ledger;
 mod intent;
 mod outcomes;
 mod records;
@@ -137,6 +139,21 @@ impl SqliteStore {
         key: Digest,
     ) -> Result<McpRemoteTaskRecord, StoreError> {
         let key = remote_key(owner, server, key, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::read(p, owner)
+                .await?
+                .inspect_remote(server, key)
+                .await;
+        }
+        self.sql_inspect_remote(owner, server, key).await
+    }
+
+    async fn sql_inspect_remote(
+        &self,
+        owner: &McpOwner,
+        server: Digest,
+        key: Digest,
+    ) -> Result<McpRemoteTaskRecord, StoreError> {
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection.call(move|db|->Result<_,StoreError>{
             let session:String=db.query_row("SELECT session_id FROM mcp_remote_tasks WHERE intent_key=?1 AND owner_key=?2 AND server_digest=?3",params![key.to_string(),owner.key().to_string(),server.to_string()],|r|r.get(0)).optional()?.ok_or(StoreError::Missing)?;
@@ -159,6 +176,24 @@ impl SqliteStore {
     ) -> Result<McpRemoteTaskRecord, StoreError> {
         timestamp(now_ms)?;
         self.check_text(task_id)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::live(p, owner, now_ms)
+                .await?
+                .resolve_remote(server, session, task_id)
+                .await;
+        }
+        self.sql_resolve_remote(owner, session, server, task_id, now_ms)
+            .await
+    }
+
+    async fn sql_resolve_remote(
+        &self,
+        owner: &McpOwner,
+        session: Digest,
+        server: Digest,
+        task_id: &str,
+        now_ms: i64,
+    ) -> Result<McpRemoteTaskRecord, StoreError> {
         let (owner, task_id, limits) = (
             owner.clone(),
             task_id.to_owned(),

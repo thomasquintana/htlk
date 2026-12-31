@@ -31,6 +31,12 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let address = address.scoped(owner, now_ms, &self.config.limits)?;
         intent.validate(&self.config.limits, self.options.remote_task_ceiling)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::edit(p, owner, now_ms, |tx| {
+                tx.claim_remote(address, &intent, self.options.task_row_bytes)
+            })
+            .await;
+        }
         self.remote_write(owner, address, now_ms, move |remote| remote.claim(intent))
             .await
     }

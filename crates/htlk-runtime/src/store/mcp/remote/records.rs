@@ -181,7 +181,7 @@ fn is_execution_error(
     }
 }
 
-fn check_initial(
+pub(super) fn check_initial(
     task: &McpTaskState,
     acceptance: &[u8],
     limits: &Limits,
