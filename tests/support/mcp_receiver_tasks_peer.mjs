@@ -1,7 +1,7 @@
 // Independent receiver-task peer: no SDK or shared validators/state machinery.
 import {createInterface} from 'node:readline';
 import {createServer} from 'node:http';
-import {existsSync, unwatchFile, watchFile} from 'node:fs';
+import {existsSync} from 'node:fs';
 const mode=process.argv[1]??'stdio', scenario=process.argv[2]??'complete', method=process.argv[3]??'sampling/createMessage';
 const related='io.modelcontextprotocol/related-task';
 let emit, original, finish, taskId, acceptanceCount=0, started=false, replayed=false, resultSeen=false, cancelSeen=false;
@@ -12,12 +12,12 @@ const cancelling=scenario==='cancel' || scenario==='saturated';
 const assert=(yes,message)=>{if(!yes)throw new Error(message);};
 function cancelDispatchedWork(){
   const marker=process.argv[4];
+  // Check the durable condition, not a change event: watchFile can take its
+  // initial sample after dispatch and never report the already-created file.
   const cancel=()=>{
-    if(!existsSync(marker))return;
-    unwatchFile(marker,cancel);
+    if(!existsSync(marker)){setTimeout(cancel,10).unref();return;}
     control('cancel','tasks/cancel',{taskId});
   };
-  watchFile(marker,{interval:10,persistent:false},cancel);
   cancel();
 }
 function releaseWork(){
@@ -73,7 +73,7 @@ function response(r){
       control('get-after','tasks/get',{taskId});
       control('result2','tasks/result',{taskId});return;
     }
-    if(cancelling)assert(r.error?.code===-32800,'cancelled task result is terminal error');
+    if(cancelling)assert(r.error?.code===-32800,`cancelled task result expected -32800, got ${r.error?.code}`);
     else {
       assert(!r.error,`unexpected task result error ${r.error?.code}: ${r.error?.message}`);
       if(method==='sampling/createMessage')assert(r.result?.model==='live-model','saved sampling result');
