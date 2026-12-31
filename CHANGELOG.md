@@ -17,6 +17,27 @@ User-visible changes and compatibility boundaries are recorded here, following
   import into an indexed, read-only history and independently verify replay
   against the original projections without granting execution authority.
 
+- Reuse a newly admitted portable run for lease and header reads while its
+  committed head still matches the execution authority.
+
+- Verify existing portable dependencies directly when a recent publication
+  already stored the same content in this collection generation.
+
+- Transfer portable journal segments, request bindings and artifact metadata
+  alongside index pages before writing the manifest.
+
+- Reuse synchronized filesystem directories and order Apple control writes
+  before pointer replacement, with a full media flush before acknowledgment.
+
+- Read portable headers from their exact committed inspection revision. Reuse
+  bounded discovery and change metadata, and combine PostgreSQL control writes.
+
+- Upload independent inspection records and index pages in bounded parallel
+  groups before sealing each portable manifest.
+
+- Group waiting local authority publications behind a single durable pointer
+  update. Preserve individual fences, receipt identities and inspection order.
+
 - Report a retryable fence if a run advances while portable inspection is
   checking the protection labels of linked callbacks.
 

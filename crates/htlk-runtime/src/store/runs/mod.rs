@@ -153,7 +153,7 @@ impl SqliteStore {
             retention,
         };
         if let Some(p) = self.partition()? {
-            return publication.portable(self, &p.storage, time).await;
+            return publication.portable(self, p, time).await;
         }
         self.connection
             .call(move |db| publication.apply(db, time))
@@ -312,6 +312,36 @@ mod tests {
         let replacement = start(AdmissionTime::Relative(20)).await.unwrap();
         assert_ne!(replacement, id);
         assert_eq!(partition.authority().watermark().await.unwrap().1, 2);
+    }
+
+    #[tokio::test]
+    async fn admitted_context_yields_to_a_lease_from_another_handle() {
+        let partition = crate::storage::PortableStore::ephemeral(
+            "admitted",
+            Arc::new(crate::clock::SystemClock),
+            Limits::default(),
+        )
+        .unwrap();
+        let open =
+            || Store::portable(partition.clone(), Default::default(), Default::default()).unwrap();
+        let (store, prepared, request) = prepare(open()).await;
+        let now = crate::clock::CoordinatorClock::now_ms(&crate::clock::SystemClock).unwrap();
+        let run = store
+            .initialize_run(prepared, request, AdmissionTime::Relative(now), 60000)
+            .await
+            .unwrap();
+        assert_eq!(store.run_header(&run).await.unwrap().owner, None);
+        open()
+            .acquire(&run, "other".into(), now, now + 60000)
+            .await
+            .unwrap();
+        let header = store.run_header(&run).await.unwrap();
+        assert_eq!(header.owner.as_deref(), Some("other"));
+        assert_eq!(header.sequence, 3);
+        assert!(matches!(
+            store.acquire(&run, "stale".into(), now, now + 60000).await,
+            Err(StoreError::Fenced)
+        ));
     }
 
     #[tokio::test]

@@ -15,7 +15,51 @@ use htlk_executable::cbor::{
     self,
     Value::{Array, Integer},
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Mutex,
+};
+
+// Re-reading the last change page or scanning a completed run must not require
+// another download. Only cache derived metadata under the full authority tuple.
+// Recovery and collection always check their own dependencies.
+#[derive(Default)]
+pub(super) struct Recent {
+    runs: Mutex<BTreeMap<Key, (Head, RunId, bool)>>,
+    pages: Mutex<VecDeque<Revision>>,
+}
+
+struct Revision {
+    key: Key,
+    head: Head,
+    header: RunHeader,
+    keys: Vec<RecordKey>,
+}
+
+impl Recent {
+    fn lookup(&self, key: Key, head: Head) -> Option<(RunHeader, Vec<RecordKey>)> {
+        let pages = self.pages.lock().ok()?;
+        let saved = pages.iter().find(|p| p.key == key && p.head == head)?;
+        Some((saved.header.clone(), saved.keys.clone()))
+    }
+
+    fn remember(&self, key: Key, head: Head, bytes: usize, header: &RunHeader, keys: &[RecordKey]) {
+        if bytes <= 65536
+            && keys.len() <= 256
+            && let Ok(mut pages) = self.pages.lock()
+        {
+            if pages.len() >= 16 {
+                pages.pop_front();
+            }
+            pages.push_back(Revision {
+                key,
+                head,
+                header: header.clone(),
+                keys: keys.to_vec(),
+            });
+        }
+    }
+}
 
 impl Prepared {
     pub(super) async fn index_inspection(
@@ -36,7 +80,10 @@ impl Prepared {
             encode_header(&self.state),
             Array(keys),
         ]);
-        let object = store.blobs.put(cbor::encode(&data, &store.limits)?).await?;
+        let object = store
+            .blobs
+            .stage_dependency(cbor::encode(&data, &store.limits)?)
+            .await?;
         index
             .project(Some(root), "inspection", "boundary", object)
             .await
@@ -67,6 +114,34 @@ mod records;
 mod tests;
 
 impl PortableStore {
+    pub(crate) async fn discover(&self, key: Key, head: Head) -> Result<Option<RunId>> {
+        if let Ok(runs) = self.inspection.runs.lock()
+            && let Some((saved, id, running)) = runs.get(&key)
+            && *saved == head
+        {
+            return Ok(running.then(|| id.clone()));
+        }
+        let m = self.identify(key, head).await?;
+        let running = !m.status.is_terminal();
+        let id = m.stream.run;
+        if id.as_str().len() <= 512
+            && let Ok(mut runs) = self.inspection.runs.lock()
+        {
+            if runs.len() >= 512 && !runs.contains_key(&key) {
+                runs.pop_first();
+            }
+            runs.insert(key, (head, id.clone(), running));
+        }
+        Ok(running.then_some(id))
+    }
+
+    pub(crate) async fn header_at(&self, run: &RunId, head: Head) -> Result<RunHeader> {
+        let key = self.run_key(&self.stream(run.clone()))?;
+        let (header, _) = self.read_revision(key, head).await?;
+        require(header.run_id == *run)?;
+        Ok(header)
+    }
+
     pub(crate) async fn at_position(&self, run: &RunId, position: i64) -> Result<Boundary> {
         let key = self.run_key(&self.stream(run.clone()))?;
         self.historical(key, position).await
@@ -84,7 +159,14 @@ impl PortableStore {
         &self,
         row: Boundary,
     ) -> Result<(RunHeader, Vec<RecordKey>)> {
-        let m = self.identify(row.key, row.head).await?;
+        self.read_revision(row.key, row.head).await
+    }
+
+    async fn read_revision(&self, key: Key, head: Head) -> Result<(RunHeader, Vec<RecordKey>)> {
+        if let Some(saved) = self.inspection.lookup(key, head) {
+            return Ok(saved);
+        }
+        let m = self.identify(key, head).await?;
         let index = Index::new(&m.stream, &self.blobs, &self.limits, 64, 32)?;
         let object = index
             .get(m.index, IndexKey::Evidence("inspection", "boundary"))
@@ -92,20 +174,19 @@ impl PortableStore {
             .ok_or(StoreError::Corrupt)?;
         let bytes = self.blobs.get(object, None).await?;
         let data = cbor::decode(&bytes, &self.limits)?;
-        decode_boundary(row, &m, &data)
+        let (header, keys) = decode_boundary(head, &m, &data)?;
+        self.inspection
+            .remember(key, head, bytes.len(), &header, &keys);
+        Ok((header, keys))
     }
 }
 
-fn decode_boundary(
-    row: Boundary,
-    m: &Manifest,
-    data: &Value,
-) -> Result<(RunHeader, Vec<RecordKey>)> {
+fn decode_boundary(head: Head, m: &Manifest, data: &Value) -> Result<(RunHeader, Vec<RecordKey>)> {
     let [kind, ns, run, through, header, keys] = fields(data)?;
     require(kind == &text("htlk.inspection/0.1") && ns == &text(&m.stream.namespace))?;
     require(run == &text(m.stream.run.as_str()) && through == &Integer(m.through))?;
     let state = decode_header(&m.stream, m.through, header)?;
-    validation::verify_owner(row.head, &state)?;
+    validation::verify_owner(head, &state)?;
     let header = checked_header(m, &state)?;
     Ok((header, decode_keys(keys)?))
 }

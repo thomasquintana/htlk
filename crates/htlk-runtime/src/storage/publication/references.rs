@@ -49,7 +49,7 @@ impl Prepared {
         ]);
         let object = store
             .blobs
-            .put(cbor::encode(&value, &store.limits)?)
+            .stage_dependency(cbor::encode(&value, &store.limits)?)
             .await?;
         let change = Change {
             expected: None,
@@ -173,7 +173,7 @@ impl Prepared {
         store.verify_artifact_value(&metadata).await?;
         let object = store
             .blobs
-            .put(cbor::encode(payload, &store.limits)?)
+            .stage_dependency(cbor::encode(payload, &store.limits)?)
             .await?;
         self.reserve(store, key, payload, object)?;
         self.bind_origin(store, "producer", &key.id).await?;

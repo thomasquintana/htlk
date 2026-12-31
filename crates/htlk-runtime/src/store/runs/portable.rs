@@ -1,12 +1,15 @@
 //! Prepare a complete creation batch and independently check aliased inputs.
 use super::*;
-use crate::storage::{PortableStore, PublicationWindow, codec::Batch};
+use crate::{
+    storage::{PublicationWindow, codec::Batch},
+    store::portable::Handle,
+};
 
 impl Publication {
     pub(super) async fn portable(
         self,
         store: &Store,
-        storage: &PortableStore,
+        handle: &Handle,
         time: AdmissionTime,
     ) -> Result<RunId, StoreError> {
         let (observed, deadline) = match time {
@@ -21,19 +24,20 @@ impl Publication {
             ),
         };
         let now = store.coordinator_time(observed).await?;
-        if let Some(old) = storage
+        if let Some(old) = handle
+            .storage
             .start_receipt(&self.request, now, deadline.is_some())
             .await?
         {
             return Ok(old);
         }
-        self.admit_portable(store, storage, now, deadline).await
+        self.admit_portable(store, handle, now, deadline).await
     }
 
     async fn admit_portable(
         &self,
         store: &Store,
-        storage: &PortableStore,
+        handle: &Handle,
         now: i64,
         deadline: Option<i64>,
     ) -> Result<RunId, StoreError> {
@@ -47,9 +51,13 @@ impl Publication {
             deadline_ms: deadline,
             processing: None,
         };
-        match storage.create(run.clone(), batch, window).await {
-            Ok(_) => Ok(run),
-            Err(StoreError::Conflict) => storage
+        match handle.storage.create(run.clone(), batch, window).await {
+            Ok((view, _)) => {
+                handle.remember(Arc::new(view));
+                Ok(run)
+            },
+            Err(StoreError::Conflict) => handle
+                .storage
                 .start_receipt(&self.request, now, deadline.is_some())
                 .await?
                 .ok_or(StoreError::Conflict),

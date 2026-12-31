@@ -5,8 +5,156 @@ use crate::storage::{
 };
 use tokio::sync::Notify;
 
+struct BlockedUploads {
+    backend: MemoryBlobs,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl BlobProvider for BlockedUploads {
+    fn durability(&self) -> Durability {
+        self.backend.durability()
+    }
+
+    fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            self.backend.create(key, bytes).await
+        })
+    }
+
+    fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
+        self.backend.length(key)
+    }
+
+    fn read<'a>(&'a self, key: &'a BlobKey, sink: &'a mut BlobSink) -> Transfer<'a, ()> {
+        self.backend.read(key, sink)
+    }
+
+    fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
+        self.backend.remove(key)
+    }
+}
+
+#[tokio::test]
+async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
+    use tokio::sync::Semaphore;
+    let backend = Arc::new(BlockedUploads {
+        backend: MemoryBlobs::default(),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let authority = ExecutionAuthority::ephemeral("uploads", Arc::new(Fixed)).unwrap();
+    let blobs = Blobs::new("uploads", backend.clone(), 64).unwrap();
+    let store = PortableStore::bind(authority, blobs, Limits::default()).unwrap();
+    let staged = store.stage().await.unwrap();
+    for i in 0..20 {
+        staged.blobs.stage_dependency(vec![i]).await.unwrap();
+        staged.blobs.stage_dependency(vec![i]).await.unwrap();
+    }
+    assert!(staged.blobs.stage_dependency(vec![0; 65]).await.is_err());
+    let writer = tokio::spawn(async move { staged.blobs.flush_indexes().await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        backend.entered.acquire_many(8),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    tokio::task::yield_now().await;
+    assert_eq!(backend.entered.available_permits(), 0);
+    assert_eq!(store.authority.watermark().await.unwrap(), (0, 0));
+    backend.release.add_permits(40);
+    writer.await.unwrap().unwrap();
+    assert_eq!(backend.entered.available_permits(), 12);
+    for i in 0..20 {
+        assert_eq!(
+            store.blobs.get(hash_bytes(&[i]), Some(1)).await.unwrap(),
+            [i]
+        );
+    }
+}
+
+#[tokio::test]
+async fn published_dependency_reuse_avoids_create_but_detects_changed_bytes() {
+    use tokio::sync::Semaphore;
+    let backend = Arc::new(BlockedUploads {
+        backend: MemoryBlobs::default(),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(32),
+    });
+    let authority = ExecutionAuthority::ephemeral("reuse", Arc::new(Fixed)).unwrap();
+    let blobs = Blobs::new("reuse", backend.clone(), 4096).unwrap();
+    let store = PortableStore::bind(authority, blobs, Default::default()).unwrap();
+    let data = b"retained metadata".to_vec();
+    let id = hash_bytes(&data);
+    store
+        .register(id, Some(data.clone()), b"origin".to_vec())
+        .await
+        .unwrap();
+    let before = backend.entered.available_permits();
+    let stage = store.stage().await.unwrap();
+    stage.blobs.stage_dependency(data.clone()).await.unwrap();
+    stage.blobs.flush_indexes().await.unwrap();
+    assert_eq!(backend.entered.available_permits(), before);
+    let key = store.blobs.key(id);
+    backend.backend.remove(&key).await.unwrap();
+    backend
+        .backend
+        .create(&key, vec![0; data.len()])
+        .await
+        .unwrap();
+    stage.blobs.stage_dependency(data).await.unwrap();
+    assert!(matches!(
+        stage.blobs.flush_indexes().await,
+        Err(StoreError::Corrupt)
+    ));
+    assert_eq!(store.authority.watermark().await.unwrap(), (1, 0));
+}
+
+#[tokio::test]
+async fn corrupt_segment_collision_blocks_the_manifest_and_the_entire_publication() {
+    let store = PortableStore::ephemeral("collision", Arc::new(Fixed), Limits::default()).unwrap();
+    let view = start(&store).await;
+    let before = store.authority.watermark().await.unwrap();
+    let next = batch(decision(3, Null, true));
+    let stage = store.stage().await.unwrap();
+    let mut prepared = stage
+        .prepare(
+            view.manifest.stream.clone(),
+            Some((view.head, view.manifest.clone(), view.state)),
+            next.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let manifest = hash_bytes(&prepared.manifest.encode(&store.limits).unwrap());
+    let segment = prepared.manifest.segment;
+    let key = store.blobs.key(segment);
+    assert!(store.blobs.provider.create(&key, vec![0]).await.unwrap() == Creation::Created);
+    assert!(prepared.seal(&stage, None, false).await.is_err());
+    assert_eq!(store.blobs.length(manifest).await, Err(BlobError::Missing));
+    let prior = store.open(run(), 2).await.unwrap();
+    assert_eq!(prior.head(), view.head);
+    assert!(prior.append(next, Default::default()).await.is_err());
+    assert_eq!(store.authority.watermark().await.unwrap(), before);
+    assert_eq!(
+        store
+            .open(run(), 2)
+            .await
+            .unwrap()
+            .state()
+            .header()
+            .sequence,
+        2
+    );
+}
+
 struct Paused {
     backend: Arc<dyn BlobProvider>,
+    deletion: std::sync::OnceLock<Digest>,
     started: Notify,
     finish: Notify,
     reject_flush: std::sync::atomic::AtomicBool,
@@ -42,6 +190,9 @@ impl BlobProvider for Paused {
 
     fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
         Box::pin(async move {
+            self.deletion
+                .set(key.digest())
+                .expect("unexpected second deletion");
             self.started.notify_one();
             self.finish.notified().await;
             self.backend.remove(key).await?;
@@ -55,6 +206,7 @@ async fn failed_media_flush_never_advances_a_head_or_receipt() {
     use std::sync::atomic::Ordering::SeqCst;
     let provider = Arc::new(Paused {
         backend: Arc::new(MemoryBlobs::default()),
+        deletion: Default::default(),
         started: Notify::new(),
         finish: Notify::new(),
         reject_flush: true.into(),
@@ -100,6 +252,7 @@ async fn delayed_delete_excludes_only_reserved_addresses_and_survives_uncertaint
 async fn race(a: ExecutionAuthority, b: ExecutionAuthority, backend: Arc<dyn BlobProvider>) {
     let paused = Arc::new(Paused {
         backend,
+        deletion: Default::default(),
         started: Notify::new(),
         finish: Notify::new(),
         reject_flush: false.into(),
@@ -118,6 +271,7 @@ async fn race(a: ExecutionAuthority, b: ExecutionAuthority, backend: Arc<dyn Blo
     )
     .await
     .unwrap();
+    assert_eq!(paused.deletion.get(), Some(&id));
     let reservation = writer.pending_collection().await.unwrap().unwrap();
     let reuse = || writer.register(id, Some(data.to_vec()), b"evidence".to_vec());
     assert_eq!(reuse().await, Err(StoreError::Closed));

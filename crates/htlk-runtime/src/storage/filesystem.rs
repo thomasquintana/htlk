@@ -5,15 +5,17 @@ use super::{Blobs, PortableStore, authority::ExecutionAuthority};
 use crate::{clock::CoordinatorClock, store::StoreError};
 use htlk_executable::cbor::Limits;
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{sync::Semaphore, task::spawn_blocking};
 
 const PENDING: &str = ".htlk-pending";
+type Directories = Mutex<BTreeSet<PathBuf>>;
 
 impl PortableStore {
     /// Create a new exclusive Unix partition under a stable, private parent.
@@ -101,6 +103,7 @@ async fn local_blobs(root: &Path, namespace: &str, limits: &Limits) -> Result<Bl
 pub struct FileBlobs {
     root: PathBuf,
     workers: Arc<Semaphore>,
+    synced: Arc<Directories>,
 }
 
 impl FileBlobs {
@@ -122,6 +125,7 @@ impl FileBlobs {
         Ok(Self {
             root,
             workers: Arc::new(Semaphore::new(16)),
+            synced: Default::default(),
         })
     }
 
@@ -166,12 +170,12 @@ fn directory(path: &Path) -> Result<(), BlobError> {
 // POSIX fsync on each file and directory first, then one full flush on the
 // same volume (hard-link publication cannot cross filesystem boundaries).
 #[cfg(target_vendor = "apple")]
-fn persist(file: &File) -> io::Result<()> {
-    rustix::fs::fsync(file).map_err(Into::into)
+pub(super) fn persist(file: &File) -> io::Result<()> {
+    nix::unistd::fsync(file).map_err(Into::into)
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn persist(file: &File) -> io::Result<()> {
+pub(super) fn persist(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
@@ -195,16 +199,40 @@ fn unlink(path: &Path) -> Result<(), BlobError> {
 fn writer(root: &Path) -> Result<File, BlobError> {
     let lock = File::open(root).map_err(io_error)?;
     lock.lock().map_err(io_error)?;
+    // A missing scratch link needs no directory write. An abandoned one can
+    // be cleaned again after a crash; it never names an accepted object.
     unlink(&root.join(PENDING))?;
-    persist(&lock).map_err(io_error)?;
     Ok(lock)
+}
+
+// Cooperating handles never unlink directories. Only remember a component
+// after syncing its parent, including on the first encounter after restart.
+// Still check its file type on every access.
+fn ensure(parent: &Path, child: &Path, synced: &Directories) -> Result<(), BlobError> {
+    let mut known = synced.lock().map_err(|_| BlobError::Unavailable)?;
+    if !known.contains(child) {
+        match fs::create_dir(child) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(io_error(error));
+            },
+            _ => {},
+        }
+        directory(child)?;
+        sync(parent)?;
+        if known.len() >= 1024 {
+            known.clear();
+        }
+        known.insert(child.to_owned());
+        return Ok(());
+    }
+    directory(child)
 }
 
 fn object_directory(
     root: &Path,
     key: &BlobKey,
     shard: &str,
-    create: bool,
+    create: Option<&Directories>,
 ) -> Result<PathBuf, BlobError> {
     // Case-folding volumes must not alias two distinct namespace strings.
     let mut namespace = String::new();
@@ -216,22 +244,21 @@ fn object_directory(
     let (prefix, suffix) = namespace.split_at(namespace.len().min(128));
     for name in [format!("n{prefix}"), format!("o{suffix}"), shard.into()] {
         let child = dir.join(name);
-        if create {
-            match fs::create_dir(&child) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                    return Err(io_error(error));
-                },
-                _ => {},
-            }
-            sync(&dir)?;
+        if let Some(synced) = create {
+            ensure(&dir, &child, synced)?;
+        } else {
+            directory(&child)?;
         }
-        directory(&child)?;
         dir = child;
     }
     Ok(dir)
 }
 
-fn location(root: &Path, key: &BlobKey, create: bool) -> Result<(PathBuf, PathBuf), BlobError> {
+fn location(
+    root: &Path,
+    key: &BlobKey,
+    create: Option<&Directories>,
+) -> Result<(PathBuf, PathBuf), BlobError> {
     let digest = key.digest().to_string();
     let hex = &digest["sha256:".len()..];
     let dir = object_directory(root, key, &hex[..2], create)?;
@@ -239,15 +266,32 @@ fn location(root: &Path, key: &BlobKey, create: bool) -> Result<(PathBuf, PathBu
     match file.symlink_metadata() {
         Ok(meta) if meta.is_file() => {},
         Ok(_) => return Err(BlobError::Invalid),
-        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) if create.is_some() && error.kind() == io::ErrorKind::NotFound => {},
         Err(error) => return Err(io_error(error)),
     }
     Ok((dir, file))
 }
 
-fn publish(root: &Path, key: &BlobKey, bytes: &[u8]) -> Result<Creation, BlobError> {
+fn publish(
+    root: &Path,
+    key: &BlobKey,
+    bytes: &[u8],
+    synced: &Directories,
+) -> Result<Creation, BlobError> {
     let _lock = writer(root)?;
-    let (parent, path) = location(root, key, true)?;
+    let (parent, path) = location(root, key, Some(synced))?;
+    // An interrupted link may be visible but not yet durable. Synchronize
+    // its directory again before reporting reuse; Blobs verifies the bytes.
+    if path.try_exists().map_err(io_error)? {
+        sync(&parent)?;
+        return Ok(Creation::Existing);
+    }
+    let outcome = link(root, &path, bytes)?;
+    sync(&parent)?;
+    Ok(outcome)
+}
+
+fn link(root: &Path, path: &Path, bytes: &[u8]) -> Result<Creation, BlobError> {
     let temp = root.join(PENDING);
     let mut file = File::options()
         .create_new(true)
@@ -258,15 +302,15 @@ fn publish(root: &Path, key: &BlobKey, bytes: &[u8]) -> Result<Creation, BlobErr
     let result = file
         .write_all(bytes)
         .and_then(|()| persist(&file))
-        .and_then(|()| fs::hard_link(&temp, &path));
+        .and_then(|()| fs::hard_link(&temp, path));
     unlink(&temp)?;
-    sync(root)?;
+    // Only the final hard link is needed for recovery. A surviving scratch
+    // link is harmless and is removed by the next writer.
     let outcome = match result {
         Ok(()) => Creation::Created,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Creation::Existing,
         Err(error) => return Err(io_error(error)),
     };
-    sync(&parent)?;
     Ok(outcome)
 }
 
@@ -289,10 +333,10 @@ fn candidates(
 ) -> Result<Vec<super::Digest>, BlobError> {
     // Directory enumeration is unordered. Keep just the smallest remaining
     // digests and finish the last shard before returning a continuation.
-    let mut page = std::collections::BTreeSet::new();
+    let mut page = BTreeSet::new();
     for byte in key.digest().as_bytes()[0]..=255 {
         let shard = format!("{byte:02x}");
-        let dir = match object_directory(root, key, &shard, false) {
+        let dir = match object_directory(root, key, &shard, None) {
             Err(BlobError::Missing) => continue,
             other => other?,
         };
@@ -315,7 +359,7 @@ fn scan_shard(
     shard: &str,
     after: Option<super::Digest>,
     limit: usize,
-    page: &mut std::collections::BTreeSet<super::Digest>,
+    page: &mut BTreeSet<super::Digest>,
 ) -> Result<(), BlobError> {
     for entry in fs::read_dir(dir).map_err(io_error)? {
         let id = candidate(entry.map_err(io_error)?, shard)?;
@@ -343,8 +387,9 @@ impl BlobProvider for FileBlobs {
 
     #[cfg(target_vendor = "apple")]
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        let synced = self.synced.clone();
         Box::pin(self.blocking(key, move |root, key| {
-            let outcome = publish(root, key, &bytes)?;
+            let outcome = publish(root, key, &bytes, &synced)?;
             flush_volume(root)?;
             Ok(outcome)
         }))
@@ -356,7 +401,8 @@ impl BlobProvider for FileBlobs {
     }
 
     fn prepare<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
-        Box::pin(self.blocking(key, move |root, key| publish(root, key, &bytes)))
+        let synced = self.synced.clone();
+        Box::pin(self.blocking(key, move |root, key| publish(root, key, &bytes, &synced)))
     }
 
     #[cfg(target_vendor = "apple")]
@@ -380,7 +426,7 @@ impl BlobProvider for FileBlobs {
 
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
         Box::pin(self.blocking(key, |root, key| {
-            Ok(location(root, key, false)?
+            Ok(location(root, key, None)?
                 .1
                 .metadata()
                 .map_err(io_error)?
@@ -393,7 +439,7 @@ impl BlobProvider for FileBlobs {
             let limit = sink.remaining();
             sink.bytes = self
                 .blocking(key, move |root, key| {
-                    let file = File::open(location(root, key, false)?.1).map_err(io_error)?;
+                    let file = File::open(location(root, key, None)?.1).map_err(io_error)?;
                     let mut bytes = Vec::new();
                     file.take(limit as u64 + 1)
                         .read_to_end(&mut bytes)
@@ -411,7 +457,7 @@ impl BlobProvider for FileBlobs {
     fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
         Box::pin(self.blocking(key, |root, key| {
             let _lock = writer(root)?;
-            let (parent, path) = match location(root, key, false) {
+            let (parent, path) = match location(root, key, None) {
                 Err(BlobError::Missing) => return Ok(()),
                 other => other?,
             };

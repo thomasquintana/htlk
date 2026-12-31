@@ -20,7 +20,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 struct Local {
@@ -28,6 +28,13 @@ struct Local {
     directory: File,
     namespace: String,
     state: Mutex<Option<State>>,
+    writer: Mutex<()>,
+    queue: Mutex<Vec<Pending>>,
+}
+
+struct Pending {
+    proposal: Publication,
+    result: Arc<OnceLock<Result<Receipt>>>,
 }
 
 impl Drop for Local {
@@ -92,6 +99,27 @@ impl ExecutionAuthority {
     }
 }
 
+impl State {
+    fn participants(&self, requests: &[Pending]) -> View {
+        let mut view = View {
+            clock: self.view.clock,
+            ..Default::default()
+        };
+        for request in requests {
+            let id = request.proposal.request.id;
+            if let Some(receipt) = self.view.receipts.get(&id) {
+                view.receipts.insert(id, *receipt);
+            }
+            for key in request.proposal.changes.keys() {
+                if let Some(head) = self.view.heads.get(key) {
+                    view.heads.insert(*key, *head);
+                }
+            }
+        }
+        view
+    }
+}
+
 impl Local {
     fn open(root: PathBuf, namespace: String, create: bool) -> Result<Self> {
         let root = std::path::absolute(root).map_err(io_error)?;
@@ -101,6 +129,8 @@ impl Local {
             directory,
             namespace,
             state: Mutex::new(None),
+            writer: Mutex::default(),
+            queue: Mutex::default(),
         };
         let state = local.recover(create)?;
         *local.lock()? = Some(state);
@@ -146,10 +176,36 @@ impl Local {
             Value::Integer(serial),
             reference(id),
         ]);
+        // The complete log prefix, directory entries and pending pointer are
+        // on the same volume. Order them together before replacing HEAD.
         self.replace("HEAD", &cbor::encode(&pointer, &Limits::default())?)
     }
 
     fn replace(&self, target: &str, bytes: &[u8]) -> Result<()> {
+        let tmp = self.write_pending(bytes)?;
+        self.order_before_rename()?;
+        self.install(tmp, target)
+    }
+
+    fn order_before_rename(&self) -> Result<()> {
+        // F_BARRIERFSYNC orders all previously fsynced files on this device
+        // ahead of the rename. Only install's subsequent full flush can ack.
+        #[cfg(target_vendor = "apple")]
+        {
+            use nix::{
+                errno::Errno,
+                fcntl::{FcntlArg, fcntl},
+            };
+            match fcntl(&self.directory, FcntlArg::F_BARRIERFSYNC) {
+                Ok(_) => return Ok(()),
+                Err(Errno::EINVAL | Errno::ENOTSUP | Errno::ENOTTY) => {},
+                Err(e) => return Err(io_error(e.into())),
+            }
+        }
+        self.directory.sync_all().map_err(io_error)
+    }
+
+    fn write_pending(&self, bytes: &[u8]) -> Result<PathBuf> {
         let tmp = self.root.join(".pending");
         match fs::remove_file(&tmp) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
@@ -162,24 +218,92 @@ impl Local {
             .open(&tmp)
             .map_err(io_error)?;
         file.write_all(bytes)
-            .and_then(|()| file.sync_all())
+            .and_then(|()| crate::storage::filesystem::persist(&file))
             .map_err(io_error)?;
+        Ok(tmp)
+    }
+
+    fn install(&self, tmp: PathBuf, target: &str) -> Result<()> {
         fs::rename(tmp, self.root.join(target)).map_err(io_error)?;
         self.directory
             .sync_all()
             .map_err(|_| StoreError::CommitUnknown)
     }
 
-    fn append(&self, state: &mut State, commit: Commit) -> Result<()> {
-        let bytes = format::encode(&self.namespace, state.last, &commit)?;
+    fn append(&self, prior: Option<Digest>, commit: &Commit) -> Result<Digest> {
+        let bytes = format::encode(&self.namespace, prior, commit)?;
         let serial = commit.receipt.serial;
         let digest = hash_bytes(&bytes);
-        self.replace(&name(serial), &bytes)?;
-        self.advance(serial, Some(digest))?;
-        state.view.apply(commit);
-        state.log.push(digest);
-        state.last = Some(digest);
+        let tmp = self.write_pending(&bytes)?;
+        fs::rename(tmp, self.root.join(name(serial))).map_err(io_error)?;
+        Ok(digest)
+    }
+
+    // Under the single writer, readers can keep using the old prefix while
+    // log files are staged. Recheck every request against its own immediate
+    // predecessor. Only the bounded read set is copied, never full history.
+    fn group(
+        &self,
+        requests: &[Pending],
+        clock: &dyn CoordinatorClock,
+    ) -> Result<Vec<Result<Receipt>>> {
+        let (mut view, mut prior) = {
+            let guard = self.lock()?;
+            let state = guard.as_ref().ok_or(StoreError::Closed)?;
+            (state.participants(requests), state.last)
+        };
+        let mut additions = Vec::new();
+        let mut answers = Vec::with_capacity(requests.len());
+        for pending in requests {
+            let decision = prepare(&view, &pending.proposal, clock);
+            let answer = decision.as_ref().map(|c| c.receipt).map_err(|e| *e);
+            if let Ok(commit) = decision
+                && !commit.heads.is_empty()
+            {
+                let digest = self.append(prior, &commit)?;
+                prior = Some(digest);
+                view.apply(commit.clone());
+                additions.push((commit, digest));
+            }
+            answers.push(answer);
+        }
+        if !additions.is_empty() {
+            self.publish_prefix(additions)?;
+        }
+        Ok(answers)
+    }
+
+    fn publish_prefix(&self, additions: Vec<(Commit, Digest)>) -> Result<()> {
+        let (last, digest) = additions.last().ok_or(StoreError::Invalid)?;
+        let mut guard = self.lock()?;
+        if let Err(error) = self.advance(last.receipt.serial, Some(*digest)) {
+            if error == StoreError::CommitUnknown {
+                *guard = None;
+            }
+            return Err(error);
+        }
+        let state = guard.as_mut().ok_or(StoreError::Closed)?;
+        for (commit, digest) in additions {
+            state.view.apply(commit);
+            state.log.push(digest);
+            state.last = Some(digest);
+        }
         Ok(())
+    }
+
+    fn drain(&self, requests: Vec<Pending>, clock: &dyn CoordinatorClock) {
+        match self.group(&requests, clock) {
+            Ok(answers) => {
+                for (request, result) in requests.into_iter().zip(answers) {
+                    let _ = request.result.set(result);
+                }
+            },
+            Err(error) => {
+                for request in requests {
+                    let _ = request.result.set(Err(error));
+                }
+            },
+        }
     }
 }
 
@@ -205,6 +329,7 @@ impl super::Feed for Local {
     }
 
     fn offset(&self, consumer: super::Offset, expected: Option<i64>) -> Result<i64> {
+        let _writer = self.writer.lock().map_err(|_| StoreError::Closed)?;
         let guard = self.lock()?;
         let serial = guard.as_ref().ok_or(StoreError::Closed)?.view.clock.serial;
         let file = format!("offset-{consumer}.cbor");
@@ -286,19 +411,27 @@ impl Backend for Local {
     }
 
     fn publish(&self, proposal: Publication, clock: &dyn CoordinatorClock) -> Result<Receipt> {
-        let mut guard = self.lock()?;
-        let state = guard.as_mut().ok_or(StoreError::Closed)?;
-        let commit = prepare(&state.view, &proposal, clock)?;
-        let receipt = commit.receipt;
-        if !commit.heads.is_empty()
-            && let Err(error) = self.append(state, commit)
+        // Only group already waiting callers. No timer and no additional
+        // write worker. A full queue applies backpressure at the state lock.
+        let result = Arc::new(OnceLock::new());
+        let mut pending = Some(Pending {
+            proposal,
+            result: result.clone(),
+        });
         {
-            if error == StoreError::CommitUnknown {
-                *guard = None;
+            let mut queue = self.queue.lock().map_err(|_| StoreError::Closed)?;
+            if queue.len() < 16 {
+                queue.extend(pending.take());
             }
-            return Err(error);
         }
-        Ok(receipt)
+        let _writer = self.writer.lock().map_err(|_| StoreError::Closed)?;
+        if let Some(answer) = result.get() {
+            return *answer;
+        }
+        let mut group = std::mem::take(&mut *self.queue.lock().map_err(|_| StoreError::Closed)?);
+        group.extend(pending);
+        self.drain(group, clock);
+        result.get().copied().ok_or(StoreError::CommitUnknown)?
     }
 }
 
