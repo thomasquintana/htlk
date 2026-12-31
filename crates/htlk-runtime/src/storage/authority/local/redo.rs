@@ -154,10 +154,10 @@ impl Log {
 
     // The caller holds the authority writer. A durable deletion must never
     // race a copy or leave any redo record capable of resurrecting its bytes.
-    pub fn before_remove(&self, id: Digest) -> Result<()> {
+    pub fn remove(&self, key: &BlobKey) -> Result<()> {
         self.inner.drain()?;
-        self.inner.lock()?.discard(&id);
-        Ok(())
+        self.inner.lock()?.discard(&key.digest());
+        Ok(self.files.remove_materialized(key)?)
     }
 
     pub fn flush(&self) -> Result<()> {

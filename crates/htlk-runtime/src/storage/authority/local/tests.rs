@@ -167,6 +167,54 @@ async fn committed_redo_recovers_before_exposure_and_cannot_revive_a_deleted_bod
 }
 
 #[tokio::test]
+async fn acknowledged_run_replays_from_log_without_materialized_objects() {
+    use crate::storage::{
+        BlobError, BlobProvider, Blobs, FileBlobs, PortableStore,
+        publication::tests::{Fixed, start},
+    };
+    let root = std::env::temp_dir().join(format!("htlk-joint-{}", getrandom::u64().unwrap()));
+    let objects = root.join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    let disk = Arc::new(FileBlobs::open(&objects).await.unwrap());
+    let path = root.join("authority");
+    let id = hash_bytes(b"paired");
+    let open =
+        |create| Local::initialize(path.clone(), "ns".into(), create, Some((disk.clone(), id)));
+    let bind = |local: Local| {
+        let local = Arc::new(local);
+        let auth = ExecutionAuthority::bind("ns", local.clone(), Arc::new(Fixed)).unwrap();
+        let provider = Arc::new(paired::Paired(local));
+        assert!(provider.shares_log(&auth));
+        assert!(
+            !provider.shares_log(&ExecutionAuthority::ephemeral("ns", Arc::new(Fixed)).unwrap())
+        );
+        let blobs = Blobs::new("ns", provider, Limits::default().max_document_bytes).unwrap();
+        PortableStore::new(auth, blobs, Limits::default()).unwrap()
+    };
+    let mut local = open(true).unwrap();
+    local.log.as_mut().unwrap().stop();
+    let store = bind(local);
+    let view = start(&store).await;
+    let head = view.head();
+    let run = view.manifest().stream.run.clone();
+    let raw = Blobs::new("ns", disk.clone(), Limits::default().max_document_bytes).unwrap();
+    assert_eq!(raw.get(head.object, None).await, Err(BlobError::Missing));
+    assert_eq!(store.open(run.clone(), 10).await.unwrap().head(), head);
+    drop(view);
+    drop(store);
+    fs::write(path.join(name(3)), b"uncommitted tail").unwrap();
+    let recovered = bind(open(false).unwrap());
+    let replay = recovered.open(run, 10).await.unwrap();
+    assert_eq!(replay.head(), head);
+    assert_eq!(replay.state().header().sequence, 2);
+    assert_eq!(recovered.authority().watermark().await.unwrap(), (2, 2));
+    assert!(raw.get(head.object, None).await.is_ok());
+    drop(replay);
+    drop(recovered);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn logged_handles_share_exclusion_and_reject_swapped_roots_and_excess_staging() {
     use crate::storage::{BlobError, Blobs, FileBlobs};
     let root = std::env::temp_dir().join(format!("htlk-bounds-{}", getrandom::u64().unwrap()));

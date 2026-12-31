@@ -6,7 +6,7 @@ use crate::storage::{
 };
 use tokio::task::spawn_blocking;
 
-struct Paired(Arc<Local>);
+pub(super) struct Paired(pub(super) Arc<Local>);
 
 impl ExecutionAuthority {
     /// Create a logged authority and its paired object provider in a private
@@ -119,15 +119,40 @@ impl Paired {
         let local = self.0.clone();
         spawn_blocking(move || {
             let _writer = local.writer.lock().map_err(|_| BlobError::Unavailable)?;
+            if local.lock().map_err(|_| BlobError::Unavailable)?.is_none() {
+                return Err(BlobError::Unavailable);
+            }
             action(local.log.as_ref().ok_or(BlobError::Unavailable)?)
                 .map_err(|_| BlobError::Unavailable)
         })
         .await
         .map_err(|_| BlobError::Unavailable)?
     }
+
+    async fn existing(&self, key: &BlobKey, data: &[u8]) -> std::result::Result<bool, BlobError> {
+        match self.log().files.length(key).await {
+            Ok(n) if n != data.len() as u64 => return Err(BlobError::Corrupt),
+            Ok(_) => {},
+            Err(BlobError::Missing) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let mut sink = BlobSink {
+            limit: data.len(),
+            bytes: Vec::new(),
+        };
+        self.log().files.read(key, &mut sink).await?;
+        if sink.bytes != data {
+            return Err(BlobError::Corrupt);
+        }
+        Ok(true)
+    }
 }
 
 impl BlobProvider for Paired {
+    fn shares_log(&self, authority: &ExecutionAuthority) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.0), Arc::as_ptr(&authority.backend))
+    }
+
     fn durability(&self) -> Durability {
         Durability::Durable
     }
@@ -152,12 +177,12 @@ impl BlobProvider for Paired {
             if self.log().get(id)?.is_some() {
                 return Ok(Creation::Existing);
             }
-            match self.log().files.length(key).await {
-                Ok(_) => return Ok(Creation::Existing),
-                Err(BlobError::Missing) => {},
-                Err(e) => return Err(e),
-            }
+            // Verify any on-disk collision before admission. A standalone
+            // writer could have linked the file but not yet flushed it: keep
+            // the verified bytes in redo even in that case.
+            let existing = self.existing(key, &data).await?;
             match self.log().insert(id, data) {
+                Ok(_) if existing => Ok(Creation::Existing),
                 Ok(created) => Ok(created),
                 Err(data) => self.log().files.create(key, data).await,
             }
@@ -191,9 +216,8 @@ impl BlobProvider for Paired {
     fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
         Box::pin(async move {
             self.check(key)?;
-            let id = key.digest();
-            self.exclusive(move |log| log.before_remove(id)).await?;
-            self.log().files.remove(key).await
+            let key = key.clone();
+            self.exclusive(move |log| log.remove(&key)).await
         })
     }
 

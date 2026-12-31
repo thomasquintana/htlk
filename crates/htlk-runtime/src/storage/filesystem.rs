@@ -44,6 +44,10 @@ impl FileBlobs {
         flush_volume(&self.root)
     }
 
+    pub(super) fn remove_materialized(&self, key: &BlobKey) -> Result<(), BlobError> {
+        remove(&self.root, key)
+    }
+
     /// Open an existing, dedicated, host-protected directory on a blocking worker.
     /// The root and ancestors must remain stable for the handle's lifetime.
     ///
@@ -392,14 +396,16 @@ impl BlobProvider for FileBlobs {
     }
 
     fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
-        Box::pin(self.blocking(key, |root, key| {
-            let _lock = writer(root)?;
-            let (parent, path) = match location(root, key, None) {
-                Err(BlobError::Missing) => return Ok(()),
-                other => other?,
-            };
-            unlink(&path)?;
-            flush_volume(&parent)
-        }))
+        Box::pin(self.blocking(key, remove))
     }
+}
+
+fn remove(root: &Path, key: &BlobKey) -> Result<(), BlobError> {
+    let _lock = writer(root)?;
+    let (parent, path) = match location(root, key, None) {
+        Err(BlobError::Missing) => return Ok(()),
+        other => other?,
+    };
+    unlink(&path)?;
+    flush_volume(&parent)
 }

@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Commit prepared immutable dependencies and local authority changes with
+  one full media flush when both handles share the same transaction log.
+
 - Add a paired Unix transaction log with bounded, verified redo, background
   materialization and an exclusive recovery boundary for collection.
 

@@ -157,6 +157,13 @@ pub trait BlobProvider: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// True only for the exact authority whose transaction log durably
+    /// includes this provider's prepared writes. Forwarding adapters must
+    /// delegate every operation to the same underlying provider.
+    fn shares_log(&self, _authority: &authority::ExecutionAuthority) -> bool {
+        false
+    }
+
     /// Return exact object length or `Missing`.
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64>;
 
