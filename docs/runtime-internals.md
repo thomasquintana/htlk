@@ -455,6 +455,9 @@ lease expiry. Provider attempts retain their existing owner and recovery rules.
 With processing metering, a coordinator that must retain a provider fence
 holds a quiescent wait locally until its wake time or a host command. It
 continues lease and deadline checks without polling the graph for grants.
+Inspection reports a metered run as blocked only after parking commits or
+the coordinator enters that retained wait. Settling the last worker grant
+alone does not establish that the next ordinary command will need a grant.
 Both forms of parked wake require metered validation for ordinary commands.
 Cancellation alone verifies the same durable evidence under the current fence,
 checking producer slots without rebuilding them, then commits the stop and
