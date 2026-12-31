@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Group waiting local authority publications behind a single durable pointer
+  update. Preserve individual fences, receipt identities and inspection order.
+
 - Report a retryable fence if a run advances while portable inspection is
   checking the protection labels of linked callbacks.
 

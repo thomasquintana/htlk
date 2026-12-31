@@ -82,12 +82,12 @@ fn directory(path: &Path) -> Result<(), BlobError> {
 // POSIX fsync on each file and directory first, then one full flush on the
 // same volume (hard-link publication cannot cross filesystem boundaries).
 #[cfg(target_vendor = "apple")]
-fn persist(file: &File) -> io::Result<()> {
+pub(super) fn persist(file: &File) -> io::Result<()> {
     rustix::fs::fsync(file).map_err(Into::into)
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn persist(file: &File) -> io::Result<()> {
+pub(super) fn persist(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
@@ -111,8 +111,9 @@ fn unlink(path: &Path) -> Result<(), BlobError> {
 fn writer(root: &Path) -> Result<File, BlobError> {
     let lock = File::open(root).map_err(io_error)?;
     lock.lock().map_err(io_error)?;
+    // A missing scratch link needs no directory write. An abandoned one can
+    // be cleaned again after a crash; it never names an accepted object.
     unlink(&root.join(PENDING))?;
-    persist(&lock).map_err(io_error)?;
     Ok(lock)
 }
 
@@ -164,6 +165,18 @@ fn location(root: &Path, key: &BlobKey, create: bool) -> Result<(PathBuf, PathBu
 fn publish(root: &Path, key: &BlobKey, bytes: &[u8]) -> Result<Creation, BlobError> {
     let _lock = writer(root)?;
     let (parent, path) = location(root, key, true)?;
+    // An interrupted link may be visible but not yet durable. Synchronize
+    // its directory again before reporting reuse; Blobs verifies the bytes.
+    if path.try_exists().map_err(io_error)? {
+        sync(&parent)?;
+        return Ok(Creation::Existing);
+    }
+    let outcome = link(root, &path, bytes)?;
+    sync(&parent)?;
+    Ok(outcome)
+}
+
+fn link(root: &Path, path: &Path, bytes: &[u8]) -> Result<Creation, BlobError> {
     let temp = root.join(PENDING);
     let mut file = File::options()
         .create_new(true)
@@ -174,15 +187,15 @@ fn publish(root: &Path, key: &BlobKey, bytes: &[u8]) -> Result<Creation, BlobErr
     let result = file
         .write_all(bytes)
         .and_then(|()| persist(&file))
-        .and_then(|()| fs::hard_link(&temp, &path));
+        .and_then(|()| fs::hard_link(&temp, path));
     unlink(&temp)?;
-    sync(root)?;
+    // Only the final hard link is needed for recovery. A surviving scratch
+    // link is harmless and is removed by the next writer.
     let outcome = match result {
         Ok(()) => Creation::Created,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Creation::Existing,
         Err(error) => return Err(io_error(error)),
     };
-    sync(&parent)?;
     Ok(outcome)
 }
 
