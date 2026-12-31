@@ -150,6 +150,17 @@ async fn committed_redo_recovers_before_exposure_and_cannot_revive_a_deleted_bod
     assert!(open(false).is_err());
     assert_eq!(disk.get(key, None).await, Err(BlobError::Missing));
     fs::write(&file, &frame).unwrap();
+    // A crash may leave a link before retirement of the redo tail. Only an
+    // exact duplicate can be reused, even if the length is unchanged.
+    use crate::storage::BlobProvider;
+    files
+        .create(&disk.key(key), vec![0; body.len()])
+        .await
+        .unwrap();
+    assert!(open(false).is_err());
+    assert_eq!(fs::read(&file).unwrap(), frame);
+    disk.remove(key).await.unwrap();
+    disk.put(body.to_vec()).await.unwrap();
     let restored = open(false).unwrap();
     assert_eq!(restored.event(1).unwrap(), first);
     assert_eq!(

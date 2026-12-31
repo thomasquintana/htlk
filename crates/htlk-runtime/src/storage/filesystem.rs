@@ -25,22 +25,22 @@ pub struct FileBlobs {
 impl FileBlobs {
     // The log materializer runs on its own blocking thread. Sync every new
     // file and directory entry, then flush the volume once for the whole set.
-    pub(super) fn materialize(&self, key: &BlobKey, data: &[u8]) -> Result<(), BlobError> {
-        if publish(&self.root, key, data, &self.synced)? == Creation::Existing {
-            let (_, path) = location(&self.root, key, None)?;
-            let file = File::open(path).map_err(io_error)?;
-            let mut existing = Vec::new();
-            file.take(data.len() as u64 + 1)
-                .read_to_end(&mut existing)
-                .map_err(io_error)?;
-            if existing != data {
-                return Err(BlobError::Corrupt);
+    pub(super) fn materialize<'a>(
+        &self,
+        bodies: impl Iterator<Item = (BlobKey, &'a [u8])>,
+    ) -> Result<(), BlobError> {
+        let _lock = writer(&self.root)?;
+        let mut parents = BTreeSet::new();
+        for (key, data) in bodies {
+            let (parent, path) = location(&self.root, &key, Some(&self.synced))?;
+            if install(&self.root, &path, data)? == Creation::Existing {
+                verify(&path, data)?;
             }
+            parents.insert(parent);
         }
-        Ok(())
-    }
-
-    pub(super) fn finish_materialization(&self) -> Result<(), BlobError> {
+        for parent in parents {
+            sync(&parent)?;
+        }
         flush_volume(&self.root)
     }
 
@@ -223,13 +223,28 @@ fn publish(
     let (parent, path) = location(root, key, Some(synced))?;
     // An interrupted link may be visible but not yet durable. Synchronize
     // its directory again before reporting reuse; Blobs verifies the bytes.
-    if path.try_exists().map_err(io_error)? {
-        sync(&parent)?;
-        return Ok(Creation::Existing);
-    }
-    let outcome = link(root, &path, bytes)?;
+    let outcome = install(root, &path, bytes)?;
     sync(&parent)?;
     Ok(outcome)
+}
+
+fn verify(path: &Path, data: &[u8]) -> Result<(), BlobError> {
+    let file = File::open(path).map_err(io_error)?;
+    let mut existing = Vec::new();
+    file.take(data.len() as u64 + 1)
+        .read_to_end(&mut existing)
+        .map_err(io_error)?;
+    if existing != data {
+        return Err(BlobError::Corrupt);
+    }
+    Ok(())
+}
+
+fn install(root: &Path, path: &Path, data: &[u8]) -> Result<Creation, BlobError> {
+    if path.try_exists().map_err(io_error)? {
+        return Ok(Creation::Existing);
+    }
+    link(root, path, data)
 }
 
 fn link(root: &Path, path: &Path, bytes: &[u8]) -> Result<Creation, BlobError> {

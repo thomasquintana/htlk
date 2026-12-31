@@ -164,8 +164,7 @@ impl Log {
         self.inner.drain()?;
         let bodies = self.snapshot()?;
         if !bodies.is_empty() {
-            self.inner.copy(&bodies)?;
-            self.files.finish_materialization()?;
+            self.inner.copy(bodies.iter())?;
             let mut buffer = self.inner.lock()?;
             for id in bodies.keys() {
                 buffer.discard(id);
@@ -186,8 +185,7 @@ impl Log {
         require(hash_bytes(&segment.descriptor) == descriptor)?;
         let bodies = segment.recover(file)?;
         if !bodies.is_empty() {
-            self.inner.copy(&bodies)?;
-            self.files.finish_materialization()?;
+            self.inner.copy(bodies.iter())?;
             self.inner.compact(serial, &segment)?;
         }
         Ok(())
@@ -199,14 +197,14 @@ impl Inner {
         self.buffer.lock().map_err(|_| StoreError::Closed)
     }
 
-    fn copy(&self, bodies: &Bodies) -> Result<()> {
-        for (&digest, body) in bodies {
+    fn copy<'a>(&self, bodies: impl Iterator<Item = (&'a Digest, &'a Arc<[u8]>)>) -> Result<()> {
+        self.files.materialize(bodies.map(|(&digest, body)| {
             let key = BlobKey {
                 namespace: self.namespace.clone(),
                 digest,
             };
-            self.files.materialize(&key, body)?;
-        }
+            (key, body.as_ref())
+        }))?;
         Ok(())
     }
 
@@ -245,10 +243,7 @@ impl Inner {
     }
 
     fn materialize(&self, batches: &VecDeque<Arc<Batch>>) -> Result<()> {
-        for batch in batches {
-            self.copy(&batch.bodies)?;
-        }
-        self.files.finish_materialization()?;
+        self.copy(batches.iter().flat_map(|batch| batch.bodies.iter()))?;
         for batch in batches {
             let (segment, _) = Segment::open(&self.root.join(name(batch.serial)))?;
             require(hash_bytes(&segment.descriptor) == batch.descriptor)?;

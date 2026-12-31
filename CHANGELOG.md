@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Group materialization directory syncs per shard while retaining exact
+  collision verification before retiring any local redo data.
+
 - Batch local scope instantiation and ordinary completion with adjacent
   pure decisions, retaining each logical revision and the terminal checkpoint.
 
