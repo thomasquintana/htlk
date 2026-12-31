@@ -8,6 +8,7 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Keep dependent pure decisions in a bounded private scheduling context until publication.
 - Introduce transactional execution authority for portable manifest publication.
 - Add bounded, disposable caches and selective reads of verified execution objects.
 - Add portable execution history codecs and capability-free reconstruction.

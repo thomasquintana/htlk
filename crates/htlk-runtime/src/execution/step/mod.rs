@@ -117,6 +117,9 @@ async fn commit_with_blobs(
 #[derive(Default)]
 struct PureDraft {
     max_bytes: usize,
+    // Points into steps, so overlay lookup never duplicates a payload.
+    latest: BTreeMap<crate::store::RecordKey, (usize, usize)>,
+    observed: i64,
     steps: Vec<Transition>,
     blobs: Vec<PreparedArtifact>,
     bytes: usize,
@@ -127,22 +130,39 @@ tokio::task_local! { static PURE_DRAFT: std::cell::RefCell<PureDraft>; }
 
 impl PureDraft {
     fn charge(&mut self, bytes: usize) -> Result<(), RuntimeError> {
-        self.bytes = self.bytes.saturating_add(bytes);
-        if self.bytes > self.max_bytes {
+        if bytes > self.max_bytes.saturating_sub(self.bytes) {
             self.oversize = true;
             return Err(StoreError::Invalid.into());
         }
+        self.bytes += bytes;
         Ok(())
     }
 
     fn push(&mut self, transition: Transition, limits: &cbor::Limits) -> Result<(), RuntimeError> {
-        for write in &transition.writes {
+        let context = &transition.context;
+        self.charge(
+            context
+                .command_id
+                .len()
+                .saturating_add(context.actor.len())
+                .saturating_add(context.causation.len())
+                .saturating_add(128),
+        )?;
+        self.observed = self.observed.max(context.timestamp_ms);
+        for (index, write) in transition.writes.iter().enumerate() {
             self.charge(
                 cbor::encode(&write.payload, limits)?
                     .len()
-                    .saturating_add(write.key.id.len())
+                    .saturating_add(write.key.id.len().saturating_mul(2))
                     .saturating_add(128),
             )?;
+            if let Some(previous) = self.record(&write.key)
+                && (previous.final_record || write.expected_revision != Some(previous.revision))
+            {
+                return Err(StoreError::Conflict.into());
+            }
+            self.latest
+                .insert(write.key.clone(), (self.steps.len(), index));
         }
         self.steps.push(transition);
         Ok(())
@@ -155,12 +175,8 @@ impl PureDraft {
     }
 
     fn record(&self, key: &crate::store::RecordKey) -> Option<StoredRecord> {
-        let write = self
-            .steps
-            .iter()
-            .rev()
-            .flat_map(|step| &step.writes)
-            .find(|write| &write.key == key)?;
+        let &(step, index) = self.latest.get(key)?;
+        let write = self.steps.get(step)?.writes.get(index)?;
         Some(StoredRecord {
             key: key.clone(),
             revision: write.expected_revision.unwrap_or(0).checked_add(1)?,
@@ -176,19 +192,7 @@ async fn commit_one(
     transition: Transition,
     blobs: Vec<PreparedArtifact>,
 ) -> Result<(), RuntimeError> {
-    let retained = working::with(|_| {
-        transition
-            .writes
-            .iter()
-            .filter(|write| {
-                matches!(
-                    write.key.family,
-                    RecordFamily::Invocation | RecordFamily::Guard | RecordFamily::Scope
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    });
+    let retained = working::with(|_| working::scheduling_writes(&transition));
     let sequence = working::with(|set| set.sequence).filter(|sequence| *sequence > 0);
     let hint = super::control::earliest(&transition.writes);
     processing::check()?;

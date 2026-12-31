@@ -12,7 +12,12 @@ impl Tick<'_> {
         let mut plan = std::pin::pin!(
             PURE_DRAFT.scope(
                 PureDraft {
-                    max_bytes: self.runtime.options.max_draft_bytes,
+                    observed: self.now,
+                    max_bytes: self
+                        .runtime
+                        .options
+                        .max_draft_bytes
+                        .min(self.runtime.config.limits.max_document_bytes),
                     ..Default::default()
                 }
                 .into(),
@@ -37,14 +42,8 @@ impl Tick<'_> {
         let Self {
             runtime, lease, sequence, ..
         } = *self;
-        let observed = runtime.clock.now_ms()?.max(
-            draft
-                .steps
-                .iter()
-                .map(|step| step.context.timestamp_ms)
-                .max()
-                .ok_or_else(err)?,
-        );
+        let observed = runtime.clock.now_ms()?.max(draft.observed);
+        let delta = working::with(|_| draft.steps.iter().map(working::scheduling_writes).collect());
         let deadline = number(&scope.record.payload, "deadline_ms")?;
         let hint = draft
             .steps
@@ -52,7 +51,7 @@ impl Tick<'_> {
             .filter_map(|step| control::earliest(&step.writes))
             .min();
         processing::check()?;
-        runtime
+        let end = runtime
             .store
             .commit_pure_batch(
                 lease,
@@ -65,9 +64,12 @@ impl Tick<'_> {
                 },
             )
             .await?;
-        working::with(|set| set.note_deadline(hint));
-        // Reload if another operation changed the run after the batch began. The
-        // durable sequence is also checked by every later scheduling observation.
+        if let Some(delta) = delta {
+            working::with(|set| {
+                set.accepted(sequence, end, delta, &runtime.config.limits);
+                set.note_deadline(hint);
+            });
+        }
         Ok(())
     }
 
