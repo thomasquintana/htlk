@@ -64,6 +64,23 @@ async fn replacing_an_owner_projection_preserves_older_pins_and_bounded_continua
             .len(),
         10
     );
+    assert_eq!(
+        index
+            .evidence(current, "owner", "12", "99", 4)
+            .await
+            .unwrap(),
+        [
+            ("12".into(), hash_bytes(b"12")),
+            ("13".into(), hash_bytes(b"13"))
+        ]
+    );
+    assert!(
+        index
+            .evidence(current, "owner", "04", "04", 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
