@@ -1,6 +1,86 @@
 use super::*;
 
 #[actix::test]
+async fn portable_owner_takeover_preserves_exact_epochs_and_independent_event_cursors() {
+    use crate::storage::PortableStore;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    struct Clock(AtomicI64);
+    impl crate::clock::CoordinatorClock for Clock {
+        fn now_ms(&self) -> Result<i64, crate::failure::RuntimeFailure> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+    let clock = Arc::new(Clock(AtomicI64::new(10)));
+    let storage = PortableStore::ephemeral("owners", clock.clone(), Limits::default()).unwrap();
+    let open = || Store::portable(storage.clone(), Default::default(), Default::default()).unwrap();
+    let db = open();
+    let host = crate::HostContext::new("host".into(), &Limits::default()).unwrap();
+    let owner = db
+        .acquire_mcp_owner(&host, "worker", 10, 100)
+        .await
+        .unwrap();
+    let other = db.acquire_mcp_owner(&host, "other", 10, 100).await.unwrap();
+    let server = Digest::from_bytes([3; 32]);
+    let first = db.open_mcp_epoch(&owner, server, 10).await.unwrap();
+    let second = db.open_mcp_epoch(&other, server, 10).await.unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.epoch + 1, second.epoch);
+    assert_eq!(
+        db.mcp_session(&other, first.id).await,
+        Err(StoreError::Missing)
+    );
+    assert_eq!(
+        db.renew_mcp_owner(&owner, 10, 99).await,
+        Err(StoreError::Invalid)
+    );
+    db.renew_mcp_owner(&owner, 10, 110).await.unwrap();
+    db.close_mcp_epoch(&owner, first.id, 10).await.unwrap();
+    db.close_mcp_epoch(&owner, first.id, 10).await.unwrap();
+    assert!(db.mcp_session(&owner, first.id).await.unwrap().closed);
+    db.release_mcp_owner(&owner, 10).await.unwrap();
+    db.close().await.unwrap();
+    let db = open();
+    let next = db
+        .acquire_mcp_owner(&host, "worker", 10, 120)
+        .await
+        .unwrap();
+    assert_eq!(next.generation(), 2);
+    assert_eq!(
+        db.validate_mcp_owner(&owner, 10).await,
+        Err(StoreError::Fenced)
+    );
+    assert_eq!(
+        db.close_mcp_epoch(&next, first.id, 10).await,
+        Err(StoreError::Fenced)
+    );
+    check_cursor(&db, &next).await;
+    clock.0.store(120, Ordering::SeqCst);
+    assert_eq!(
+        db.open_mcp_epoch(&next, server, 10).await,
+        Err(StoreError::Fenced)
+    );
+    assert_eq!(db.inspection_position().await.unwrap().number(), 0);
+}
+
+async fn check_cursor(db: &Store, next: &crate::mcp::client::McpOwner) {
+    let page = db.mcp_journal(next, 0, 2).await.unwrap();
+    assert_eq!(page[1].kind, "session_opened");
+    let rest = db.mcp_journal(next, page[1].sequence, 10).await.unwrap();
+    assert_eq!(
+        rest.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        [
+            "owner_renewed",
+            "session_closed",
+            "owner_released",
+            "owner_acquired"
+        ]
+    );
+}
+
+#[actix::test]
 async fn mcp_renewal_is_monotonic_and_reacquisition_fences_the_previous_generation() {
     let store = SqliteStore::in_memory(Default::default()).await.unwrap();
     let host = crate::HostContext::new("host".into(), &Limits::default()).unwrap();

@@ -240,6 +240,15 @@ pub struct ExecutionAuthority {
 }
 
 impl ExecutionAuthority {
+    pub(crate) async fn now(&self, observed: i64) -> Result<i64> {
+        let (_, _, last) = self.coordinates().await?;
+        let now = self.clock.now_ms().map_err(|_| StoreError::Closed)?;
+        if now < 0 || observed < 0 || observed > now.max(last) {
+            return Err(StoreError::Invalid);
+        }
+        Ok(last.max(now))
+    }
+
     pub(crate) async fn page(
         &self,
         domain: Domain,

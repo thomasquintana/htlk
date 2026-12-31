@@ -1,5 +1,6 @@
 //! Host leases and run authority share monotonic owner time and fenced epochs.
 use super::*;
+use ledger::Ledger;
 
 impl SqliteStore {
     /// Reads historical session identity under the exact owner namespace. This
@@ -8,6 +9,17 @@ impl SqliteStore {
     /// # Errors
     /// Returns missing/cross-owner session, corruption, or storage failure.
     pub async fn mcp_session(
+        &self,
+        owner: &McpOwner,
+        id: Digest,
+    ) -> Result<McpStoredSession, StoreError> {
+        if let Some(p) = self.partition()? {
+            return Ledger::read(p, owner).await?.session(id).await;
+        }
+        self.sql_session(owner, id).await
+    }
+
+    async fn sql_session(
         &self,
         owner: &McpOwner,
         id: Digest,
@@ -31,6 +43,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::live(p, owner, now_ms).await.map(|_| ());
+        }
         let owner = owner.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -51,6 +66,13 @@ impl SqliteStore {
     pub async fn release_mcp_owner(&self, owner: &McpOwner, now_ms: i64) -> Result<(), StoreError> {
         host_owner(owner)?;
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::live(p, owner, now_ms).await?.release().await;
+        }
+        self.sql_release_owner(owner, now_ms).await
+    }
+
+    async fn sql_release_owner(&self, owner: &McpOwner, now_ms: i64) -> Result<(), StoreError> {
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -94,6 +116,21 @@ impl SqliteStore {
             &self.config.limits,
         )
         .map_err(StoreError::invalid)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::acquire(p, &prototype, now_ms, expires_ms).await;
+        }
+        self.sql_acquire_owner(context, name, prototype, now_ms, expires_ms)
+            .await
+    }
+
+    async fn sql_acquire_owner(
+        &self,
+        context: &HostContext,
+        name: &str,
+        prototype: McpOwner,
+        now_ms: i64,
+        expires_ms: i64,
+    ) -> Result<McpOwner, StoreError> {
         let (context, name, limits) = (
             context.clone(),
             name.to_string(),
@@ -124,6 +161,21 @@ let (generation,now)=next_generation(&tx,prototype.key(),now_ms,expires_ms)?;
     ) -> Result<(), StoreError> {
         host_owner(owner)?;
         check_lease_times(now_ms, expires_ms)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::live(p, owner, now_ms)
+                .await?
+                .renew(expires_ms)
+                .await;
+        }
+        self.sql_renew_owner(owner, now_ms, expires_ms).await
+    }
+
+    async fn sql_renew_owner(
+        &self,
+        owner: &McpOwner,
+        now_ms: i64,
+        expires_ms: i64,
+    ) -> Result<(), StoreError> {
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -155,6 +207,9 @@ let (generation,now)=next_generation(&tx,prototype.key(),now_ms,expires_ms)?;
         now_ms: i64,
     ) -> Result<McpStoredSession, StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::open(p, owner, server, now_ms).await;
+        }
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -194,6 +249,18 @@ let (generation,now)=next_generation(&tx,prototype.key(),now_ms,expires_ms)?;
         now_ms: i64,
     ) -> Result<(), StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return Ledger::live(p, owner, now_ms).await?.close(session).await;
+        }
+        self.sql_close_epoch(owner, session, now_ms).await
+    }
+
+    async fn sql_close_epoch(
+        &self,
+        owner: &McpOwner,
+        session: Digest,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> {

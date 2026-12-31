@@ -10,6 +10,8 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 - Persist graph MCP dispatch and response evidence on portable storage, including
   fenced recovery of a response saved by the host.
+- Store MCP owner leases and session histories in immutable, indexed CBOR with
+  atomic checks against the current owner or run fence.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Keep dependent pure decisions in a bounded private scheduling context until publication.
 - Introduce transactional execution authority for portable manifest publication.

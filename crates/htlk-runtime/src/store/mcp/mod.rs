@@ -12,6 +12,7 @@ use replies::{late_reply, validate_reply, validate_work_reply};
 mod ingress;
 pub use ingress::McpInteractionIngress;
 mod leases;
+mod ledger;
 use super::*;
 use crate::store::db::Connection as Db;
 use crate::{

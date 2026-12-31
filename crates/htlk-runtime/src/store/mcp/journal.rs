@@ -16,6 +16,12 @@ impl SqliteStore {
         if after < 0 {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner)
+                .await?
+                .events(after, page_size)
+                .await;
+        }
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| -> Result<_, StoreError> { page(db, &owner, after, count, &limits) })
@@ -61,7 +67,7 @@ fn bounded_entry(
     decode(row, kind, bytes, limits).map(Some)
 }
 
-fn charged(retained: usize, bytes: &[u8], kind: &str) -> Result<usize, StoreError> {
+pub(super) fn charged(retained: usize, bytes: &[u8], kind: &str) -> Result<usize, StoreError> {
     retained
         .checked_add(bytes.len())
         .and_then(|n| n.checked_add(kind.len() + 128))

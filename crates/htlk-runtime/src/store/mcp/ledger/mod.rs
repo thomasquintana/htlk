@@ -1,0 +1,294 @@
+//! One immutable owner projection per committed operation. The owner head
+//! serializes budget and claim predicates. A run owner additionally compares
+//! the exact live execution head, even for operations with no run writes.
+use super::*;
+use crate::storage::{
+    PortableStore,
+    authority::{Change, Domain, Head, Key, Lease, Ownership, Publication, Request},
+    codec::{
+        Index, IndexKey, Stream, digest, fields, number, optional, positive, reference, require,
+        string, text,
+    },
+};
+use htlk_executable::cbor::Value::{Array, Integer, Null};
+use std::collections::BTreeMap;
+mod epochs;
+mod events;
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+pub(super) struct Ledger<'a> {
+    store: &'a PortableStore,
+    owner: &'a McpOwner,
+    stream: Stream,
+    head: Option<Head>,
+    root: Option<Digest>,
+    generation: i64,
+    now: i64,
+    changes: BTreeMap<Key, Change>,
+    ownership: Ownership,
+    deadline: Option<i64>,
+}
+
+fn key(owner: &McpOwner) -> Key {
+    Key {
+        domain: Domain::Owner,
+        id: owner.key(),
+    }
+}
+
+impl<'a> Ledger<'a> {
+    pub(super) async fn read(p: &'a portable::Handle, owner: &'a McpOwner) -> Result<Self> {
+        let store = &p.storage;
+        let head = store.authority().head(key(owner)).await?;
+        let stream = Stream {
+            namespace: store.authority().namespace().into(),
+            run: RunId::new(format!("owner:{}", owner.key()), store.limits())
+                .map_err(StoreError::invalid)?,
+        };
+        let mut ledger = Self {
+            store,
+            owner,
+            stream,
+            head,
+            root: None,
+            generation: 0,
+            now: 0,
+            changes: BTreeMap::new(),
+            ownership: Ownership::Unowned,
+            deadline: None,
+        };
+        if let Some(h) = head {
+            ledger.restore(h).await?;
+        }
+        Ok(ledger)
+    }
+
+    async fn restore(&mut self, h: Head) -> Result<()> {
+        let value = self.load(h.object).await?;
+        let [kind, ns, owner, revision, _, generation, root] = fields(&value)?;
+        require(kind == &text("htlk.owner/0.1") && ns == &text(&self.stream.namespace))?;
+        require(owner == &reference(Some(self.owner.key())) && revision == &Integer(h.generation))?;
+        self.generation = positive(generation)?;
+        self.root = Some(digest(root)?);
+        Ok(())
+    }
+
+    pub(super) async fn live(
+        p: &'a portable::Handle,
+        owner: &'a McpOwner,
+        observed: i64,
+    ) -> Result<Self> {
+        let mut ledger = Self::read(p, owner).await?;
+        ledger.authorize(p, observed, false).await?;
+        Ok(ledger)
+    }
+
+    async fn authorize(
+        &mut self,
+        p: &portable::Handle,
+        observed: i64,
+        register: bool,
+    ) -> Result<()> {
+        self.now = self.store.authority().now(observed).await?;
+        match self.owner.scope() {
+            McpOwnerScope::Host(_) => {
+                self.ownership = Ownership::Held(self.check_host()?);
+            },
+            McpOwnerScope::Run(run) => {
+                self.verify_run(p, run).await?;
+                if register && self.generation <= self.owner.generation() {
+                    self.generation = self.owner.generation();
+                }
+            },
+        }
+        if self.generation != self.owner.generation() {
+            return Err(StoreError::Fenced);
+        }
+        Ok(())
+    }
+
+    fn host_lease(&self) -> Lease {
+        Lease {
+            owner: self.owner.key(),
+            fence: self.owner.generation(),
+        }
+    }
+
+    fn check_host(&self) -> Result<Lease> {
+        let h = self.head.ok_or(StoreError::Missing)?;
+        let lease = self.host_lease();
+        if h.owner != Some(lease.owner) || h.fence != lease.fence || self.now >= h.eligible_ms {
+            return Err(StoreError::Fenced);
+        }
+        Ok(lease)
+    }
+
+    async fn verify_run(&mut self, p: &portable::Handle, run: &RunId) -> Result<()> {
+        let view = p.view(run).await?;
+        let state = view.state();
+        let header = state.header();
+        let h = view.head();
+        if header.status.is_terminal()
+            || self.owner.generation() != h.fence
+            || self.now >= h.eligible_ms
+        {
+            return Err(StoreError::Fenced);
+        }
+        let scope = state
+            .record(&RecordKey {
+                family: RecordFamily::Scope,
+                id: header.root_scope.to_string(),
+            })
+            .ok_or(StoreError::Missing)?;
+        if map(&scope.payload)?.get("principal") != Some(&text(self.owner.host().principal())) {
+            return Err(StoreError::Fenced);
+        }
+        let lease = Lease {
+            owner: h.owner.ok_or(StoreError::Fenced)?,
+            fence: h.fence,
+        };
+        let key = Key::new(Domain::Run, &text(run.as_str()), self.store.limits())?;
+        self.changes.insert(
+            key,
+            Change {
+                expected: Some(h),
+                object: h.object,
+                ownership: Ownership::Verify(lease),
+            },
+        );
+        Ok(())
+    }
+
+    fn index(&self) -> Result<Index<'_>> {
+        Index::new(
+            &self.stream,
+            self.store.blobs(),
+            self.store.limits(),
+            64,
+            32,
+        )
+    }
+
+    async fn load(&self, object: Digest) -> Result<Value> {
+        let bytes = self.store.blobs().get(object, None).await?;
+        Ok(cbor::decode(&bytes, self.store.limits())?)
+    }
+
+    async fn put(&self, value: &Value) -> Result<Digest> {
+        let bytes = cbor::encode(value, self.store.limits())?;
+        Ok(self.store.blobs().put(bytes).await?)
+    }
+
+    async fn get(&self, domain: &str, id: &str) -> Result<Option<Value>> {
+        let Some(root) = self.root else {
+            return Ok(None);
+        };
+        let Some(object) = self
+            .index()?
+            .get(root, IndexKey::Evidence(domain, id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.load(object).await.map(Some)
+    }
+
+    async fn set(&mut self, domain: &str, id: &str, value: Value) -> Result<()> {
+        let target = self.put(&value).await?;
+        self.root = Some(self.index()?.project(self.root, domain, id, target).await?);
+        Ok(())
+    }
+
+    async fn allocate(&mut self, name: &str) -> Result<i64> {
+        let key = Key::new(Domain::Binding, &text(name), self.store.limits())?;
+        let (expected, previous) = match self.changes.get(&key) {
+            Some(change) => (change.expected, Some(change.object)),
+            None => {
+                let head = self.store.authority().head(key).await?;
+                (head, head.map(|h| h.object))
+            },
+        };
+        let n = match previous {
+            None => 1,
+            Some(d) => self
+                .counter(name, d)
+                .await?
+                .checked_add(1)
+                .ok_or(StoreError::Invalid)?,
+        };
+        let object = self.put(&Array(vec![text(name), Integer(n)])).await?;
+        self.changes.insert(
+            key,
+            Change {
+                expected,
+                object,
+                ownership: Ownership::Unowned,
+            },
+        );
+        Ok(n)
+    }
+
+    async fn counter(&self, name: &str, d: Digest) -> Result<i64> {
+        let value = self.load(d).await?;
+        let [tag, n] = fields(&value)?;
+        require(tag == &text(name))?;
+        positive(n)
+    }
+
+    async fn proposal(mut self) -> Result<Publication> {
+        let revision = self
+            .head
+            .map_or(0, |h| h.generation)
+            .checked_add(1)
+            .ok_or(StoreError::Invalid)?;
+        let object = self
+            .put(&Array(vec![
+                text("htlk.owner/0.1"),
+                text(&self.stream.namespace),
+                reference(Some(self.owner.key())),
+                Integer(revision),
+                reference(self.head.map(|h| h.object)),
+                Integer(self.generation),
+                reference(Some(self.root.ok_or(StoreError::Invalid)?)),
+            ]))
+            .await?;
+        self.changes.insert(
+            key(self.owner),
+            Change {
+                expected: self.head,
+                object,
+                ownership: self.ownership,
+            },
+        );
+        // Distinct callers must not share the authority to dispatch merely
+        // because they submitted identical claims against one predecessor.
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).map_err(|_| StoreError::Closed)?;
+        let request = Request {
+            id: Digest::from_bytes(bytes),
+            digest: object,
+        };
+        Ok(Publication {
+            request,
+            changes: self.changes,
+            observed_ms: self.now,
+            deadline_ms: self.deadline,
+            processing: None,
+        })
+    }
+
+    async fn commit(self) -> Result<()> {
+        let authority = self.store.authority();
+        let proposal = self.proposal().await?;
+        let request = proposal.request;
+        match authority.publish(proposal).await {
+            Err(StoreError::CommitUnknown)
+                if matches!(authority.reconcile(request).await, Ok(Some(_))) =>
+            {
+                Ok(())
+            },
+            result => result.map(|_| ()),
+        }
+    }
+}

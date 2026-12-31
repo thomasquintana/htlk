@@ -75,12 +75,8 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_late_results_survive_reopen_without_advancing_the_run() {
-        let storage = PortableStore::ephemeral(
-            "ns",
-            std::sync::Arc::new(super::super::tests::Fixed),
-            Limits::default(),
-        )
-        .unwrap();
+        let clock = std::sync::Arc::new(super::super::tests::Fixed);
+        let storage = PortableStore::ephemeral("ns", clock, Limits::default()).unwrap();
         let view = super::super::tests::start(&storage).await;
         let stream = &view.manifest().stream;
         let run = &stream.run;

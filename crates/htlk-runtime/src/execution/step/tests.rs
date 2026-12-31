@@ -74,6 +74,43 @@ impl RuntimePolicy for Policy {
 struct Clock(i64);
 
 #[tokio::test]
+async fn portable_run_epochs_require_the_exact_live_principal_and_fence() {
+    use crate::{
+        mcp::client::{McpOwner, McpOwnerScope},
+        store::StoreError,
+    };
+    let (runtime, context, lease, _) = PARTITION.scope(partition, waiting_run()).await;
+    let store = &runtime.store;
+    let before = store.inspection_position().await.unwrap();
+    let owner = |context, generation| {
+        McpOwner::new(
+            context,
+            McpOwnerScope::Run(lease.run_id().clone()),
+            generation,
+            &runtime.config.limits,
+        )
+        .unwrap()
+    };
+    let server = htlk_executable::digest::hash_bytes(b"server");
+    let foreign = HostContext::new("other".into(), &runtime.config.limits).unwrap();
+    for invalid in [
+        owner(foreign, lease.fence()),
+        owner(context.clone(), lease.fence() + 1),
+    ] {
+        assert_eq!(
+            store.open_mcp_epoch(&invalid, server, 1000).await,
+            Err(StoreError::Fenced)
+        );
+    }
+    let run = owner(context, lease.fence());
+    let session = store.open_mcp_epoch(&run, server, 1000).await.unwrap();
+    store.validate_mcp_owner(&run, 1000).await.unwrap();
+    store.close_mcp_epoch(&run, session.id, 1000).await.unwrap();
+    assert_eq!(store.inspection_position().await.unwrap(), before);
+    assert_eq!(store.mcp_journal(&run, 0, 1).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn portable_discovery_distinguishes_timed_work_from_explicit_host_wakeup() {
     use crate::store::{Acquisition, StoreError};
     let (runtime, actor, lease, wait) = PARTITION.scope(partition, waiting_run()).await;
