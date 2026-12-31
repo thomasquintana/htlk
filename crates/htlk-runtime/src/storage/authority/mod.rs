@@ -89,7 +89,9 @@ pub struct Head {
 }
 
 /// Ownership requirement applied inside the acceptance transaction.
+/// Callers should reject unknown requirements rather than assume an unowned head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ownership {
     /// Only for a fact without an active lease or a first publication.
     Unowned,

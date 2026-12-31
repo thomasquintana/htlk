@@ -212,3 +212,69 @@ async fn acceptance_uses_current_time_not_preparation_time_and_rejects_missing_p
     }
     assert_eq!(store.open(run(), 2).await.unwrap().manifest.through, 2);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_binding_requires_matching_durable_peers_and_reopens_parked_runs() {
+    use crate::storage::{FileBlobs, MemoryBlobs};
+    let root = std::env::temp_dir().join(format!("htlk-bind-{}", std::process::id()));
+    let directory = root.join("objects");
+    std::fs::create_dir_all(&directory).unwrap();
+    let authority = ExecutionAuthority::create_local(root.join("authority"), "ns", Arc::new(Fixed))
+        .await
+        .unwrap();
+    let files = Arc::new(FileBlobs::open(&directory).await.unwrap());
+    let blobs = |ns| Blobs::new(ns, files.clone(), 65536).unwrap();
+    let memory = Blobs::new("ns", Arc::new(MemoryBlobs::default()), 65536).unwrap();
+    let ephemeral = ExecutionAuthority::ephemeral("ns", Arc::new(Fixed)).unwrap();
+    for (control, data) in [
+        (authority.clone(), memory),
+        (authority.clone(), blobs("other")),
+        (ephemeral, blobs("ns")),
+    ] {
+        assert!(matches!(
+            PortableStore::new(control, data, Limits::default()),
+            Err(StoreError::Invalid)
+        ));
+    }
+    let store = PortableStore::new(authority, blobs("ns"), Limits::default()).unwrap();
+    let mut view = start(&store).await;
+    for (n, event, until) in [
+        (3, JournalEvent::OwnershipRenewed, 110),
+        (4, JournalEvent::OwnershipParked, 80),
+    ] {
+        let mut change = entry(
+            n,
+            event,
+            Array(vec![text("owner"), Integer(1), Integer(until)]),
+        );
+        change.timestamp_ms = 20;
+        view = view
+            .append(batch(change), Default::default())
+            .await
+            .unwrap()
+            .0;
+    }
+    drop(view);
+    drop(store);
+    let control = ExecutionAuthority::open_local(root.join("authority"), "ns", Arc::new(Fixed))
+        .await
+        .unwrap();
+    let store = PortableStore::new(control, blobs("ns"), Limits::default()).unwrap();
+    let view = store.open(run(), 4).await.unwrap();
+    assert_eq!(view.state().eligible_at_ms(), 80);
+    let head = view.head;
+    for invalid in [
+        Head {
+            owner: Some(hash_bytes(b"owner")),
+            ..head
+        },
+        Head { fence: 0, ..head },
+        Head { eligible_ms: 0, ..head },
+    ] {
+        assert!(validation::verify_owner(invalid, view.state()).is_err());
+    }
+    drop(view);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
