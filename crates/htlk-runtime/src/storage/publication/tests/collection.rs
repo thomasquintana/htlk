@@ -196,12 +196,85 @@ async fn two_postgres_clients_arbitrate_delayed_deletion() {
     let backend = std::env::var("HTLK_TEST_MINIO_PORT").map_or(backend, |port| {
         crate::storage::tests::s3(port.parse().unwrap())
     });
-    race(a, b, backend).await;
-    connect()
-        .await
+    race(a.clone(), b, backend.clone()).await;
+    let inspector = connect().await;
+    inspector.batch_execute(&set).await.unwrap();
+    inspect_control_rows(a, backend, &inspector).await;
+    inspector
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();
+}
+
+#[cfg(feature = "postgres")]
+async fn inspect_control_rows(
+    authority: ExecutionAuthority,
+    provider: Arc<dyn BlobProvider>,
+    db: &tokio_postgres::Client,
+) {
+    let limits = Limits::default();
+    let blobs = Blobs::new(authority.namespace(), provider, limits.max_document_bytes).unwrap();
+    let store = PortableStore::bind(authority, blobs, limits).unwrap();
+    let graph = b"PRIVATE executable".repeat(2048);
+    let fp = hash_bytes(&graph);
+    store
+        .register(fp, Some(graph.clone()), b"PRIVATE source".to_vec())
+        .await
+        .unwrap();
+    let mut entry = decision(3, Null, true);
+    entry.causation = "PRIVATE decision".repeat(1024);
+    let view = store.open(run(), 2).await.unwrap();
+    view.append(batch(entry.clone()), Default::default())
+        .await
+        .unwrap();
+    store
+        .late_response(
+            &run(),
+            "PRIVATE attempt",
+            b"PRIVATE reply".repeat(1024),
+            b"PRIVATE protection".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.graph_bytes(fp).await.unwrap(), graph);
+    assert_eq!(store.journal(&run(), 2, 3, 1).await.unwrap(), [entry]);
+    // Escape format keeps printable ASCII visible in BYTEA, including CBOR
+    // fields. Read every column through a separate database connection.
+    db.batch_execute("SET bytea_output TO 'escape'")
+        .await
+        .unwrap();
+    let tables = db
+        .query(
+            "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() ORDER BY tablename",
+            &[],
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = tables.iter().map(|r| r.get(0)).collect();
+    assert_eq!(
+        names,
+        [
+            "htlk_authority",
+            "htlk_authority_commits",
+            "htlk_authority_heads",
+            "htlk_authority_history",
+            "htlk_authority_offsets"
+        ]
+    );
+    for table in names {
+        let rows = db
+            .query(&format!("SELECT row_to_json(r)::text FROM {table} r"), &[])
+            .await
+            .unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let data: &str = row.get(0);
+            assert!(
+                !data.contains("PRIVATE"),
+                "{table} contains execution bytes"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "postgres")]
