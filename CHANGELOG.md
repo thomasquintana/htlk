@@ -22,6 +22,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   after both decisions are durable.
 - Reuse accepted inline inputs in the first local calculation batch, subject
   to the draft memory limit and fresh authorization at each selected read.
+- Report a metered run as blocked only once the run is parked or its
+  coordinator requires a fresh grant to wake a retained wait.
 
 - Group materialization directory syncs per shard while retaining exact
   collision verification before retiring any local redo data.
