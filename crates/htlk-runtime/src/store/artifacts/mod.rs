@@ -45,7 +45,7 @@ impl SqliteStore {
     ) -> Result<ArtifactMetadata, StoreError> {
         let limits = self.config.limits.clone();
         if let Some(p) = self.partition()? {
-            let object = p.storage.artifact_reference(id).await?;
+            let object = p.storage.artifact_metadata_object(id).await?;
             let bytes = p.storage.blobs().get(object, None).await?;
             return decode_metadata(&bytes, id, &limits);
         }
@@ -101,6 +101,7 @@ impl SqliteStore {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let limits = self.config.limits.clone();
         if let Some(p) = self.partition()? {
+            p.storage.artifact_reference(id).await?;
             let meta = self.artifact_metadata(id).await?;
             if meta.storage_reference() != reference {
                 return Err(StoreError::Corrupt);

@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Publish portable artifact tombstones only after producer and consumer audit
+  windows close. Retain metadata and reject content reads through historical pins.
+
 - Enforce owner journal page byte budgets independently of immutable object
   decoding limits.
 

@@ -97,6 +97,9 @@ pub struct Head {
 pub enum Ownership {
     /// Only for a fact without an active lease or a first publication.
     Unowned,
+    /// Replace an unowned retention reference only if no run advanced
+    /// since the consumer inventory was pinned.
+    Expire(i64),
     /// Append only terminal evidence to an already final, pinned run.
     TerminalEvidence,
     /// Claim eligible work and increment the fence.
@@ -313,11 +316,14 @@ impl ExecutionAuthority {
     /// # Errors
     /// Rejects changed semantics under an existing request identity.
     pub async fn reconcile(&self, request: Request) -> Result<Option<Receipt>> {
+        decision::reconcile(self.receipt(request.id).await?, request)
+    }
+
+    pub(crate) async fn receipt(&self, id: Digest) -> Result<Option<Receipt>> {
         let backend = self.backend.clone();
-        let receipt = tokio::task::spawn_blocking(move || backend.receipt(request.id))
+        tokio::task::spawn_blocking(move || backend.receipt(id))
             .await
-            .map_err(|_| StoreError::Closed)??;
-        decision::reconcile(receipt, request)
+            .map_err(|_| StoreError::Closed)?
     }
 
     /// Submit exactly once. On transport ambiguity only the original durable

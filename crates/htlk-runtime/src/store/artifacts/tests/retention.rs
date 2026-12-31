@@ -1,5 +1,6 @@
 use super::*;
 mod audit;
+mod portable;
 mod replay;
 use crate::retention::RetentionDisposition;
 

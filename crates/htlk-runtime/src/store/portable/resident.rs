@@ -83,7 +83,7 @@ impl Handle {
         Ok(head.manifest().through)
     }
 
-    pub(super) async fn publish(
+    pub(in crate::store) async fn publish(
         &self,
         view: Arc<RunView>,
         entries: Vec<JournalEntry>,

@@ -50,9 +50,7 @@ fn validate_heads(
 ) -> Result<BTreeMap<super::Key, Head>> {
     let mut heads = BTreeMap::new();
     for (key, change) in &proposal.changes {
-        if view.heads.get(key) != change.expected.as_ref() {
-            return Err(StoreError::Conflict);
-        }
+        check_expected(view, key, change)?;
         if let Ownership::Verify(lease) = change.ownership {
             let current = change.expected.ok_or(StoreError::Missing)?;
             if key.domain != Domain::Run || change.object != current.object {
@@ -67,6 +65,18 @@ fn validate_heads(
     (!heads.is_empty())
         .then_some(heads)
         .ok_or(StoreError::Invalid)
+}
+
+fn check_expected(view: &View, key: &super::Key, change: &Change) -> Result<()> {
+    if view.heads.get(key) != change.expected.as_ref() {
+        return Err(StoreError::Conflict);
+    }
+    if let Ownership::Expire(position) = change.ownership
+        && (key.domain != Domain::Reference || position != view.clock.position)
+    {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
 }
 
 fn validate_wake(change: &Change, observed: i64) -> Result<()> {
@@ -114,7 +124,7 @@ fn next(change: &Change, now: i64) -> Result<Head> {
     head.generation = increment(head.generation)?;
     head.object = change.object;
     match change.ownership {
-        Ownership::Unowned if head.owner.is_none() => {},
+        Ownership::Unowned | Ownership::Expire(_) if head.owner.is_none() => {},
         Ownership::TerminalEvidence if change.expected.is_some() => {},
         Ownership::Acquire { owner, until_ms } if now >= head.eligible_ms => {
             acquire(&mut head, owner, until_ms, now)?

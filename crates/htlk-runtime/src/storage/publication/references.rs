@@ -320,7 +320,7 @@ impl PortableStore {
         Ok(run)
     }
 
-    async fn origin_run(&self, domain: &str, id: &str) -> Result<super::RunId> {
+    pub(super) async fn origin_run(&self, domain: &str, id: &str) -> Result<super::RunId> {
         let key = self.origin_key(domain, id)?;
         let head = self.authority.head(key).await?.ok_or(StoreError::Missing)?;
         let bytes = self.blobs.get(head.object, None).await?;

@@ -76,7 +76,7 @@ impl Segment {
         Ok(result)
     }
 
-    pub(super) fn parse(stream: &Stream, data: &[u8], limits: &Limits) -> Result<Self> {
+    pub(crate) fn parse(stream: &Stream, data: &[u8], limits: &Limits) -> Result<Self> {
         let value = cbor::decode(data, limits)?;
         let [first, last, previous, batches] = stream.fields("htlk.journal", &value)?;
         let previous = optional(previous, digest)?;

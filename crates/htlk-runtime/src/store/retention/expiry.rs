@@ -11,8 +11,20 @@ impl SqliteStore {
     ) -> Result<RetentionDisposition, StoreError> {
         timestamp(observed)?;
         self.check_text(actor)?;
-        let metadata = metadata.clone();
-        let actor = actor.to_string();
+        if let Some(p) = self.partition()? {
+            return p.expire(metadata, actor, observed, audit).await;
+        }
+        self.sql_expire(metadata.clone(), actor.into(), observed, audit)
+            .await
+    }
+
+    async fn sql_expire(
+        &self,
+        metadata: ArtifactMetadata,
+        actor: String,
+        observed: i64,
+        audit: i64,
+    ) -> Result<RetentionDisposition, StoreError> {
         let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
@@ -30,6 +42,83 @@ impl SqliteStore {
             })
             .await
             .map_err(StoreError::from_worker)
+    }
+}
+
+impl portable::Handle {
+    async fn expire(
+        &self,
+        metadata: &ArtifactMetadata,
+        actor: &str,
+        observed: i64,
+        audit: i64,
+    ) -> Result<RetentionDisposition, StoreError> {
+        for _ in 0..8 {
+            match self.try_expire(metadata, actor, observed, audit).await {
+                Err(StoreError::Conflict | StoreError::Expired) => continue,
+                result => return result,
+            }
+        }
+        Err(StoreError::Conflict)
+    }
+
+    async fn try_expire(
+        &self,
+        metadata: &ArtifactMetadata,
+        actor: &str,
+        observed: i64,
+        audit: i64,
+    ) -> Result<RetentionDisposition, StoreError> {
+        let id = metadata.artifact_id();
+        let run = self.storage.producer(id).await?;
+        let view = self.view(&run).await?;
+        let key = RecordKey {
+            family: RecordFamily::Tombstone,
+            id: id.to_string(),
+        };
+        if let Some(saved) = view.state().record(&key) {
+            let at_ms = tombstone(saved.payload.clone(), id)?;
+            return Ok(RetentionDisposition::Expired { at_ms });
+        }
+        let now = self.storage.authority().now(observed).await?;
+        let Some(position) = self
+            .storage
+            .expiry_position(view.manifest(), id, now, audit)
+            .await?
+        else {
+            return Ok(RetentionDisposition::Protected);
+        };
+        let entry = self.expiry_entry(view.state().header(), metadata, actor, now)?;
+        self.publish(
+            view,
+            vec![entry],
+            Default::default(),
+            crate::storage::Barrier::Expire(position),
+        )
+        .await?;
+        Ok(RetentionDisposition::Expired { at_ms: now })
+    }
+
+    fn expiry_entry(
+        &self,
+        header: &RunHeader,
+        metadata: &ArtifactMetadata,
+        actor: &str,
+        now: i64,
+    ) -> Result<JournalEntry, StoreError> {
+        let limits = self.storage.limits();
+        let mut transition = expiry(metadata, actor.into(), now, limits)?;
+        Ok(JournalEntry {
+            run_id: header.run_id.clone(),
+            sequence: header.sequence.checked_add(1).ok_or(StoreError::Invalid)?,
+            event: JournalEvent::ArtifactExpired,
+            record_version: "0.1",
+            actor: actor.into(),
+            timestamp_ms: now,
+            causation: "expire_artifact".into(),
+            command_id: Some(metadata.artifact_id().to_string()),
+            payload: transitions::transition_body(&mut transition, limits)?,
+        })
     }
 }
 
@@ -93,6 +182,28 @@ fn tombstone_write(
     Ok(write)
 }
 
+fn expiry(
+    metadata: &ArtifactMetadata,
+    actor: String,
+    now: i64,
+    limits: &Limits,
+) -> Result<Transition, StoreError> {
+    let id = metadata.artifact_id();
+    let write = tombstone_write(metadata, now, limits)?;
+    Ok(Transition {
+        context: TransitionContext {
+            command_id: id.to_string(),
+            actor,
+            causation: "expire_artifact".into(),
+            timestamp_ms: now,
+        },
+        writes: vec![write],
+        next_status: None,
+        root: None,
+        expected_fingerprint: None,
+    })
+}
+
 fn publish(
     tx: &rusqlite::Transaction<'_>,
     header: &RunHeader,
@@ -103,20 +214,8 @@ fn publish(
 ) -> Result<(), StoreError> {
     let run = &header.run_id;
     let id = metadata.artifact_id();
-    let write = tombstone_write(metadata, now, limits)?;
-    let payload = cbor::encode(&write.payload, limits)?;
-    let mut transition = Transition {
-        context: TransitionContext {
-            command_id: id.to_string(),
-            actor: actor.clone(),
-            causation: "expire_artifact".into(),
-            timestamp_ms: now,
-        },
-        writes: vec![write],
-        next_status: None,
-        root: None,
-        expected_fingerprint: None,
-    };
+    let mut transition = expiry(metadata, actor.clone(), now, limits)?;
+    let payload = cbor::encode(&transition.writes[0].payload, limits)?;
     let event = cbor::encode(
         &transitions::transition_body(&mut transition, limits)?,
         limits,

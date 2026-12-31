@@ -70,7 +70,11 @@ impl PortableStore {
         self.decode_record(id, value)
     }
 
-    fn decode_record(&self, id: Digest, value: Value) -> Result<StoredRecord> {
+    pub(in crate::storage::publication) fn decode_record(
+        &self,
+        id: Digest,
+        value: Value,
+    ) -> Result<StoredRecord> {
         let [kind, name, revision, Value::Bool(final_record), payload] = fields(&value)? else {
             return Err(StoreError::Corrupt);
         };

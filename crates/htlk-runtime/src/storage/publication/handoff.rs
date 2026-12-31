@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(crate) enum Barrier {
     Automatic,
+    Expire(i64),
     Checkpoint,
     Suspend,
     Resume(Digest),

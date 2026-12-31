@@ -24,6 +24,7 @@ pub(crate) use handoff::Barrier;
 mod late;
 mod references;
 mod registration;
+mod retention;
 mod start;
 #[cfg(test)]
 pub(super) mod tests;
@@ -322,6 +323,7 @@ impl PortableStore {
         barrier: Barrier,
     ) -> Result<(RunView, Receipt)> {
         let mut prepared = self.prepare(stream, base, batch, window).await?;
+        prepared.check_expiry(barrier)?;
         let object = prepared.seal(self, None, barrier.force()).await?;
         if matches!(barrier, Barrier::Suspend) {
             prepared.suspend(self, object)?;
@@ -427,6 +429,19 @@ impl Prepared {
         for entry in &segment.batches[0].entries {
             root = self.index_entry(store, &index, root, entry).await?;
         }
+        let root = self.index_origin(store, segment, &index, root).await?;
+        let root = self.index_terminal(&index, root).await?;
+        self.manifest.index = self.index_inspection(store, &index, root, segment).await?;
+        Ok(())
+    }
+
+    async fn index_origin(
+        &self,
+        store: &PortableStore,
+        segment: &Segment,
+        index: &Index<'_>,
+        mut root: Digest,
+    ) -> Result<Digest> {
         if self.needs_origin(segment)? {
             let fp = self.manifest.fingerprint;
             let origin = store.registered(fp).await?.envelope;
@@ -434,8 +449,22 @@ impl Prepared {
                 .insert(Some(root), IndexKey::Origin(fp), origin)
                 .await?;
         }
-        self.manifest.index = self.index_inspection(store, &index, root, segment).await?;
-        Ok(())
+        Ok(root)
+    }
+
+    async fn index_terminal(&self, index: &Index<'_>, mut root: Digest) -> Result<Digest> {
+        if self.manifest.status.is_terminal()
+            && !matches!(self.ownership, Ownership::TerminalEvidence)
+        {
+            root = index
+                .insert(
+                    Some(root),
+                    IndexKey::Evidence("audit", "terminal"),
+                    self.manifest.segment,
+                )
+                .await?;
+        }
+        Ok(root)
     }
 
     fn needs_origin(&self, segment: &Segment) -> Result<bool> {

@@ -16,16 +16,23 @@ async fn setup() -> (SqliteStore, PreparedArtifact, RunLease) {
 }
 
 async fn setup_many<const N: usize>() -> (SqliteStore, [PreparedArtifact; N], RunLease) {
-    let (admitted, bytes) = registration::tests::executable();
-    let l = Limits::default();
     let store = SqliteStore::in_memory(StoreConfig::default())
         .await
         .unwrap();
+    setup_in(store, "input-run").await
+}
+
+async fn setup_in<const N: usize>(
+    store: Store,
+    name: &str,
+) -> (Store, [PreparedArtifact; N], RunLease) {
+    let (admitted, bytes) = registration::tests::executable();
+    let l = Limits::default();
     store
         .store_graph(&admitted, &bytes, &Value::Null)
         .await
         .unwrap();
-    let run = RunId::new("input-run".into(), &l).unwrap();
+    let run = RunId::new(name.into(), &l).unwrap();
     store
         .create_run(RunSeed {
             root_scope: ScopeInstanceId::root(&run, &l).unwrap(),
