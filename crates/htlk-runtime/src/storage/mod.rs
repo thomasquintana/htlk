@@ -8,7 +8,7 @@ pub mod authority;
 pub mod cache;
 pub mod codec;
 mod publication;
-pub use publication::{PortableStore, PublicationWindow, RunView};
+pub use publication::{CheckpointPolicy, PortableStore, PublicationWindow, RunView};
 
 #[cfg(unix)]
 mod filesystem;

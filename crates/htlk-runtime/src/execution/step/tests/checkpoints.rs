@@ -1,8 +1,11 @@
 use super::*;
 use crate::{
     mcp::client::{McpOwner, McpOwnerScope},
-    storage::{PortableStore, codec::Checkpoint},
-    store::StoreError,
+    storage::{
+        CheckpointPolicy, PortableStore, RunView,
+        codec::{Batch, Checkpoint, Index, IndexKey},
+    },
+    store::{JournalEntry, JournalEvent, StoreError},
 };
 
 tokio::task_local! {
@@ -24,6 +27,113 @@ fn equivalent(saved: &ReplayState, actual: &ReplayState) {
     assert_eq!(actual.start_receipt(), saved.start_receipt());
     assert!(actual.commands().eq(saved.commands()));
     assert!(actual.records().eq(saved.records()));
+}
+
+async fn check_boundary(storage: &PortableStore, view: &RunView) {
+    let m = view.manifest();
+    let index = Index::new(&m.stream, storage.blobs(), storage.limits(), 64, 32).unwrap();
+    let root = index
+        .get(m.index, IndexKey::Checkpoint(m.through))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.checkpoint, Some(root));
+    let mut full = m.clone();
+    full.checkpoint = None;
+    let codec = Checkpoint::new(&m.stream, storage.blobs(), storage.limits(), 4096, 65536).unwrap();
+    equivalent(view.state(), &codec.replay(&full, 128).await.unwrap());
+    equivalent(
+        view.state(),
+        storage.open(m.stream.run.clone(), 1).await.unwrap().state(),
+    );
+}
+
+fn renewal(view: &RunView, lease: &RunLease) -> Batch {
+    let actor = lease.owner().to_owned();
+    let payload = Value::Array(vec![
+        Value::Text(actor.clone()),
+        Value::Integer(lease.fence()),
+        Value::Integer(12000),
+    ]);
+    Batch {
+        id: "test-barrier".into(),
+        entries: vec![JournalEntry {
+            run_id: lease.run_id().clone(),
+            sequence: view.manifest().through + 1,
+            event: JournalEvent::OwnershipRenewed,
+            record_version: "0.1",
+            actor,
+            timestamp_ms: 1000,
+            causation: "ownership".into(),
+            command_id: None,
+            payload,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn forced_checkpoint_shares_one_position_and_cannot_change_on_duplicate_publication() {
+    let storage = partition().with_checkpoint_policy(CheckpointPolicy {
+        interval: None,
+        on_park: false,
+        on_terminal: false,
+    });
+    let (rt, _, lease, _) = waiting(&storage).await;
+    let run = lease.run_id();
+    let view = storage.open(run.clone(), 128).await.unwrap();
+    assert!(view.manifest().checkpoint.is_none());
+    let batch = renewal(&view, &lease);
+    let before = storage.authority().watermark().await.unwrap();
+    let commit = || {
+        view.clone()
+            .append_checkpoint(batch.clone(), Default::default())
+    };
+    let (accepted, receipt) = commit().await.unwrap();
+    assert_eq!(receipt.position, before.1 + 1);
+    assert_eq!(receipt.serial, before.0 + 1);
+    assert_eq!(commit().await.unwrap().1, receipt);
+    assert!(matches!(
+        view.append(batch, Default::default()).await,
+        Err(StoreError::IdempotencyConflict)
+    ));
+    check_boundary(&storage, &accepted).await;
+    rt.store.renew(&lease, 1000, 13000).await.unwrap();
+    assert!(storage.open(run.clone(), 1).await.is_err());
+    let newer = storage.open(run.clone(), 2).await.unwrap();
+    assert_eq!(newer.state().header().expires_at_ms, Some(13000));
+    assert_eq!(newer.manifest().checkpoint, accepted.manifest().checkpoint);
+}
+
+#[tokio::test]
+async fn automatic_barriers_bound_replay_on_interval_park_and_completion() {
+    let storage = partition().with_checkpoint_policy(CheckpointPolicy {
+        interval: std::num::NonZeroU16::new(3),
+        ..Default::default()
+    });
+    let (rt, actor, lease, wait) = waiting(&storage).await;
+    let run = lease.run_id().clone();
+    let db = &rt.store;
+    let mut view = storage.open(run.clone(), 3).await.unwrap();
+    for _ in 0..(3 - view.manifest().generation % 3) % 3 {
+        db.renew(&lease, 1000, 12000).await.unwrap();
+        view = storage.open(run.clone(), 3).await.unwrap();
+    }
+    check_boundary(&storage, &view).await;
+    db.park_run(&lease, 1000, view.manifest().through, 1500, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let parked = storage.open(run.clone(), 1).await.unwrap();
+    check_boundary(&storage, &parked).await;
+    assert_eq!(parked.state().eligible_at_ms(), 1500);
+    assert!(parked.state().header().owner.is_none());
+    let fresh = db.acquire(&run, "new".into(), 1000, 20000).await.unwrap();
+    recovery::validate(&rt, &fresh).await.unwrap();
+    accept_reply(&rt, &actor, &fresh, wait).await;
+    assert_completed_reply(rt, actor, fresh, wait).await;
+    let done = storage.open(run, 1).await.unwrap();
+    check_boundary(&storage, &done).await;
+    assert!(done.manifest().status.is_terminal());
 }
 
 #[tokio::test]

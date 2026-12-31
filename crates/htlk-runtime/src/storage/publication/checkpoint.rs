@@ -9,6 +9,73 @@ use crate::{
 };
 use htlk_executable::cbor;
 use std::collections::BTreeSet;
+use std::num::NonZeroU16;
+
+/// Automatic checkpoints for initialized runs. The default checkpoints every
+/// 256 committed batches, on parking and at the transition to terminal status.
+/// All triggers are evaluated only at publication boundaries.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckpointPolicy {
+    /// Period in manifest generations. `None` disables periodic checkpoints.
+    pub interval: Option<NonZeroU16>,
+    /// Checkpoint the released state before yielding ownership.
+    pub on_park: bool,
+    /// Checkpoint the first terminal publication.
+    pub on_terminal: bool,
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            interval: NonZeroU16::new(256),
+            on_park: true,
+            on_terminal: true,
+        }
+    }
+}
+
+impl CheckpointPolicy {
+    fn due(self, run: &Prepared) -> bool {
+        if run.state.start_receipt().is_none() {
+            return false;
+        }
+        let periodic = self
+            .interval
+            .is_some_and(|n| run.manifest.generation % i64::from(n.get()) == 0);
+        let parking = self.on_park && matches!(run.ownership, Ownership::Park(..));
+        let terminal = self.on_terminal
+            && run.manifest.status.is_terminal()
+            && !matches!(run.ownership, Ownership::TerminalEvidence);
+        periodic || parking || terminal
+    }
+}
+
+impl Prepared {
+    pub(super) async fn seal(
+        &mut self,
+        store: &PortableStore,
+        owner: Option<&Publication>,
+        force: bool,
+    ) -> Result<Digest> {
+        let m = &self.manifest;
+        if force || store.checkpoints.due(self) {
+            let root = store.snapshot(m, &self.state, owner).await?;
+            let index = Index::new(&m.stream, &store.blobs, &store.limits, 64, 32)?;
+            self.manifest.index = index
+                .insert(Some(m.index), IndexKey::Checkpoint(m.through), root)
+                .await?;
+            self.manifest.checkpoint = Some(root);
+        }
+        let object = store
+            .blobs
+            .put(self.manifest.encode(&store.limits)?)
+            .await?;
+        // A retry with a different policy or newer evidence must not receive
+        // the original receipt for a different, uncommitted manifest.
+        self.proposal.request.digest = object;
+        Ok(object)
+    }
+}
 
 impl RunView {
     /// Export the current committed boundary to the partition's immutable store.
@@ -69,6 +136,13 @@ impl Inventory {
 }
 
 impl PortableStore {
+    /// Select automatic checkpoint barriers for new views of this partition.
+    #[must_use]
+    pub fn with_checkpoint_policy(mut self, policy: CheckpointPolicy) -> Self {
+        self.checkpoints = policy;
+        self
+    }
+
     pub(super) async fn snapshot(
         &self,
         manifest: &Manifest,
@@ -118,23 +192,29 @@ impl PortableStore {
             return Ok(None);
         }
         key.family = RecordFamily::Artifact;
-        let meta = match state.record(&key) {
-            Some(r) => ArtifactMetadata::from_value(&r.payload, &self.limits),
+        let external;
+        let value = match state.record(&key) {
+            Some(r) => &r.payload,
             None => {
-                let object = match self
-                    .artifact_reference(id.parse().map_err(|_| StoreError::Corrupt)?)
-                    .await
-                {
+                external = match self.external_artifact(id).await {
                     Err(StoreError::Expired) => return Ok(None),
                     result => result?,
                 };
-                let bytes = self.blobs.get(object, None).await?;
-                ArtifactMetadata::from_value(&cbor::decode(&bytes, &self.limits)?, &self.limits)
+                &external
             },
-        }
-        .map_err(|_| StoreError::Corrupt)?;
+        };
+        let meta =
+            ArtifactMetadata::from_value(value, &self.limits).map_err(|_| StoreError::Corrupt)?;
         require(meta.artifact_id().to_string() == id)?;
         Ok(Some(meta.storage_reference()))
+    }
+
+    async fn external_artifact(&self, id: &str) -> Result<Value> {
+        let object = self
+            .artifact_reference(id.parse().map_err(|_| StoreError::Corrupt)?)
+            .await?;
+        let bytes = self.blobs.get(object, None).await?;
+        Ok(cbor::decode(&bytes, &self.limits)?)
     }
 
     async fn pin_evidence(

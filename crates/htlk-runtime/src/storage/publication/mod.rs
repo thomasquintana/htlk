@@ -17,6 +17,7 @@ use htlk_executable::{
 use std::{collections::BTreeMap, time::Instant};
 
 mod checkpoint;
+pub use checkpoint::CheckpointPolicy;
 mod late;
 mod references;
 mod registration;
@@ -42,6 +43,7 @@ pub struct PortableStore {
     authority: ExecutionAuthority,
     blobs: Blobs,
     limits: Limits,
+    checkpoints: CheckpointPolicy,
 }
 
 /// A verified committed context, bound to its originating authority. Consumed
@@ -72,7 +74,7 @@ impl RunView {
             processing: owner.processing,
         };
         let stream = self.manifest.stream.clone();
-        let (mut run, object) = self
+        let mut run = self
             .store
             .prepare(
                 stream,
@@ -86,6 +88,7 @@ impl RunView {
         require(
             matches!((check.ownership,run.ownership),(Ownership::Verify(a),Ownership::Held(b)) if a==b),
         )?;
+        let object = run.seal(&self.store, Some(&owner), false).await?;
         run.combine(owner, object)
     }
 
@@ -109,6 +112,27 @@ impl RunView {
     /// # Errors
     /// Invalid revisions, fences, deadlines, references or uncertain durability.
     pub async fn append(self, batch: Batch, window: PublicationWindow) -> Result<(Self, Receipt)> {
+        self.commit(batch, window, false).await
+    }
+
+    /// Require a checkpoint at the end of this batch, in the very same publication.
+    ///
+    /// # Errors
+    /// As for [`Self::append`], including failure to prepare a complete snapshot.
+    pub async fn append_checkpoint(
+        self,
+        batch: Batch,
+        window: PublicationWindow,
+    ) -> Result<(Self, Receipt)> {
+        self.commit(batch, window, true).await
+    }
+
+    async fn commit(
+        self,
+        batch: Batch,
+        window: PublicationWindow,
+        force: bool,
+    ) -> Result<(Self, Receipt)> {
         let stream = self.manifest.stream.clone();
         self.store
             .publish(
@@ -116,6 +140,7 @@ impl RunView {
                 Some((self.head, self.manifest, self.state)),
                 batch,
                 window,
+                force,
             )
             .await
     }
@@ -146,7 +171,12 @@ impl PortableStore {
         if *blobs.namespace != *authority.namespace() {
             return Err(StoreError::Invalid);
         }
-        Ok(Self { authority, blobs, limits })
+        Ok(Self {
+            authority,
+            blobs,
+            limits,
+            checkpoints: CheckpointPolicy::default(),
+        })
     }
 
     /// Isolated nonpersistent storage for conformance testing.
@@ -189,7 +219,8 @@ impl PortableStore {
         batch: Batch,
         window: PublicationWindow,
     ) -> Result<(RunView, Receipt)> {
-        self.publish(self.stream(run), None, batch, window).await
+        self.publish(self.stream(run), None, batch, window, false)
+            .await
     }
 
     /// Read an authoritative head and recover its exact state, without claiming
@@ -277,8 +308,10 @@ impl PortableStore {
         base: Option<(Head, Manifest, ReplayState)>,
         batch: Batch,
         window: PublicationWindow,
+        force: bool,
     ) -> Result<(RunView, Receipt)> {
-        let (prepared, object) = self.prepare(stream, base, batch, window).await?;
+        let mut prepared = self.prepare(stream, base, batch, window).await?;
+        let object = prepared.seal(self, None, force).await?;
         prepared.accept(self, object).await
     }
 
@@ -288,7 +321,7 @@ impl PortableStore {
         base: Option<(Head, Manifest, ReplayState)>,
         batch: Batch,
         window: PublicationWindow,
-    ) -> Result<(Prepared, Digest)> {
+    ) -> Result<Prepared> {
         let previous = base.as_ref().map(|(_, m, _)| m.segment);
         let segment = Segment {
             stream,
@@ -302,11 +335,7 @@ impl PortableStore {
         }
         self.blobs.put(data).await?;
         prepared.index(self, &segment).await?;
-        let object = self
-            .blobs
-            .put(prepared.manifest.encode(&self.limits)?)
-            .await?;
-        Ok((prepared, object))
+        Ok(prepared)
     }
 }
 

@@ -32,6 +32,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   final results with independent retention and attribution checks.
 - Export immutable checkpoints from committed run views, including pinned
   executable origins, provenance, artifact references and MCP evidence.
+- Publish periodic, parked, terminal or explicitly requested checkpoints in
+  the same fenced operation as the batch they cover.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.
