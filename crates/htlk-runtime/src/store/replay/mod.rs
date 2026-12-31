@@ -145,6 +145,23 @@ impl ReplayState {
         self.records.values().map(|(record, _)| record)
     }
 
+    pub(super) fn family_after(
+        &self,
+        family: RecordFamily,
+        after: Option<&str>,
+    ) -> impl Iterator<Item = &StoredRecord> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        // Record identities are nonempty. Seek once even for a deep page.
+        let lower = RecordKey {
+            family,
+            id: after.unwrap_or_default().into(),
+        };
+        self.records
+            .range((Excluded(lower), Unbounded))
+            .take_while(move |(key, _)| key.family == family)
+            .map(|(_, (record, _))| record)
+    }
+
     /// Committed command identities in exact key order.
     pub fn commands(&self) -> impl Iterator<Item = (&str, Digest, i64)> {
         self.commands

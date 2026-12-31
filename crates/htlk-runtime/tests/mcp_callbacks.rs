@@ -331,7 +331,7 @@ fn sampling_and_addressed_elicitation_finish_inside_one_tool_without_reader_leas
 }
 
 struct SlowModel {
-    started: tokio::sync::mpsc::Sender<Digest>,
+    started: tokio::sync::mpsc::Sender<(Digest, std::sync::mpsc::Sender<()>)>,
 }
 
 impl McpClientHandler for SlowModel {
@@ -341,9 +341,14 @@ impl McpClientHandler for SlowModel {
         _: &'a JsonDocument,
     ) -> McpServiceFuture<'a> {
         Box::pin(async move {
-            self.started.send(context.interaction_id).await.unwrap();
-            // Deliberately blocks its executor: the transport reader must still run.
-            std::thread::sleep(Duration::from_millis(750));
+            let (release, blocked) = std::sync::mpsc::channel();
+            self.started
+                .send((context.interaction_id, release))
+                .await
+                .unwrap();
+            // Keep the service blocked until both the probe and the deadline
+            // response have crossed the transport, even on instrumented builds.
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
             McpServiceOutcome::completed(doc(
                 r#"{"role":"assistant","model":"late","content":{"type":"text","text":"late result"}}"#,
             ))
@@ -359,7 +364,7 @@ fn blocking_callback_cannot_block_io_and_deadline_keeps_late_work_as_evidence() 
         let persistence = McpClientPersistence::new(store.clone(), Arc::new(SystemClock));
         let owner = persistence.acquire_owner(&HostContext::new("alice".into(), &limits).unwrap(), "slow", 120_000).await.unwrap();
         let (started, mut ready) = tokio::sync::mpsc::channel(1);
-        let config = McpClientConfig::new(McpClientLimits { timeout_ms: 300, ..Default::default() },
+        let config = McpClientConfig::new(McpClientLimits { timeout_ms: 1000, ..Default::default() },
             BTreeMap::from([(McpClientService::Sampling, Arc::new(SlowModel { started }) as Arc<dyn McpClientHandler>)]), None).unwrap()
             .with_persistence(persistence).with_authorizer(Arc::new(Policy));
         let host = McpInteractionHost::new(config.clone()).unwrap();
@@ -380,17 +385,18 @@ fn blocking_callback_cannot_block_io_and_deadline_keeps_late_work_as_evidence() 
         let session = client.open(owner.clone(), ServerIdentity::new("peer".into(), McpTransport::Stdio, "peer".into(), "1".into(), &limits).unwrap(),
             McpEndpoint::Stdio { program: "node".into(), arguments: vec!["--input-type=module".into(), "-e".into(), script.into()], environment: BTreeMap::new() }, limits.clone(), Arc::new(McpCancellation::new())).await.unwrap();
         let call = session.invoke(htlk_runtime::mcp::McpRequest { method: "tools/call".into(), params: doc(r#"{"name":"slow"}"#).value().clone(),
-            response_limits: limits, max_response_bytes: 4096, timeout_ms: 2000, cancellation_grace_ms: 100, cancellation: Arc::new(McpCancellation::new()), idempotency_key: None });
+            response_limits: limits, max_response_bytes: 4096, timeout_ms: 5000, cancellation_grace_ms: 100, cancellation: Arc::new(McpCancellation::new()), idempotency_key: None });
         let probe = async {
-            let id = ready.recv().await.unwrap();
-            let ping = tokio::time::timeout(Duration::from_millis(150), session.request("ping", doc("{}"), Arc::new(McpCancellation::new()))).await.unwrap();
+            let started = tokio::time::timeout(Duration::from_secs(5), ready.recv()).await.unwrap().unwrap();
+            let ping = session.request("ping", doc("{}"), Arc::new(McpCancellation::new())).await;
             assert_eq!(ping.delivery, McpDelivery::ResponseReceived);
-            id
+            started
         };
-        let (reply, id) = tokio::join!(call, probe);
+        let (reply, (id, release)) = tokio::join!(call, probe);
         assert_eq!(reply.delivery, McpDelivery::ResponseReceived);
         assert_eq!(store.mcp_owner_usage(&owner).await.unwrap(), McpOwnerUsage { calls_spent: 1, outstanding: 1 });
-        let late = tokio::time::timeout(Duration::from_secs(2), async {
+        release.send(()).unwrap();
+        let late = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let evidence = store.mcp_late_replies(&owner, id, None, 4).await.unwrap();
                 if !evidence.is_empty() { break evidence; }

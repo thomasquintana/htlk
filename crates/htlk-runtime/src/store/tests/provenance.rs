@@ -7,6 +7,36 @@ fn id(value: &Value) -> Digest {
 }
 
 #[actix::test]
+async fn detached_sources_merge_without_changing_executable_bytes_or_repeating_a_page() {
+    let store = portable::partition(&[]).await;
+    let (graph, bytes) = executable();
+    let fp = graph.fingerprint();
+    let attach = async |source: &Value| store.attach_provenance(fp, id(source), source).await;
+    assert_eq!(attach(&Value::Null).await, Err(StoreError::Missing));
+    store
+        .store_graph(&graph, &bytes, &Value::Null)
+        .await
+        .unwrap();
+    let a = Value::Integer(1);
+    let b = Value::Integer(2);
+    let (x, y) = tokio::join!(attach(&a), attach(&b));
+    x.unwrap();
+    y.unwrap();
+    attach(&a).await.unwrap();
+    let mut expected = [id(&Value::Null), id(&a), id(&b)];
+    expected.sort();
+    let mut after = None;
+    for digest in expected {
+        let page = store.provenance(fp, after, 1).await.unwrap();
+        assert_eq!(page[0].0, digest);
+        assert_eq!(id(&page[0].1), digest);
+        after = Some(digest);
+    }
+    assert!(store.provenance(fp, after, 1).await.unwrap().is_empty());
+    assert_eq!(store.graph_bytes(fp).await.unwrap(), bytes);
+}
+
+#[actix::test]
 async fn detached_provenance_requires_a_registered_graph_and_exact_immutable_bytes() {
     let store = SqliteStore::in_memory(Default::default()).await.unwrap();
     let (graph, bytes) = executable();

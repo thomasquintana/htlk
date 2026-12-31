@@ -79,13 +79,10 @@ impl PreparedTransition {
         }
         self.check_header(header)?;
         for write in &self.transition.writes {
-            let prior = state.record(&write.key);
-            if prior.is_some_and(|r| r.final_record) {
-                return Err(StoreError::Terminal);
-            }
-            if prior.map(|r| r.revision) != write.expected_revision {
-                return Err(StoreError::Conflict);
-            }
+            let prior = state
+                .record(&write.key)
+                .map(|r| (r.revision, r.final_record));
+            compare_revision(prior, write)?;
         }
         Ok(None)
     }

@@ -41,6 +41,16 @@ async fn postgres_clients_observe_one_owner_and_one_winning_publication() {
     conformance(&a, &clock).await;
     let current = b.head(run()).await.unwrap();
     assert_eq!(current, a.head(run()).await.unwrap());
+    assert_eq!(
+        b.page(Domain::Run, None).await.unwrap(),
+        vec![(run(), current.unwrap())]
+    );
+    assert!(
+        a.page(Domain::Run, Some(run().id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let held = Ownership::Held(Lease { owner: id(44), fence: 2 });
     let (left, right) = tokio::join!(
         a.publish(publication(4, current, held)),
@@ -239,19 +249,32 @@ async fn rejected_proposals_never_consume_serials_or_leave_receipts() {
     let receipt = authority.publish(initial).await.unwrap();
     assert_eq!((receipt.serial, receipt.position), (1, 1));
     reject_invalid_coordinates(&authority).await;
+    check_lease_rejections(&authority).await;
+}
+
+async fn check_lease_rejections(authority: &ExecutionAuthority) {
     let current = authority.head(run()).await.unwrap();
     let acquired = Ownership::Acquire {
         owner: id(8),
         until_ms: 8,
     };
+    reject_early_release(authority, current).await;
     authority
         .publish(publication(2, current, acquired))
         .await
         .unwrap();
     let current = authority.head(run()).await.unwrap();
     let lease = Lease { owner: id(8), fence: 1 };
+    let mut early = publication(3, current, Ownership::Park(lease, 0));
+    early.observed_ms = 1;
+    assert_eq!(authority.publish(early).await, Err(StoreError::Fenced));
     for denied in [
         acquired,
+        Ownership::Wake {
+            owner: id(8),
+            until_ms: 9,
+        },
+        Ownership::Held(Lease { fence: 2, ..lease }),
         Ownership::Renew(lease, 7),
         Ownership::Unowned,
         Ownership::Held(Lease { owner: id(9), ..lease }),
@@ -262,6 +285,19 @@ async fn rejected_proposals_never_consume_serials_or_leave_receipts() {
         );
     }
     assert_eq!(authority.watermark().await.unwrap(), (2, 2));
+}
+
+async fn reject_early_release(authority: &ExecutionAuthority, current: Option<Head>) {
+    let owner = id(8);
+    for denied in [
+        Ownership::Acquire { owner, until_ms: 1 },
+        Ownership::Wake { owner, until_ms: 8 },
+    ] {
+        assert_eq!(
+            authority.publish(publication(2, current, denied)).await,
+            Err(StoreError::Fenced)
+        );
+    }
 }
 
 async fn reject_invalid_coordinates(authority: &ExecutionAuthority) {
