@@ -1,7 +1,7 @@
 //! Cross a real process boundary with only the private partition directory.
 use super::*;
 use crate::storage::{
-    BlobError, BlobKey, BlobProvider, BlobSink, Blobs, Creation, Durability, FileBlobs, Transfer,
+    BlobError, BlobKey, BlobProvider, BlobSink, Blobs, Creation, Durability, Transfer,
     authority::ExecutionAuthority,
 };
 use std::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 struct Interrupt {
-    files: FileBlobs,
+    files: Arc<dyn BlobProvider>,
     fail: AtomicBool,
 }
 
@@ -20,13 +20,25 @@ impl BlobProvider for Interrupt {
     }
 
     fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        self.files.create(key, bytes)
+    }
+
+    fn shares_log(&self, authority: &ExecutionAuthority) -> bool {
+        self.files.shares_log(authority)
+    }
+
+    fn flush(&self) -> Transfer<'_, ()> {
+        self.files.flush()
+    }
+
+    fn prepare<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
         let checkpoint = b"htlk.checkpoint";
         if bytes.get(2..2 + checkpoint.len()) == Some(checkpoint)
             && self.fail.swap(false, Ordering::SeqCst)
         {
             return Box::pin(async { Err(BlobError::Unavailable) });
         }
-        self.files.create(key, bytes)
+        self.files.prepare(key, bytes)
     }
 
     fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
@@ -52,17 +64,16 @@ impl Drop for Directory {
 
 async fn open(root: &Path, create: bool) -> PortableStore {
     let clock = Arc::new(Clock(1000));
-    let control = root.join("control");
     let objects = root.join("objects");
-    let authority = if create {
+    let (authority, files) = if create {
         std::fs::create_dir(&objects).unwrap();
-        ExecutionAuthority::create_local(control, "restart", clock).await
+        ExecutionAuthority::create_logged(root, "restart", clock).await
     } else {
-        ExecutionAuthority::open_local(control, "restart", clock).await
+        ExecutionAuthority::open_logged(root, "restart", clock).await
     }
     .unwrap();
     let provider = Interrupt {
-        files: FileBlobs::open(objects).await.unwrap(),
+        files,
         fail: AtomicBool::new(create),
     };
     let limits = Limits::default();

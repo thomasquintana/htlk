@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Prepare proposed run values at the portable publication barrier. Explicit
+  standalone artifact staging still completes its own durable write.
+
 - Commit prepared immutable dependencies and local authority changes with
   one full media flush when both handles share the same transaction log.
 

@@ -292,6 +292,16 @@ impl Blobs {
     }
 
     async fn put_transient(&self, bytes: Vec<u8>) -> Result<Digest, BlobError> {
+        self.write(bytes, self.stage.is_some()).await
+    }
+
+    // Only proposed runtime values can share a later publication barrier.
+    // They are retained by live references, never by a permanent inventory.
+    pub(crate) async fn propose(&self, bytes: Vec<u8>) -> Result<Digest, BlobError> {
+        self.write(bytes, true).await
+    }
+
+    async fn write(&self, bytes: Vec<u8>, prepared: bool) -> Result<Digest, BlobError> {
         if bytes.len() > self.limit {
             return Err(BlobError::Limit);
         }
@@ -301,7 +311,7 @@ impl Blobs {
         }
         let size = bytes.len();
         let key = self.key(digest);
-        let outcome = if self.stage.is_some() {
+        let outcome = if prepared {
             self.provider.prepare(&key, bytes).await?
         } else {
             self.provider.create(&key, bytes).await?

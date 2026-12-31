@@ -90,7 +90,7 @@ impl PreparedBatch {
         self.check_predecessors(view.state())?;
         let entries = self.entries(header, now, &store.config.limits)?;
         for blob in &self.blobs {
-            store.stage_artifact(blob).await?;
+            store.propose_artifact(blob).await?;
         }
         let window = crate::storage::PublicationWindow {
             deadline_ms: Some(self.deadline),
