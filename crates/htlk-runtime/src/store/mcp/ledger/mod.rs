@@ -12,6 +12,7 @@ use crate::storage::{
 };
 use htlk_executable::cbor::Value::{Array, Integer, Null};
 use std::collections::BTreeMap;
+mod claims;
 mod epochs;
 mod events;
 mod interaction;
@@ -59,6 +60,27 @@ fn key(owner: &McpOwner) -> Key {
 }
 
 impl<'a> Ledger<'a> {
+    pub(super) async fn edit<T, F: Future<Output = Result<(Self, T)>>>(
+        p: &'a portable::Handle,
+        owner: &'a McpOwner,
+        now: i64,
+        prepare: impl Fn(Self) -> F,
+    ) -> Result<T> {
+        transact(|| async { prepare(Self::live(p, owner, now).await?).await }).await
+    }
+
+    pub(super) async fn evidence(
+        p: &'a portable::Handle,
+        owner: &'a McpOwner,
+        now: i64,
+    ) -> Result<Self> {
+        let mut ledger = Self::read(p, owner).await?;
+        ledger.head.ok_or(StoreError::Missing)?;
+        ledger.ownership = Ownership::TerminalEvidence;
+        ledger.now = ledger.store.authority().now(now).await?;
+        Ok(ledger)
+    }
+
     pub(super) async fn read(p: &'a portable::Handle, owner: &'a McpOwner) -> Result<Self> {
         let store = &p.storage;
         let head = store.authority().head(key(owner)).await?;

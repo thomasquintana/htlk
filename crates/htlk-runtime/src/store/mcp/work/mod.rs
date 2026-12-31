@@ -1,6 +1,6 @@
 //! Mutating work commands recheck ownership and load the exact interaction under one lock.
 use super::*;
-mod claims;
+pub(super) mod claims;
 mod delivery;
 mod settlement;
 
@@ -54,6 +54,12 @@ impl SqliteStore {
         maximum_concurrency: u64,
     ) -> Result<McpWorkClaim, StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| {
+                tx.begin(id, maximum_calls, maximum_concurrency)
+            })
+            .await;
+        }
         self.with_work(owner, id, now_ms, move |work| {
             work.begin(maximum_calls, maximum_concurrency)
         })

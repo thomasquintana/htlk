@@ -244,6 +244,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../store/mcp/ledger/epochs.rs"),
     include_bytes!("../store/mcp/ledger/interaction.rs"),
     include_bytes!("../store/mcp/ledger/receive.rs"),
+    include_bytes!("../store/mcp/ledger/claims.rs"),
     include_bytes!("../store/mcp/ingress.rs"),
     include_bytes!("../store/mcp/decode.rs"),
     include_bytes!("../store/mcp/journal.rs"),

@@ -14,6 +14,7 @@ User-visible changes and compatibility boundaries are recorded here, following
   atomic checks against the current owner or run fence.
 - Preserve original MCP callback bytes and protection across portable store
   restarts, with independent lookups for identifiers and control state.
+- Fence host and native callback dispatch behind a single durable work claim.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Keep dependent pure decisions in a bounded private scheduling context until publication.
 - Introduce transactional execution authority for portable manifest publication.

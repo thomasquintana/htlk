@@ -40,6 +40,77 @@ fn ingress(session: Digest, id: &str) -> McpInteractionIngress {
     }
 }
 
+async fn admit(db: &Store, owner: &McpOwner, session: Digest) -> Digest {
+    db.receive_mcp_interaction(owner, ingress(session, "1"))
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn racing_handlers_and_native_claims_cannot_dispatch_twice_even_after_takeover() {
+    use htlk_executable::JsonDocument;
+    let (storage, db, owner, session) = start().await;
+    let peer = open(&storage);
+    let id = admit(&db, &owner, session).await;
+    let begin = async |db: &Store| db.begin_mcp_work(&owner, id, 10, 1, 1).await.unwrap();
+    let (a, b) = tokio::join!(begin(&db), begin(&peer));
+    assert!(matches!(
+        (a, b),
+        (McpWorkClaim::Started(_), McpWorkClaim::Existing(_))
+            | (McpWorkClaim::Existing(_), McpWorkClaim::Started(_))
+    ));
+    let labels = SecurityLabels::new(vec!["model".into()], storage.limits()).unwrap();
+    let descriptor = JsonDocument::new(br#"{"model":"test"}"#, storage.limits()).unwrap();
+    let claim = async || {
+        db.claim_mcp_host_operation(&owner, id, labels.clone(), descriptor.clone(), 10)
+            .await
+    };
+    let token = claim().await.unwrap();
+    assert_eq!(claim().await, Err(StoreError::Conflict));
+    let native = async || peer.claim_mcp_native_operation(&owner, id, token, 10).await;
+    native().await.unwrap();
+    assert_eq!(native().await, Err(StoreError::Conflict));
+    let child = db
+        .receive_mcp_child_interaction(&owner, None, Some(id), ingress(session, "2"))
+        .await
+        .unwrap();
+    assert_eq!(child.depth, 2);
+    assert_eq!(child.parent_interaction, Some(id));
+    assert_eq!(
+        db.begin_mcp_work(&owner, child.id, 10, 2, 1)
+            .await
+            .unwrap_err(),
+        StoreError::Budget
+    );
+    db.release_mcp_owner(&owner, 10).await.unwrap();
+    let next = peer
+        .acquire_mcp_owner(owner.host(), "client", 10, 100)
+        .await
+        .unwrap();
+    let payload = Value::Text("completed".into());
+    db.retain_mcp_native_outcome(&owner, id, payload.clone(), labels, 10)
+        .await
+        .unwrap();
+    let (r, claim) = open(&storage)
+        .mcp_host_work_evidence(&next, id)
+        .await
+        .unwrap();
+    assert!(r.outstanding);
+    assert_eq!(r.labels, child.labels);
+    let claim = claim.unwrap();
+    assert_eq!(claim.claim_id, token);
+    assert_eq!(&claim.descriptor, descriptor.value());
+    assert_eq!(claim.native_outcome, Some(payload));
+    assert_eq!(
+        peer.mcp_owner_usage(&next).await.unwrap(),
+        McpOwnerUsage {
+            calls_spent: 1,
+            outstanding: 1
+        }
+    );
+}
+
 #[tokio::test]
 async fn typed_requests_are_unique_and_control_reads_never_open_wire_values() {
     let (storage, db, owner, session) = start().await;

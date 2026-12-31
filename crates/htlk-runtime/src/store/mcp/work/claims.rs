@@ -21,6 +21,12 @@ impl SqliteStore {
         if descriptor.as_bytes().len() > self.config.limits.max_document_bytes / 8 {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| {
+                tx.claim_host(id, &labels, &descriptor)
+            })
+            .await;
+        }
         self.with_work(owner, id, now_ms, move |work| {
             work.claim_host(labels, descriptor)
         })
@@ -35,6 +41,9 @@ impl SqliteStore {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         timestamp(now_ms)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::edit(p, owner, now_ms, |tx| tx.claim_native(id, claim)).await;
+        }
         self.with_work(owner, id, now_ms, move |work| work.claim_native(claim))
             .await
     }
@@ -52,6 +61,26 @@ impl SqliteStore {
         if cbor::encode(&payload, &limits)?.len() > limits.max_document_bytes / 8 {
             return Err(StoreError::Invalid);
         }
+        if let Some(p) = self.partition()? {
+            return ledger::transact(|| async {
+                let tx = ledger::Ledger::evidence(p, &owner, now_ms).await?;
+                tx.retain_native(id, &payload, &labels).await
+            })
+            .await;
+        }
+        self.sql_retain_native(owner, id, payload, labels, now_ms)
+            .await
+    }
+
+    async fn sql_retain_native(
+        &self,
+        owner: McpOwner,
+        id: Digest,
+        payload: Value,
+        labels: SecurityLabels,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -66,6 +95,26 @@ impl SqliteStore {
     }
 
     pub(crate) async fn mcp_host_work_evidence(
+        &self,
+        owner: &McpOwner,
+        id: Digest,
+    ) -> Result<
+        (
+            McpStoredInteraction,
+            Option<crate::mcp::client::McpHostWorkEvidence>,
+        ),
+        StoreError,
+    > {
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner)
+                .await?
+                .host_evidence(id)
+                .await;
+        }
+        self.sql_host_evidence(owner, id).await
+    }
+
+    async fn sql_host_evidence(
         &self,
         owner: &McpOwner,
         id: Digest,
@@ -91,7 +140,10 @@ impl SqliteStore {
     }
 }
 
-fn receipt(record: &McpStoredInteraction, limits: &Limits) -> Result<Digest, StoreError> {
+pub(in crate::store::mcp) fn receipt(
+    record: &McpStoredInteraction,
+    limits: &Limits,
+) -> Result<Digest, StoreError> {
     let fields = Value::Array(vec![
         Value::Text("htlk.mcp-host-work/1".into()),
         Value::Text(record.id.to_string()),
@@ -102,7 +154,7 @@ fn receipt(record: &McpStoredInteraction, limits: &Limits) -> Result<Digest, Sto
         .digest())
 }
 
-fn decode_claim(
+pub(in crate::store::mcp) fn decode_claim(
     bytes: &[u8],
     record: &McpStoredInteraction,
     limits: &Limits,
