@@ -2,6 +2,7 @@ use super::*;
 mod callbacks;
 mod checkpoints;
 mod delivery;
+mod ledger;
 mod ownership;
 mod partitions;
 mod portable;

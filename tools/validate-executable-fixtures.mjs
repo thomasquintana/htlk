@@ -161,6 +161,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'execution/processing.rs',
     'store/mcp/mod.rs', 'store/mcp/work/mod.rs', 'store/mcp/work/claims.rs', 'store/mcp/work/delivery.rs', 'store/mcp/work/settlement.rs', 'store/mcp/leases.rs', 'store/mcp/history.rs',
     'store/mcp/ledger/mod.rs', 'store/mcp/ledger/events.rs', 'store/mcp/ledger/epochs.rs',
+    'store/mcp/ledger/interaction.rs', 'store/mcp/ledger/receive.rs',
     'store/mcp/ingress.rs', 'store/mcp/decode.rs', 'store/mcp/journal.rs', 'store/mcp/replies/mod.rs', 'store/mcp/replies/late.rs', 'store/mcp/run/mod.rs', 'store/mcp/run/admission.rs', 'store/mcp/run/accounting.rs', 'store/mcp/run/recovery.rs', 'store/mcp/schema.sql',
     'store/mcp/tasks/mod.rs', 'store/mcp/tasks/admission.rs', 'store/mcp/tasks/control.rs', 'store/mcp/tasks/cancellation.rs', 'store/mcp/tasks/lifecycle.rs', 'store/mcp/tasks/records.rs', 'store/mcp/tasks/schema.sql', 'store/mcp/remote/mod.rs', 'store/mcp/remote/intent.rs', 'store/mcp/remote/outcomes.rs', 'store/mcp/remote/errors.rs', 'store/mcp/remote/records.rs', 'store/mcp/remote/schema.sql',
     'store/mcp/subscriptions/mod.rs', 'store/mcp/subscriptions/records.rs', 'store/mcp/subscriptions/intent.rs', 'store/mcp/subscriptions/settlement.rs', 'store/mcp/subscriptions/schema.sql',

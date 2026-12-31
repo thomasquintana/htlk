@@ -25,7 +25,7 @@ pub(super) fn interaction(
     Ok(Some(record))
 }
 
-fn validate(record: &McpStoredInteraction, limits: &Limits) -> Result<(), StoreError> {
+pub(super) fn validate(record: &McpStoredInteraction, limits: &Limits) -> Result<(), StoreError> {
     check_identity(record, limits)?;
     check_state(record)?;
     check_accounting(record)?;
@@ -252,6 +252,11 @@ fn assemble(
 
 fn check_identity(record: &McpStoredInteraction, limits: &Limits) -> Result<(), StoreError> {
     let request_doc = JsonDocument::new(&record.request, limits).map_err(StoreError::corrupt)?;
+    if request_doc.digest() != record.request_digest
+        || hash_bytes(&record.request) != record.raw_digest
+    {
+        return Err(StoreError::Corrupt);
+    }
     let request_id = McpRequestId::from_value(field(map(request_doc.value())?, "id")?)
         .map_err(StoreError::corrupt)?;
     if identity(
@@ -307,6 +312,10 @@ fn check_delivery(record: &McpStoredInteraction) -> Result<(), StoreError> {
 
 fn check_reply(record: &McpStoredInteraction, limits: &Limits) -> Result<(), StoreError> {
     if let Some(reply) = &record.reply {
+        validate_reply(&record.request, reply, limits).map_err(StoreError::corrupt)?;
+        if Some(hash_bytes(reply)) != record.reply_digest {
+            return Err(StoreError::Corrupt);
+        }
         let delivery = if record.state == McpWorkState::Cancelled {
             McpWorkDelivery::Uncertain
         } else {

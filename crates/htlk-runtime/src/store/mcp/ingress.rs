@@ -17,13 +17,13 @@ pub struct McpInteractionIngress {
     pub maximum_records: usize,
 }
 
-struct Callback {
-    ingress: McpInteractionIngress,
-    origin: Option<McpOperationOrigin>,
-    parent: Option<Digest>,
-    method: String,
-    id: Digest,
-    request_digest: Digest,
+pub(super) struct Callback {
+    pub(super) ingress: McpInteractionIngress,
+    pub(super) origin: Option<McpOperationOrigin>,
+    pub(super) parent: Option<Digest>,
+    pub(super) method: String,
+    pub(super) id: Digest,
+    pub(super) request_digest: Digest,
 }
 
 impl SqliteStore {
@@ -70,6 +70,23 @@ impl SqliteStore {
     ) -> Result<McpStoredInteraction, StoreError> {
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         let callback = Callback::parse(ingress, origin, parent, &limits)?;
+        if let Some(p) = self.partition()? {
+            return ledger::transact(|| async {
+                let mut tx = ledger::Ledger::live(p, &owner, callback.ingress.now_ms).await?;
+                let record = tx.receive(&callback).await?;
+                Ok((tx, record))
+            })
+            .await;
+        }
+        self.sql_receive(owner, callback, limits).await
+    }
+
+    async fn sql_receive(
+        &self,
+        owner: McpOwner,
+        callback: Callback,
+        limits: Limits,
+    ) -> Result<McpStoredInteraction, StoreError> {
         self.connection
             .call(move |db| -> Result<_, StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -158,15 +175,22 @@ impl Callback {
         let now = authority(tx, owner, self.ingress.now_ms)?;
         session_authority(tx, owner, self.ingress.session, true)?;
         if let Some(old) = interaction(tx, owner, self.id, limits)? {
-            if old.request_digest != self.request_digest
-                || old.origin != self.origin
-                || old.parent_interaction != self.parent
-            {
-                return Err(StoreError::IdempotencyConflict);
-            }
-            return Ok(old);
+            return self.duplicate(old);
         }
         self.insert(Admission { tx, owner, now, limits })
+    }
+
+    pub(super) fn duplicate(
+        &self,
+        old: McpStoredInteraction,
+    ) -> Result<McpStoredInteraction, StoreError> {
+        if old.request_digest != self.request_digest
+            || old.origin != self.origin
+            || old.parent_interaction != self.parent
+        {
+            return Err(StoreError::IdempotencyConflict);
+        }
+        Ok(old)
     }
 
     fn insert(self, admission: Admission<'_>) -> Result<McpStoredInteraction, StoreError> {
@@ -236,7 +260,7 @@ fn ancestor(
     Ok(previous)
 }
 
-fn check_parent(
+pub(super) fn check_parent(
     previous: &McpStoredInteraction,
     session: Digest,
     origin: Option<&McpOperationOrigin>,
@@ -253,7 +277,7 @@ fn check_parent(
     Ok(())
 }
 
-fn inherit_parent(
+pub(super) fn inherit_parent(
     previous: &McpStoredInteraction,
     labels: &mut SecurityLabels,
     limits: &Limits,

@@ -14,8 +14,28 @@ use htlk_executable::cbor::Value::{Array, Integer, Null};
 use std::collections::BTreeMap;
 mod epochs;
 mod events;
+mod interaction;
+mod receive;
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+/// Only retry a rejected compare-and-publish. Preparation may read immutable
+/// evidence and stage objects, but must never call a provider operation.
+pub(super) async fn transact<'a, T, F: Future<Output = Result<(Ledger<'a>, T)>>>(
+    mut prepare: impl FnMut() -> F,
+) -> Result<T> {
+    for _ in 0..16 {
+        let (ledger, result) = prepare().await?;
+        if ledger.root == ledger.original {
+            return Ok(result);
+        }
+        match ledger.commit().await {
+            Err(StoreError::Conflict) => continue,
+            verdict => return verdict.map(|()| result),
+        }
+    }
+    Err(StoreError::Conflict)
+}
 
 pub(super) struct Ledger<'a> {
     store: &'a PortableStore,
@@ -23,6 +43,7 @@ pub(super) struct Ledger<'a> {
     stream: Stream,
     head: Option<Head>,
     root: Option<Digest>,
+    original: Option<Digest>,
     generation: i64,
     now: i64,
     changes: BTreeMap<Key, Change>,
@@ -52,6 +73,7 @@ impl<'a> Ledger<'a> {
             stream,
             head,
             root: None,
+            original: None,
             generation: 0,
             now: 0,
             changes: BTreeMap::new(),
@@ -71,6 +93,7 @@ impl<'a> Ledger<'a> {
         require(owner == &reference(Some(self.owner.key())) && revision == &Integer(h.generation))?;
         self.generation = positive(generation)?;
         self.root = Some(digest(root)?);
+        self.original = self.root;
         Ok(())
     }
 

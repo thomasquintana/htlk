@@ -227,6 +227,21 @@ impl SqliteStore {
         page_size: usize,
     ) -> Result<Vec<Digest>, StoreError> {
         let count = self.page_size(page_size)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner)
+                .await?
+                .ids("interaction", after, page_size)
+                .await;
+        }
+        self.sql_interaction_ids(owner, after, count).await
+    }
+
+    async fn sql_interaction_ids(
+        &self,
+        owner: &McpOwner,
+        after: Option<Digest>,
+        count: i64,
+    ) -> Result<Vec<Digest>, StoreError> {
         let key = owner.key().to_string();
         self.connection.call(move |db| -> Result<_, StoreError> {
             let mut statement = db.prepare("SELECT interaction_id FROM mcp_interactions WHERE owner_key=?1 AND interaction_id>?2 ORDER BY interaction_id LIMIT ?3")?;
@@ -263,6 +278,9 @@ impl SqliteStore {
         owner: &McpOwner,
         id: Digest,
     ) -> Result<Option<McpWorkState>, StoreError> {
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner).await?.state(id).await;
+        }
         let owner = owner.clone();
         self.connection.call(move |db| -> Result<_, StoreError> {
             let value: Option<String> = db.query_row("SELECT state FROM mcp_interactions WHERE owner_key=?1 AND interaction_id=?2", params![owner.key().to_string(), id.to_string()], |row| row.get(0)).optional()?;
@@ -281,6 +299,9 @@ impl SqliteStore {
         owner: &McpOwner,
         id: Digest,
     ) -> Result<McpStoredInteraction, StoreError> {
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner).await?.record(id).await;
+        }
         let (owner, limits) = (owner.clone(), self.config.limits.clone());
         self.connection
             .call(move |db| interaction(db, &owner, id, &limits)?.ok_or(StoreError::Missing))
@@ -294,6 +315,9 @@ impl SqliteStore {
     /// Returns missing owner, corrupt counters, or storage failure.
     pub async fn mcp_owner_usage(&self, owner: &McpOwner) -> Result<McpOwnerUsage, StoreError> {
         host_owner(owner)?;
+        if let Some(p) = self.partition()? {
+            return ledger::Ledger::read(p, owner).await?.usage().await;
+        }
         let owner = owner.clone();
         self.connection
             .call(move |db| -> Result<_, StoreError> { checked_usage(db, &owner) })
