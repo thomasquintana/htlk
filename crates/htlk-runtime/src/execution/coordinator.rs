@@ -210,6 +210,7 @@ impl Handler<Pulse> for Coordinator {
         ctx.spawn(
             self.workers
                 .send(Work {
+                    _lifetime: self._lifetime.clone(),
                     stop: self.stop.clone(),
                     runtime: self.runtime.clone(),
                     lease,

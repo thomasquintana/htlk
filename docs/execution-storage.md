@@ -18,14 +18,18 @@ Use `Store::open_full_sync` for the equivalent multi-run SQLite settings.
    Register the executable on the returned store and use the regular runtime
    admission API with the same arguments. Admission checks authorization,
    binds the request digest and commits the run in that file alone.
-2. Call `index` with the resulting store and run ID. `catalog.sqlite` contains
+2. Use one `execution::ExecutionPool` across the file-specific runtimes. It
+   shares `workers` calculation threads and limits active engines to `max_runs`,
+   with one coordinator per engine. Use `shutdown_and_confirm` before closing
+   each store; this waits for its work without stopping unrelated engines.
+3. Call `index` with the resulting store and run ID. `catalog.sqlite` contains
    only run IDs and file addresses. Indexing failure does not undo admission.
    Reconcile uncertain admission with the original arguments, never a new key.
    Even after receipt expiry, a file cannot admit a second run.
-3. Page through `runs` for discovery. `reopen` checks the actual run before
+4. Page through `runs` for discovery. `reopen` checks the actual run before
    returning the store. Normal acquisition and recovery still apply. Each
    file has its own inspection positions and outbox offsets.
-4. On restart, stop admission and `rebuild` the catalog before discovery.
+5. On restart, stop admission and `rebuild` the catalog before discovery.
    A crash between admission and indexing is recoverable by this scan.
    Close idle stores to release the directory's bounded execution slots.
 
