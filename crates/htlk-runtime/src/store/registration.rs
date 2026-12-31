@@ -21,6 +21,9 @@ impl SqliteStore {
         if htlk_executable::digest::hash_bytes(&payload) != id {
             return Err(StoreError::Corrupt);
         }
+        if let Some(p) = self.partition()? {
+            return p.storage.register(fingerprint, None, payload).await;
+        }
         self.connection
             .call(move |db| -> Result<(), StoreError> {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -42,6 +45,9 @@ impl SqliteStore {
     ) -> Result<Vec<(Digest, Value)>, StoreError> {
         if page_size == 0 || page_size > self.config.max_page_size {
             return Err(StoreError::Invalid);
+        }
+        if let Some(p) = self.partition()? {
+            return p.storage.provenance(fingerprint, after, page_size).await;
         }
         let limits = self.config.limits.clone();
         let after = after.map(|id| id.to_string());
@@ -74,6 +80,12 @@ impl SqliteStore {
             return Err(StoreError::Corrupt);
         }
         let provenance = cbor::encode(provenance, &self.config.limits)?;
+        if let Some(p) = self.partition()? {
+            return p
+                .storage
+                .register(fingerprint, Some(bytes.to_vec()), provenance)
+                .await;
+        }
         let provenance_digest = htlk_executable::digest::hash_bytes(&provenance);
         let bytes = bytes.to_vec();
         self.connection
@@ -89,6 +101,9 @@ impl SqliteStore {
     }
 
     pub(crate) async fn graph_bytes(&self, fingerprint: Digest) -> Result<Vec<u8>, StoreError> {
+        if let Some(p) = self.partition()? {
+            return p.storage.graph_bytes(fingerprint).await;
+        }
         let limits = self.config.limits.clone();
         self.connection
             .call(move |db| -> Result<Vec<u8>, StoreError> {
@@ -208,6 +223,52 @@ fn decode_row(row: &rusqlite::Row<'_>, limits: &Limits) -> Result<(Digest, Value
 #[cfg(all(test, feature = "sqlite"))]
 pub(super) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn portable_registration_survives_a_fresh_handle_and_merges_independent_sources() {
+        let partition = crate::storage::PortableStore::ephemeral(
+            "ns",
+            std::sync::Arc::new(crate::clock::SystemClock),
+            Limits::default(),
+        )
+        .unwrap();
+        let open = || {
+            Store::portable(
+                partition.clone(),
+                StoreConfig::default(),
+                StoreOptions::default(),
+            )
+            .unwrap()
+        };
+        let a = open();
+        let b = open();
+        let (graph, bytes) = executable();
+        let fp = graph.fingerprint();
+        assert_eq!(a.graph_bytes(fp).await, Err(StoreError::Missing));
+        let one = Value::Text("one".into());
+        let two = Value::Text("two".into());
+        let (left, right) = tokio::join!(
+            a.store_graph(&graph, &bytes, &one),
+            b.store_graph(&graph, &bytes, &two)
+        );
+        left.unwrap();
+        right.unwrap();
+        b.store_graph(&graph, &bytes, &two).await.unwrap();
+        assert_eq!(
+            a.store_graph(&graph, b"wrong", &one).await,
+            Err(StoreError::Corrupt)
+        );
+        a.clone().close().await.unwrap();
+        assert_eq!(a.graph_bytes(fp).await, Err(StoreError::Closed));
+        let c = open();
+        assert_eq!(c.graph_bytes(fp).await.unwrap(), bytes);
+        let page = c.provenance(fp, None, 1).await.unwrap();
+        let tail = c.provenance(fp, Some(page[0].0), 2).await.unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_ne!(page[0].1, tail[0].1);
+        assert!(page[0].0 < tail[0].0);
+    }
+
     use crate::{NativeRegistry, verify_executable_owned};
     use htlk_executable::{CanonicalDocument, ExecutableEnvelope, PolicyDocument};
     use std::sync::Arc;

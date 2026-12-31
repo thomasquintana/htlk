@@ -17,6 +17,7 @@ use htlk_executable::{
 use std::{collections::BTreeMap, time::Instant};
 
 mod references;
+mod registration;
 #[cfg(test)]
 mod tests;
 mod validation;
@@ -79,6 +80,10 @@ impl RunView {
 }
 
 impl PortableStore {
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
     /// Bind a durable provider to an authority. Ephemeral providers are accepted
     /// only by the explicit test constructor.
     ///

@@ -64,6 +64,7 @@ pub(crate) mod runs;
 mod artifacts;
 pub(crate) use artifacts::publication_id;
 
+mod portable;
 mod registration;
 
 mod replay;
@@ -142,6 +143,7 @@ impl Default for StoreConfig {
 /// independently opened handles arbitrate authority through database transactions.
 #[derive(Clone)]
 pub struct Store {
+    portable: Option<std::sync::Arc<portable::Handle>>,
     pub(crate) connection: Connection,
     pub(crate) config: StoreConfig,
     pub(crate) options: StoreOptions,
@@ -242,6 +244,7 @@ impl Store {
         options: StoreOptions,
     ) -> Self {
         Self {
+            portable: None,
             connection,
             config,
             options,
@@ -278,6 +281,10 @@ impl Store {
     /// # Errors
     /// Returns an underlying connection close failure.
     pub async fn close(self) -> Result<(), StoreError> {
+        if let Some(handle) = self.portable {
+            handle.close();
+            return Ok(());
+        }
         self.connection
             .close()
             .await

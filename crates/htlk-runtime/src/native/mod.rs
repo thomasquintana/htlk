@@ -300,6 +300,8 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../storage/publication/mod.rs"),
     include_bytes!("../storage/publication/validation.rs"),
     include_bytes!("../storage/publication/references.rs"),
+    include_bytes!("../storage/publication/registration.rs"),
+    include_bytes!("../store/portable/mod.rs"),
     b"aws-sdk-s3=1.168.0",
     b"rusqlite=0.43.0;features=bundled,cache,fallible_uint",
     b"postgres=0.19.14;tokio-postgres=0.7.18;postgres-native-tls=0.5.3;native-tls=0.2.18",

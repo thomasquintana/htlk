@@ -1,0 +1,166 @@
+//! Executable registration and detached evidence are one immutable inventory.
+use super::{
+    Change, Domain, Key, Ownership, PortableStore, Publication, Request, Result, StoreError,
+};
+use crate::storage::codec::{digest, fields, list, reference, require, text};
+use htlk_executable::{
+    cbor::{self, Value},
+    digest::{Digest, hash_bytes},
+    record_accounting::RecordAccounting,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+struct Registration {
+    envelope: Digest,
+    sources: BTreeSet<Digest>,
+}
+
+impl PortableStore {
+    fn registration_key(&self, fp: Digest) -> Result<Key> {
+        Key::new(Domain::Registration, &reference(Some(fp)), &self.limits)
+    }
+
+    async fn registration(&self, fp: Digest, object: Digest) -> Result<Registration> {
+        let bytes = self.blobs.get(object, None).await?;
+        let data = cbor::decode(&bytes, &self.limits)?;
+        let [kind, logical, origin, items] = fields(&data)?;
+        require(kind == &text("htlk.registration/0.1") && digest(logical)? == fp)?;
+        let sources = list(items)?
+            .iter()
+            .map(digest)
+            .collect::<Result<Vec<_>>>()?;
+        require(!sources.is_empty() && sources.windows(2).all(|w| w[0] < w[1]))?;
+        Ok(Registration {
+            envelope: digest(origin)?,
+            sources: sources.into_iter().collect(),
+        })
+    }
+
+    async fn registered(&self, fp: Digest) -> Result<Registration> {
+        let head = self
+            .authority
+            .head(self.registration_key(fp)?)
+            .await?
+            .ok_or(StoreError::Missing)?;
+        self.registration(fp, head.object).await
+    }
+
+    pub(crate) async fn graph_bytes(&self, fp: Digest) -> Result<Vec<u8>> {
+        let origin = self.registered(fp).await?.envelope;
+        Ok(self.blobs.get(origin, None).await?)
+    }
+
+    pub(crate) async fn register(
+        &self,
+        fp: Digest,
+        bytes: Option<Vec<u8>>,
+        source: Vec<u8>,
+    ) -> Result<()> {
+        let key = self.registration_key(fp)?;
+        let envelope = match bytes {
+            Some(bytes) => Some(self.blobs.put(bytes).await?),
+            None => None,
+        };
+        let evidence = self.blobs.put(source).await?;
+        for _ in 0..16 {
+            let expected = self.authority.head(key).await?;
+            let mut graph = match expected {
+                Some(h) => self.registration(fp, h.object).await?,
+                None => Registration {
+                    envelope: envelope.ok_or(StoreError::Missing)?,
+                    sources: BTreeSet::new(),
+                },
+            };
+            require(envelope.is_none_or(|id| id == graph.envelope))?;
+            if !graph.sources.insert(evidence) {
+                return Ok(());
+            }
+            let object = self.save_registration(fp, graph).await?;
+            let change = Change {
+                expected,
+                object,
+                ownership: Ownership::Unowned,
+            };
+            match self.update(key, change).await {
+                Err(StoreError::Conflict) => continue,
+                result => return result,
+            }
+        }
+        Err(StoreError::Conflict)
+    }
+
+    async fn save_registration(&self, fp: Digest, graph: Registration) -> Result<Digest> {
+        let items = graph
+            .sources
+            .into_iter()
+            .map(|d| reference(Some(d)))
+            .collect();
+        let data = Value::Array(vec![
+            text("htlk.registration/0.1"),
+            reference(Some(fp)),
+            reference(Some(graph.envelope)),
+            Value::Array(items),
+        ]);
+        Ok(self.blobs.put(cbor::encode(&data, &self.limits)?).await?)
+    }
+
+    pub(super) async fn update(&self, key: Key, change: Change) -> Result<()> {
+        let mut bytes = key.id.to_string();
+        bytes.push_str(&change.object.to_string());
+        bytes.push_str(&change.expected.map_or(0, |h| h.generation).to_string());
+        let request = Request {
+            id: hash_bytes(bytes.as_bytes()),
+            digest: change.object,
+        };
+        let result = self
+            .authority
+            .publish(Publication {
+                request,
+                observed_ms: 0,
+                deadline_ms: None,
+                processing: None,
+                changes: BTreeMap::from([(key, change)]),
+            })
+            .await;
+        match result {
+            Err(StoreError::CommitUnknown)
+                if matches!(self.authority.reconcile(request).await, Ok(Some(_))) =>
+            {
+                Ok(())
+            },
+            other => other.map(|_| ()),
+        }
+    }
+
+    pub(crate) async fn provenance(
+        &self,
+        fp: Digest,
+        after: Option<Digest>,
+        size: usize,
+    ) -> Result<Vec<(Digest, Value)>> {
+        let graph = self.registered(fp).await?;
+        let mut page = Vec::new();
+        let mut accounting = RecordAccounting::new(&self.limits)?;
+        for id in graph
+            .sources
+            .into_iter()
+            .filter(|id| after.is_none_or(|a| *id > a))
+            .take(size)
+        {
+            let bytes = self.blobs.get(id, None).await?;
+            let value = cbor::decode(&bytes, &self.limits)?;
+            if accounting
+                .text(&id.to_string(), 1)
+                .and_then(|()| accounting.value(&value, 1))
+                .is_err()
+            {
+                if page.is_empty() {
+                    return Err(StoreError::Invalid);
+                }
+                break;
+            }
+            page.push((id, value));
+        }
+        Ok(page)
+    }
+}

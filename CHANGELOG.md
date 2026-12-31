@@ -8,6 +8,7 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Allow the runtime to use portable execution storage with verified executable origins.
 - Keep dependent pure decisions in a bounded private scheduling context until publication.
 - Introduce transactional execution authority for portable manifest publication.
 - Add bounded, disposable caches and selective reads of verified execution objects.

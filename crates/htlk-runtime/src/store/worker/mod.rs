@@ -37,7 +37,7 @@ enum Message {
 
 #[derive(Clone)]
 pub(crate) struct Connection {
-    sender: mpsc::Sender<Message>,
+    sender: Option<mpsc::Sender<Message>>,
     writes: Arc<WriteMetrics>,
     publications: Arc<PublicationMetrics>,
 }
@@ -75,6 +75,14 @@ fn serve(mut db: rusqlite::Connection, mut receiver: mpsc::Receiver<Message>) {
 }
 
 impl Connection {
+    pub(super) fn disabled() -> Self {
+        Self {
+            sender: None,
+            writes: Arc::default(),
+            publications: Arc::default(),
+        }
+    }
+
     pub(crate) async fn open(
         path: impl AsRef<Path>,
         capacity: usize,
@@ -114,7 +122,7 @@ impl Connection {
             .map_err(|_| Error::Closed)?
             .map_err(Error::Error)?;
         Ok(Self {
-            sender,
+            sender: Some(sender),
             writes: Arc::default(),
             publications: Arc::default(),
         })
@@ -187,6 +195,8 @@ impl Connection {
         #[cfg(feature = "postgres")]
         let publications = self.publications.clone();
         self.sender
+            .as_ref()
+            .ok_or(Error::Closed)?
             .send(Message::Call(Box::new(move |db| {
                 let outcome = match db.begin_operation(mode) {
                     Err(error) => Err(Error::Database(error)),
@@ -228,7 +238,10 @@ impl Connection {
 
     pub(crate) async fn close(self) -> Result<(), Error<rusqlite::Error>> {
         let (reply, result) = oneshot::channel();
-        if self.sender.send(Message::Close(reply)).await.is_err() {
+        let Some(sender) = self.sender else {
+            return Ok(());
+        };
+        if sender.send(Message::Close(reply)).await.is_err() {
             return Ok(());
         }
         // Another cloned handle may already have closed the connection.
