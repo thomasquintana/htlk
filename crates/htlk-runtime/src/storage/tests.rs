@@ -36,6 +36,12 @@ async fn final_component_symlinks_cannot_alias_a_valid_blob_in_another_namespace
     assert_eq!(b.put(b"abc".to_vec()).await, Err(BlobError::Invalid));
     assert_eq!(b.remove(digest).await, Err(BlobError::Invalid));
     assert_eq!(a.get(digest, None).await.unwrap(), b"abc");
+    // A previously synchronized shard is not permission to traverse a link.
+    let shard = root.join("n61/o/ba");
+    fs::rename(&shard, root.join("saved")).unwrap();
+    symlink(root.join("saved"), &shard).unwrap();
+    assert_eq!(a.put(b"abc".to_vec()).await, Err(BlobError::Invalid));
+    assert_eq!(a.get(digest, None).await, Err(BlobError::Invalid));
     fs::remove_dir_all(root).unwrap();
 }
 

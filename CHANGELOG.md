@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Reuse synchronized filesystem directories and order Apple control writes
+  before pointer replacement, with a full media flush before acknowledgment.
+
 - Read portable headers from their exact committed inspection revision. Reuse
   bounded discovery and change metadata, and combine PostgreSQL control writes.
 

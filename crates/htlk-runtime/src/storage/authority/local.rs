@@ -177,14 +177,32 @@ impl Local {
             reference(id),
         ]);
         // The complete log prefix, directory entries and pending pointer are
-        // on the same volume. Flush them together before replacing HEAD.
+        // on the same volume. Order them together before replacing HEAD.
         self.replace("HEAD", &cbor::encode(&pointer, &Limits::default())?)
     }
 
     fn replace(&self, target: &str, bytes: &[u8]) -> Result<()> {
         let tmp = self.write_pending(bytes)?;
-        self.directory.sync_all().map_err(io_error)?;
+        self.order_before_rename()?;
         self.install(tmp, target)
+    }
+
+    fn order_before_rename(&self) -> Result<()> {
+        // F_BARRIERFSYNC orders all previously fsynced files on this device
+        // ahead of the rename. Only install's subsequent full flush can ack.
+        #[cfg(target_vendor = "apple")]
+        {
+            use nix::{
+                errno::Errno,
+                fcntl::{FcntlArg, fcntl},
+            };
+            match fcntl(&self.directory, FcntlArg::F_BARRIERFSYNC) {
+                Ok(_) => return Ok(()),
+                Err(Errno::EINVAL | Errno::ENOTSUP | Errno::ENOTTY) => {},
+                Err(e) => return Err(io_error(e.into())),
+            }
+        }
+        self.directory.sync_all().map_err(io_error)
     }
 
     fn write_pending(&self, bytes: &[u8]) -> Result<PathBuf> {
