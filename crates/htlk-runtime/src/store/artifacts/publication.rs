@@ -226,7 +226,7 @@ fn published_outputs(
     Ok(())
 }
 
-fn publication_id(entry: &Value) -> Result<Option<&str>, StoreError> {
+pub(crate) fn publication_id(entry: &Value) -> Result<Option<&str>, StoreError> {
     let Value::Map(entry) = entry else {
         return Err(StoreError::Corrupt);
     };

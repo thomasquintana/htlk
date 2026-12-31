@@ -62,6 +62,7 @@ pub(crate) use execution::{DeadlineObservation, DeadlineTarget};
 pub(crate) mod runs;
 
 mod artifacts;
+pub(crate) use artifacts::publication_id;
 
 mod registration;
 

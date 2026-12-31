@@ -185,5 +185,30 @@ async fn acceptance_uses_current_time_not_preparation_time_and_rejects_missing_p
             .await
             .is_err()
     );
+    let object = |entries: Vec<(&str, Value)>| {
+        Value::Map(
+            Map::try_from_entries(entries.into_iter().map(|(k, v)| (k.to_string(), v))).unwrap(),
+        )
+    };
+    let absent_id = text(&hash_bytes(b"not published").to_string());
+    let output = object(vec![("state", text("value")), ("artifact_id", absent_id)]);
+    let ports = object(vec![("x", output)]);
+    for (family, payload) in [
+        (
+            "invocation",
+            object(vec![
+                ("status", text("succeeded")),
+                ("outputs", ports.clone()),
+            ]),
+        ),
+        ("scope", object(vec![("carried", ports)])),
+    ] {
+        let view = store.open(run(), 2).await.unwrap();
+        assert!(matches!(
+            view.append(commit(family, payload), PublicationWindow::default())
+                .await,
+            Err(StoreError::Missing)
+        ));
+    }
     assert_eq!(store.open(run(), 2).await.unwrap().manifest.through, 2);
 }

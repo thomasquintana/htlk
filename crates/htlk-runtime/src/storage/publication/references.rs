@@ -36,7 +36,68 @@ impl Prepared {
                     .await?;
             }
         }
+        self.check_manifests(store, entry).await?;
         Ok(root)
+    }
+
+    async fn check_manifests(&mut self, store: &PortableStore, entry: &JournalEntry) -> Result<()> {
+        for write in validation::writes(entry)? {
+            let (key, _, payload) = validation::record(write)?;
+            if matches!(key.family, RecordFamily::Scope | RecordFamily::Invocation)
+                && let Value::Map(fields) = payload
+            {
+                self.validate_outputs(store, &key, fields)?;
+                for id in referenced(fields) {
+                    let _: crate::identity::ArtifactId =
+                        id.parse().map_err(|_| StoreError::Corrupt)?;
+                    self.protect(store, id, false).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_outputs(
+        &self,
+        store: &PortableStore,
+        key: &RecordKey,
+        fields: &cbor::Map,
+    ) -> Result<()> {
+        if key.family != RecordFamily::Invocation
+            || fields.get("status") != Some(&Value::Text("succeeded".into()))
+        {
+            return Ok(());
+        }
+        let Some(Value::Map(outputs)) = fields.get("outputs") else {
+            return Err(StoreError::Corrupt);
+        };
+        for (port, output) in outputs.iter() {
+            if let Some(id) = crate::store::publication_id(output)? {
+                self.validate_slot(store, key, port, id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_slot(
+        &self,
+        store: &PortableStore,
+        key: &RecordKey,
+        port: &str,
+        id: &str,
+    ) -> Result<()> {
+        let artifact = RecordKey {
+            family: RecordFamily::Artifact,
+            id: id.into(),
+        };
+        let record = self.state.record(&artifact).ok_or(StoreError::Missing)?;
+        let meta = ArtifactMetadata::from_value(&record.payload, &store.limits)
+            .map_err(|_| StoreError::Corrupt)?;
+        require(record.final_record && meta.artifact_id().to_string() == id)?;
+        require(
+            matches!(meta.producer(),ArtifactProducer::NodeOutput{invocation_id,port:output}
+            if invocation_id.to_string()==key.id && output.as_str()==port),
+        )
     }
 
     async fn reference_write(
@@ -151,6 +212,25 @@ impl Prepared {
             },
         }
     }
+}
+
+fn referenced(fields: &cbor::Map) -> impl Iterator<Item = &str> {
+    ["inputs", "outputs", "carried", "next"]
+        .into_iter()
+        .filter_map(|name| match fields.get(name) {
+            Some(Value::Map(ports)) => Some(ports),
+            _ => None,
+        })
+        .flat_map(|ports| ports.iter())
+        .filter_map(|(_, entry)| {
+            let Value::Map(entry) = entry else {
+                return None;
+            };
+            let Value::Text(id) = entry.get("artifact_id")? else {
+                return None;
+            };
+            Some(id.as_str())
+        })
 }
 
 fn verify_output(value: &Value, port: &str, id: &str) -> Result<()> {

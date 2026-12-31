@@ -4,6 +4,7 @@ use crate::artifact::{ArtifactError, ArtifactMetadata, ArtifactProducer, Prepare
 use crate::identity::ArtifactId;
 
 mod publication;
+pub(crate) use publication::publication_id;
 mod recovery;
 pub(super) use publication::{check_artifact_write, check_output_publication};
 
