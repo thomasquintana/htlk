@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Enforce owner journal page byte budgets independently of immutable object
+  decoding limits.
+
 - Persist graph MCP dispatch and response evidence on portable storage, including
   fenced recovery of a response saved by the host.
 - Store MCP owner leases and session histories in immutable, indexed CBOR with

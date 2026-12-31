@@ -24,7 +24,17 @@ async fn an_empty_interaction_identity_cannot_hide_before_the_first_recovery_pag
 
 #[actix::test]
 async fn byte_bounded_pages_resume_before_the_first_unselected_event() {
-    let mut r = Run::new(|_| {}).await;
+    pages(Run::new(|_| {}).await).await;
+    pages(Run::portable(|_| {}).await).await;
+}
+
+async fn pages(mut r: Run) {
+    assert!(
+        r.db.mcp_journal(&r.owner, i64::MAX, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     r.sample().await.unwrap();
     r.db.config.max_page_size = 32;
     let all = r.db.mcp_journal(&r.owner, 0, 32).await.unwrap();

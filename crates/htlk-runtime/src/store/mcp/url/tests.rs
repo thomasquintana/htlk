@@ -304,7 +304,13 @@ async fn callbacks(f: Fixture) {
             continue;
         }
         let id = result.unwrap();
+        assert_eq!(track(f.session).await.unwrap(), id);
         let saved = f.inspect(id).await;
+        let params = saved.request.params().digest();
+        assert_eq!(
+            f.submit(id, params, "direct", "accept", 5).await,
+            Err(StoreError::Invalid)
+        );
         assert_eq!(saved.callback_id, Some(record.id));
         f.store
             .begin_mcp_work(&f.owner, record.id, 5, 8, 1)
@@ -317,13 +323,7 @@ async fn callbacks(f: Fixture) {
                 .unwrap()
                 .digest()
         );
-        consent(
-            &f,
-            id,
-            saved.request.params().digest(),
-            record.request_digest,
-        )
-        .await;
+        consent(&f, id, params, record.request_digest).await;
     }
 }
 

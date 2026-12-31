@@ -1,8 +1,67 @@
 use super::*;
 
+#[tokio::test]
+async fn expired_pending_slots_are_reusable_but_uncertainty_bytes_and_identities_stay_charged() {
+    let f = Fixture::portable().await;
+    let method = "elicitation/create";
+    let first = f.until(1, method, 20).await;
+    let second = f.until(2, method, 30).await;
+    let third = f.receive(3, method).await;
+    let size = f.store.config.limits.max_document_bytes / 8 + 256;
+    let create = |id, records, bytes| {
+        let timing = McpReceivedTaskTiming {
+            default_ttl_ms: 100,
+            maximum_ttl_ms: 500,
+            poll_interval_ms: 10,
+        };
+        let b =
+            McpReceivedTaskLimits::new(records, 1, timing, size, bytes * (size + 1024)).unwrap();
+        f.store
+            .create_mcp_received_task(&f.owner, f.source, id, 10, b)
+    };
+    let original = create(first, 3, 3).await.unwrap();
+    assert_eq!(create(second, 3, 3).await.err(), Some(StoreError::Budget));
+    f.advance(20);
+    assert_eq!(create(second, 1, 3).await.err(), Some(StoreError::Budget));
+    assert_eq!(create(second, 3, 1).await.err(), Some(StoreError::Budget));
+    let current = create(second, 3, 3).await.unwrap();
+    assert_ne!(current.task_id(), original.task_id());
+    f.store
+        .begin_mcp_work(&f.owner, second, 20, 2, 1)
+        .await
+        .unwrap();
+    f.advance(30);
+    let page = f
+        .store
+        .mcp_received_tasks(&f.owner, f.source, None, 2, 30)
+        .await
+        .unwrap();
+    assert_eq!(page.tasks.len(), 2);
+    assert!(page.tasks.iter().all(|t| t.status().is_terminal()));
+    assert_eq!(create(third, 3, 3).await.err(), Some(StoreError::Budget));
+    assert!(
+        f.store
+            .mcp_interaction(&f.owner, second)
+            .await
+            .unwrap()
+            .outstanding
+    );
+    assert_eq!(
+        f.store
+            .set_mcp_received_task_input(&f.owner, f.source, original.task_id(), true, 30)
+            .await
+            .err(),
+        Some(StoreError::Terminal)
+    );
+}
+
 #[actix::test]
 async fn receiver_reserves_space_for_association_before_admitting_work() {
-    let f = Fixture::new().await;
+    reservation(Fixture::new().await).await;
+    reservation(Fixture::portable().await).await;
+}
+
+async fn reservation(f: Fixture) {
     let id = f.receive(1, "elicitation/create").await;
     let timing = McpReceivedTaskTiming {
         default_ttl_ms: 1,
@@ -24,6 +83,7 @@ async fn receiver_reserves_space_for_association_before_admitting_work() {
     assert_eq!(same.task_id(), task.task_id());
     assert_eq!(same.result_capacity, task.result_capacity);
     let second = f.receive(2, "elicitation/create").await;
+    f.advance(900);
     let budget = McpReceivedTaskLimits::new(2, 2, timing, bytes / 4, bytes).unwrap();
     assert!(matches!(
         f.store
@@ -137,12 +197,17 @@ fn receiver_timing_distinguishes_protocol_dates_from_signed_poll_intervals() {
 
 #[actix::test]
 async fn acceptance_preserves_original_task_identity_while_the_live_view_requests_input() {
+    identity(Fixture::new().await).await;
+    identity(Fixture::portable().await).await;
+}
+
+async fn identity(f: Fixture) {
     use crate::mcp::client::{McpTaskState, McpTaskStatus, mcp_related_task_id};
-    let f = Fixture::new().await;
     let id = f.receive(1, "elicitation/create").await;
     let task = f.create(id).await.unwrap();
     let limits = &Limits::default();
     let original = task.acceptance(limits).unwrap();
+    f.advance(20);
     assert_eq!(
         mcp_related_task_id(original.value()).unwrap(),
         Some(task.task_id())
