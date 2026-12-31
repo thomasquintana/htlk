@@ -23,6 +23,7 @@ pub(super) fn recorded_command_digest(
 /// Apply successive bounded pages rather than retaining the complete history.
 pub struct ReplayState {
     header: RunHeader,
+    eligible_at_ms: i64,
     records: BTreeMap<RecordKey, (StoredRecord, usize)>,
     commands: BTreeMap<String, (Digest, i64)>,
     start_receipt: Option<ReplayedStartReceipt>,
@@ -56,6 +57,7 @@ impl ReplayState {
         let root_scope = string(root)?.parse().map_err(StoreError::corrupt)?;
         cbor::encode(&entry.payload, limits)?;
         Ok(Self {
+            eligible_at_ms: 0,
             header: RunHeader {
                 run_id: entry.run_id.clone(),
                 fingerprint,
@@ -130,6 +132,85 @@ impl ReplayState {
     /// Reconstructed authority header, for comparison with committed rows.
     pub fn header(&self) -> &RunHeader {
         &self.header
+    }
+
+    /// Reconstructed eligibility, including an unowned parked run's wake time.
+    pub fn eligible_at_ms(&self) -> i64 {
+        self.eligible_at_ms
+    }
+
+    /// Current records in authoritative family and ID order.
+    pub fn records(&self) -> impl Iterator<Item = &StoredRecord> {
+        self.records.values().map(|(record, _)| record)
+    }
+
+    /// Committed command identities in exact key order.
+    pub fn commands(&self) -> impl Iterator<Item = (&str, Digest, i64)> {
+        self.commands
+            .iter()
+            .map(|(id, (digest, sequence))| (id.as_str(), *digest, *sequence))
+    }
+
+    pub(crate) fn from_header(header: RunHeader, eligible_at_ms: i64) -> Self {
+        Self {
+            header,
+            eligible_at_ms,
+            records: BTreeMap::new(),
+            commands: BTreeMap::new(),
+            start_receipt: None,
+            retained_bytes: 0,
+        }
+    }
+
+    pub(crate) fn restore_record(
+        &mut self,
+        record: StoredRecord,
+        limits: &Limits,
+    ) -> Result<(), StoreError> {
+        let write = Value::Array(vec![
+            Value::Text(record.key.family.as_str().into()),
+            Value::Text(record.key.id.clone()),
+            if record.revision == 1 {
+                Value::Null
+            } else {
+                Value::Integer(record.revision - 1)
+            },
+            Value::Bool(record.final_record),
+            record.payload.clone(),
+        ]);
+        let bytes = cbor::encode(&write, limits)?.len();
+        self.account(0, bytes, limits)?;
+        self.records.insert(record.key.clone(), (record, bytes));
+        Ok(())
+    }
+
+    pub(crate) fn restore_command(
+        &mut self,
+        id: String,
+        digest: Digest,
+        sequence: i64,
+        limits: &Limits,
+    ) -> Result<(), StoreError> {
+        self.account(0, id.len() + 96, limits)?;
+        self.commands.insert(id, (digest, sequence));
+        Ok(())
+    }
+
+    pub(crate) fn restore_start(
+        &mut self,
+        receipt: ReplayedStartReceipt,
+        limits: &Limits,
+    ) -> Result<(), StoreError> {
+        self.account(
+            0,
+            receipt.principal.len()
+                + receipt.fingerprint.to_string().len()
+                + receipt.idempotency_key.len()
+                + 96,
+            limits,
+        )?;
+        self.start_receipt = Some(receipt);
+        Ok(())
     }
 
     /// Authenticated host start receipt reconstructed from initialization, if any.

@@ -166,6 +166,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'storage/mod.rs', 'storage/memory.rs', 'storage/filesystem.rs', 'storage/provider.rs',
     'storage/codec/mod.rs', 'storage/codec/journal.rs',
     'storage/codec/manifest.rs', 'storage/codec/index.rs',
+    'storage/codec/checkpoint/mod.rs', 'storage/codec/checkpoint/items.rs',
   ]),
   Buffer.from('aws-sdk-s3=1.168.0'),
   Buffer.from('rusqlite=0.43.0;features=bundled,cache,fallible_uint'),

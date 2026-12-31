@@ -15,6 +15,7 @@ impl ReplayState {
         }
         check_authority(&self.header, &lease, entry.timestamp_ms).map_err(StoreError::corrupt)?;
         self.header.owner = None;
+        self.eligible_at_ms = integer(wake)?;
         self.header.expires_at_ms = None;
         Ok(())
     }
@@ -33,6 +34,7 @@ impl ReplayState {
         self.header.owner = Some(lease.owner);
         self.header.fence = lease.fence;
         self.header.expires_at_ms = Some(expiry);
+        self.eligible_at_ms = expiry;
         Ok(())
     }
 
