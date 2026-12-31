@@ -308,6 +308,7 @@ const CORE: &[&[u8]] = &[
     include_bytes!("../storage/cache/disk.rs"),
     include_bytes!("../storage/cache/downloads.rs"),
     include_bytes!("../storage/cache/resolver.rs"),
+    include_bytes!("../storage/catalog/mod.rs"),
     include_bytes!("../storage/authority/mod.rs"),
     include_bytes!("../storage/authority/decision.rs"),
     include_bytes!("../storage/authority/outbox.rs"),

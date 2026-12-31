@@ -25,7 +25,7 @@ mod references;
 mod registration;
 mod start;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod validation;
 use validation::Validation;
 type Result<T> = std::result::Result<T, StoreError>;

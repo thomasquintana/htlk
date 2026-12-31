@@ -21,15 +21,41 @@ impl PortableStore {
     }
 
     pub(super) async fn registration(&self, fp: Digest, object: Digest) -> Result<Registration> {
+        let (logical, graph) = self.decode_registration(object).await?;
+        require(logical == fp)?;
+        Ok(graph)
+    }
+
+    pub(in crate::storage) async fn registration_summary(
+        &self,
+        key: Key,
+        object: Digest,
+    ) -> Result<(Digest, i64)> {
+        let (fp, graph) = self.decode_registration(object).await?;
+        require(self.registration_key(fp)? == key)?;
+        Ok((
+            fp,
+            graph
+                .sources
+                .len()
+                .try_into()
+                .map_err(StoreError::corrupt)?,
+        ))
+    }
+
+    async fn decode_registration(&self, object: Digest) -> Result<(Digest, Registration)> {
         let bytes = self.blobs.get(object, None).await?;
         let data = cbor::decode(&bytes, &self.limits)?;
         let [kind, logical, origin, items] = fields(&data)?;
-        require(kind == &text("htlk.registration/0.1") && digest(logical)? == fp)?;
+        require(kind == &text("htlk.registration/0.1"))?;
         let sources = Self::sources(items)?;
-        Ok(Registration {
-            envelope: digest(origin)?,
-            sources,
-        })
+        Ok((
+            digest(logical)?,
+            Registration {
+                envelope: digest(origin)?,
+                sources,
+            },
+        ))
     }
 
     fn sources(items: &Value) -> Result<BTreeSet<Digest>> {

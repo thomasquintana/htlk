@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub mod authority;
 pub mod cache;
+pub mod catalog;
 pub mod codec;
 mod publication;
 pub(crate) use publication::Barrier;

@@ -184,6 +184,7 @@ assert.equal(get(profile, 'core_digest').value, native([
     'storage/cache/disk.rs',
     'storage/cache/downloads.rs',
     'storage/cache/resolver.rs',
+    'storage/catalog/mod.rs',
     'storage/authority/mod.rs', 'storage/authority/decision.rs',
     'storage/authority/outbox.rs',
     'storage/authority/format.rs', 'storage/authority/local.rs',

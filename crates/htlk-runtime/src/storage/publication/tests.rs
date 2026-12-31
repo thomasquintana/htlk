@@ -10,7 +10,7 @@ use htlk_executable::cbor::{
 };
 use std::sync::Arc;
 
-pub(super) struct Fixed;
+pub(in crate::storage) struct Fixed;
 
 impl CoordinatorClock for Fixed {
     fn now_ms(&self) -> std::result::Result<i64, crate::failure::RuntimeFailure> {
@@ -59,7 +59,7 @@ fn decision(sequence: i64, previous: Value, final_record: bool) -> JournalEntry 
     )
 }
 
-pub(super) async fn start(store: &PortableStore) -> RunView {
+pub(in crate::storage) async fn start(store: &PortableStore) -> RunView {
     let creation = batch(entry(
         1,
         JournalEvent::RunCreated,

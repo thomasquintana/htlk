@@ -42,6 +42,8 @@ User-visible changes and compatibility boundaries are recorded here, following
   indexes before lease acquisition. Reconcile ambiguous publications by receipt.
 - Suspend portable runs at an exact committed sequence and resume by manifest
   under a new fence, excluding ordinary scheduler and host-command wakes.
+- Expose optional asynchronous catalog summaries of accepted registrations
+  and run statuses, counts and references without copying execution payloads.
 - Allow the runtime to use portable execution storage with verified executable origins.
 - Seek directly to the next portable record page and enforce the discovery byte limit.
 - Report conflicting portable batch revisions and command keys before publication.
