@@ -16,6 +16,8 @@ use std::{
     },
 };
 
+mod samples;
+
 pub struct Partition {
     authority: ExecutionAuthority,
     meter: Arc<Meter>,
@@ -49,14 +51,21 @@ impl Partition {
         } else {
             shared(self.authority.namespace(), false).await?
         };
+        Ok(Store::portable(
+            self.storage(authority)?,
+            Default::default(),
+            Default::default(),
+        )?)
+    }
+
+    fn storage(&self, authority: ExecutionAuthority) -> Result<PortableStore> {
         let config = StoreConfig::default();
         let blobs = Blobs::new(
             authority.namespace(),
             self.meter.clone(),
             config.limits.max_document_bytes,
         )?;
-        let storage = PortableStore::new(authority, blobs, config.limits.clone())?;
-        Ok(Store::portable(storage, config, Default::default())?)
+        Ok(PortableStore::new(authority, blobs, config.limits)?)
     }
 
     pub async fn report(&self) -> Result<()> {

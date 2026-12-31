@@ -53,6 +53,17 @@ only newly created bodies. Checkpoint and journal bytes classify those bodies
 by the wire tags used in these fixtures. Control metadata, filesystem block
 rounding, replication and transport headers are excluded.
 
+With `--storage-samples N` (1–30), after taking those counters the portable
+driver reopens up to N completed runs, re-exports their terminal checkpoints
+and checks their roots, restored records and start receipts. Re-export includes
+duplicate verification. Artifact samples resolve the same selected fixture
+artifact with cold, warm and disabled decoded caches. The final CSV field on
+these three sample types counts GETs, including index navigation. The driver
+then drains the accumulated reporting lag in groups of 32 using a cursor-only
+test sink, measuring projection and durable acknowledgment without a reporting
+database. Process CPU and peak RSS include these diagnostics; workload latency
+and provider counters exclude them.
+
 The baseline sweeps worker and coordinator contention, scheduler polling, mixed
 history reads, chain and fan-out/join shapes, loop feedback, host replies, distinct
 16 KiB artifacts, fixed-rate arrivals, and native MCP transport with and without

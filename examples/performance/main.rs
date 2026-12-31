@@ -48,7 +48,7 @@ const HELP: &str =
   [--nodes 1] [--payload-bytes 16] [--peer-delay-ms 0] [--runs 128] [--warmup 8]
   [--workers 2] [--max-runs 64] [--coordinators 1] [--poll-ms 20] [--observe-ms 10]
   [--concurrency 16 | --rate 0] [--timeout-s 300] [--micro-samples 30]
-  [--history-samples 20] [--readers 0] [--recovery-samples 0] [--cache 16] [--work-dir target]
+  [--history-samples 20] [--readers 0] [--recovery-samples 0] [--storage-samples 0] [--cache 16] [--work-dir target]
   [--mix-nodes 0] [--parked-runs 0] adds deep/wide runs and a parked population to a one-node chain.
   [--pure-batch-steps 1] sets the opt-in eval batch limit (1–8).
   [--runs 0 --idle-ms 5000] measures an empty engine with no completion reader.
@@ -72,6 +72,7 @@ struct Config {
     history_samples: usize,
     readers: usize,
     recovery_samples: usize,
+    storage_samples: usize,
     mix_nodes: usize,
     pure_batch_steps: usize,
     parked_runs: usize,
@@ -134,6 +135,7 @@ impl Config {
             history_samples: get("--history-samples", "20").parse()?,
             readers: get("--readers", "0").parse()?,
             recovery_samples: get("--recovery-samples", "0").parse()?,
+            storage_samples: get("--storage-samples", "0").parse()?,
             mix_nodes: get("--mix-nodes", "0").parse()?,
             pure_batch_steps: get("--pure-batch-steps", "1").parse()?,
             parked_runs: get("--parked-runs", "0").parse()?,
@@ -167,6 +169,9 @@ impl Config {
             || config.readers > 8
             || config.cache > 1024
             || config.recovery_samples > 30
+            || config.storage_samples > 30
+            || (config.storage_samples > 0
+                && (!matches!(config.backend.as_str(), "filesystem" | "s3") || config.runs == 0))
             || config.mix_nodes > 64
             || !(1..=8).contains(&config.pure_batch_steps)
             || config.parked_runs > 4096
@@ -880,6 +885,11 @@ async fn measure(config: Config) -> Result<()> {
     }
     if let Some(partition) = &database.portable {
         partition.report().await?;
+        if config.storage_samples > 0 {
+            partition
+                .sample(&submissions, config.storage_samples)
+                .await?;
+        }
     } else {
         let (stored_payload, referenced_payload) = reader.checkpoint_payload_bytes().await?;
         println!("metadata,checkpoint_stored_bytes,{stored_payload}");

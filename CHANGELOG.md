@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Add opt-in post-trial checkpoint, cache and catalog lag measurements to
+  portable execution benchmarks.
+
 - Keep shared S3 connection drivers alive across short-lived execution workers
   when the provider is created on the host runtime.
 
