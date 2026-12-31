@@ -21,6 +21,22 @@ impl SqliteStore {
                 ))
             })
             .transpose()?;
+        if let Some(p) = self.partition()? {
+            let observed = clock.now_ms().map_err(StoreError::invalid)?;
+            let now = self.coordinator_time(observed).await?;
+            return request.portable(p, &lease, now, first).await;
+        }
+        self.sql_response(lease, request, clock, first).await
+    }
+
+    async fn sql_response(
+        &self,
+        lease: RunLease,
+        request: GraphResponseCommit,
+        clock: std::sync::Arc<dyn crate::clock::CoordinatorClock>,
+        first: Option<(i64, PreparedTransition)>,
+    ) -> Result<CommitReceipt, StoreError> {
+        let limits = self.config.limits.clone();
         self.connection
             .write_run(lease.run_id().to_string(), move |db| {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -46,6 +62,54 @@ impl SqliteStore {
 }
 
 impl GraphResponseCommit {
+    async fn portable(
+        &self,
+        p: &portable::Handle,
+        lease: &RunLease,
+        now: i64,
+        first: Option<(i64, PreparedTransition)>,
+    ) -> Result<CommitReceipt, StoreError> {
+        if p.storage.authority().namespace() != self.namespace {
+            return Err(StoreError::Invalid);
+        }
+        let view = p.view(lease.run_id()).await?;
+        let state = view.state();
+        let header = state.header();
+        let now = now.max(header.last_time_ms);
+        check_authority(header, lease, now)?;
+        if header.sequence != self.sequence {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(saved) = self.saved(state)? {
+            return Ok(saved);
+        }
+        let deadline_ms = first.as_ref().map(|(d, _)| *d);
+        let prepared = first_response(first, header, now)?;
+        let entry = prepared.entry(header, self.sequence, now, p.storage.limits())?;
+        let window = crate::storage::PublicationWindow {
+            deadline_ms,
+            processing: None,
+        };
+        p.append(view, vec![entry], window)
+            .await
+            .map(|sequence| CommitReceipt { sequence })
+    }
+
+    fn saved(&self, state: &ReplayState) -> Result<Option<CommitReceipt>, StoreError> {
+        let key = RecordKey {
+            family: RecordFamily::Response,
+            id: self.attempt.to_string(),
+        };
+        let Some(record) = state.record(&key) else {
+            return Ok(None);
+        };
+        self.check_response(&record.payload, record.final_record)?;
+        let (_, receipt) = state
+            .command(&format!("recover-response:{}", self.attempt))
+            .ok_or(StoreError::Corrupt)?;
+        Ok(Some(receipt))
+    }
+
     fn authorize(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -85,7 +149,7 @@ impl GraphResponseCommit {
         let Some((bytes, final_record)) = existing else {
             return Ok(None);
         };
-        self.check_response(&bytes, final_record, limits)?;
+        self.check_response(&decode_stored(&bytes, limits)?, final_record)?;
         let sequence = tx.query_row(
             "SELECT sequence FROM commands WHERE run_id=?1 AND command_id=?2",
             params![
@@ -97,13 +161,8 @@ impl GraphResponseCommit {
         Ok(Some(CommitReceipt { sequence }))
     }
 
-    fn check_response(
-        &self,
-        bytes: &[u8],
-        final_record: bool,
-        limits: &Limits,
-    ) -> Result<(), StoreError> {
-        let Value::Map(response) = decode_stored(bytes, limits)? else {
+    fn check_response(&self, payload: &Value, final_record: bool) -> Result<(), StoreError> {
+        let Value::Map(response) = payload else {
             return Err(StoreError::Corrupt);
         };
         if !final_record {

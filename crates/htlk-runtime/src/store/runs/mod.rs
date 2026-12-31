@@ -76,11 +76,15 @@ impl SqliteStore {
     }
 
     pub(crate) async fn reserve_run_id(&self) -> Result<RunId, StoreError> {
-        if self.partition()?.is_some() {
+        if let Some(p) = self.partition()? {
             let mut bytes = [0u8; 32];
             getrandom::fill(&mut bytes).map_err(|_| StoreError::Closed)?;
             return RunId::new(
-                format!("run:{}", &Digest::from_bytes(bytes).to_string()[7..]),
+                format!(
+                    "run:{}:{}",
+                    p.storage.authority().namespace(),
+                    &Digest::from_bytes(bytes).to_string()[7..]
+                ),
                 &self.config.limits,
             )
             .map_err(StoreError::invalid);

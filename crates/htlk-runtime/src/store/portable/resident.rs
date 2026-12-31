@@ -10,15 +10,15 @@ use htlk_executable::digest::Digest;
 use std::{collections::BTreeSet, sync::Arc};
 
 impl Handle {
-    pub async fn check_non_mcp(&self, run: &RunId) -> Result<(), StoreError> {
+    pub async fn check_no_callbacks(&self, run: &RunId) -> Result<(), StoreError> {
         if self
             .view(run)
             .await?
             .state()
             .records()
-            .any(|r| r.key.family == RecordFamily::Attempt)
+            .any(|r| r.key.family == RecordFamily::Reservation && r.key.id.starts_with("client:"))
         {
-            return Err(StoreError::Invalid);
+            return Err(StoreError::Corrupt);
         }
         Ok(())
     }

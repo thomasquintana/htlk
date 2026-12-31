@@ -156,16 +156,24 @@ fn owner_takeover_never_replays_unsafe_possibly_sent_work_or_accepts_late_succes
 
 #[test]
 fn declared_contract_rejection_retries_only_with_explicit_safe_policy_and_spends_each_call() {
-    actix::System::new().block_on(async {
-        for (max_calls, expected_calls, expected_status) in [
-            (2, 2, RunStatus::Succeeded),
-            (1, 1, RunStatus::Failed),
-            (0, 0, RunStatus::Failed),
-        ] {
-            let (compiler, registry) = native_compiler();
-            let result = compiler
-                .compile_source(
-                    r#"
+    actix::System::new().block_on(retry_conformance(false));
+}
+
+#[test]
+fn portable_contract_rejection_retries_only_with_explicit_safe_policy_and_spends_each_call() {
+    actix::System::new().block_on(retry_conformance(true));
+}
+
+async fn retry_conformance(portable: bool) {
+    for (max_calls, expected_calls, expected_status) in [
+        (2, 2, RunStatus::Succeeded),
+        (1, 1, RunStatus::Failed),
+        (0, 0, RunStatus::Failed),
+    ] {
+        let (compiler, registry) = native_compiler();
+        let result = compiler
+            .compile_source(
+                r#"
                 ir_version="0.1" graph test.retry {
                     inputs={} outputs={value=json}
                     nodes {
@@ -180,103 +188,117 @@ fn declared_contract_rejection_retries_only_with_explicit_safe_policy_and_spends
                     }
                 }
             "#,
-                    &catalogs(),
-                )
-                .unwrap();
-            let adapter = Arc::new(FaultAdapter {
-                descriptors: result
-                    .canonical_document
-                    .fields()
-                    .bindings
-                    .values()
-                    .map(|b| {
-                        (
-                            b.descriptor(),
-                            result.canonical_document.fields().documents[&b.descriptor()].clone(),
-                        )
-                    })
-                    .collect(),
-                replies: Mutex::new(VecDeque::from([
-                    Some(br#"{"content":[],"structuredContent":{}}"#.to_vec()),
-                    Some(
-                        br#"{"content":[],"structuredContent":{"evidence_text":"accepted"}}"#
-                            .to_vec(),
-                    ),
-                ])),
-                requests: Mutex::new(vec![]),
-                dispatched: tokio::sync::Notify::new(),
-                release: AtomicBool::new(false),
-            });
-            let store = SqliteStore::in_memory(StoreConfig::default())
-                .await
-                .unwrap();
-            let runtime = Arc::new(
-                Runtime::new(
-                    store.clone(),
-                    Arc::new(registry),
-                    Arc::new(Policy {
-                        approval: false,
-                        version: AtomicUsize::new(1),
-                    }),
-                    RuntimeConfig::default(),
-                )
-                .unwrap()
-                .with_clock(Arc::new(Clock))
-                .with_mcp(adapter.clone()),
-            );
-            let caller = HostContext::new("alice".into(), &Limits::default()).unwrap();
-            runtime
-                .register_graph(&caller, &result.executable_bytes, &[])
-                .await
-                .unwrap();
-            let engine = ExecutionEngine::launch(
-                runtime.clone(),
-                ExecutionConfig {
-                    poll_interval: Duration::from_millis(1),
-                    ..Default::default()
-                },
+                &catalogs(),
             )
             .unwrap();
-            let run = runtime
-                .start_run(
-                    &caller,
-                    result.fingerprint,
-                    &BTreeMap::new(),
-                    "start",
-                    Some(
-                        &htlk_executable::ExecutionLimits::new()
-                            .with_max_mcp_calls(max_calls)
-                            .unwrap(),
-                    ),
-                )
+        let adapter = Arc::new(FaultAdapter {
+            descriptors: result
+                .canonical_document
+                .fields()
+                .bindings
+                .values()
+                .map(|b| {
+                    (
+                        b.descriptor(),
+                        result.canonical_document.fields().documents[&b.descriptor()].clone(),
+                    )
+                })
+                .collect(),
+            replies: Mutex::new(VecDeque::from([
+                Some(br#"{"content":[],"structuredContent":{}}"#.to_vec()),
+                Some(
+                    br#"{"content":[],"structuredContent":{"evidence_text":"accepted"}}"#.to_vec(),
+                ),
+            ])),
+            requests: Mutex::new(vec![]),
+            dispatched: tokio::sync::Notify::new(),
+            release: AtomicBool::new(false),
+        });
+        let store = if portable {
+            let storage = htlk::runtime::storage::PortableStore::ephemeral(
+                "retry",
+                Arc::new(Clock),
+                Limits::default(),
+            )
+            .unwrap();
+            htlk::runtime::store::Store::portable(
+                storage,
+                StoreConfig::default(),
+                Default::default(),
+            )
+            .unwrap()
+        } else {
+            SqliteStore::in_memory(StoreConfig::default())
                 .await
-                .unwrap();
-            let view = terminal(&runtime, &caller, &run.run_id).await;
-            assert_eq!(view.header.status, expected_status);
-            let requests = adapter.requests.lock().unwrap().clone();
-            assert_eq!(requests.len(), expected_calls);
-            assert!(requests.windows(2).all(|w| w[0] == w[1]));
-            let usage = store
-                .record(
-                    &run.run_id,
-                    &htlk::runtime::store::RecordKey {
-                        family: htlk::runtime::store::RecordFamily::Usage,
-                        id: "run".into(),
-                    },
-                )
-                .await
-                .unwrap();
-            let Value::Map(usage) = usage.payload else {
-                panic!()
-            };
-            assert_eq!(
-                usage.get("calls_spent"),
-                Some(&Value::Integer(expected_calls as i64))
-            );
-            assert_eq!(usage.get("concurrency_reserved"), Some(&Value::Integer(0)));
-            engine.shutdown().await.unwrap();
-        }
-    })
+                .unwrap()
+                .into()
+        };
+        let runtime = Arc::new(
+            Runtime::new(
+                store.clone(),
+                Arc::new(registry),
+                Arc::new(Policy {
+                    approval: false,
+                    version: AtomicUsize::new(1),
+                }),
+                RuntimeConfig::default(),
+            )
+            .unwrap()
+            .with_clock(Arc::new(Clock))
+            .with_mcp(adapter.clone()),
+        );
+        let caller = HostContext::new("alice".into(), &Limits::default()).unwrap();
+        runtime
+            .register_graph(&caller, &result.executable_bytes, &[])
+            .await
+            .unwrap();
+        let engine = ExecutionEngine::launch(
+            runtime.clone(),
+            ExecutionConfig {
+                poll_interval: Duration::from_millis(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let run = runtime
+            .start_run(
+                &caller,
+                result.fingerprint,
+                &BTreeMap::new(),
+                "start",
+                Some(
+                    &htlk_executable::ExecutionLimits::new()
+                        .with_max_mcp_calls(max_calls)
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let view = terminal(&runtime, &caller, &run.run_id).await;
+        assert_eq!(view.header.status, expected_status);
+        let requests = adapter.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), expected_calls);
+        assert!(requests.windows(2).all(|w| w[0] == w[1]));
+        let usage = store
+            .record(
+                &run.run_id,
+                &htlk::runtime::store::RecordKey {
+                    family: htlk::runtime::store::RecordFamily::Usage,
+                    id: "run".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let Value::Map(usage) = usage.payload else {
+            panic!()
+        };
+        assert_eq!(
+            usage.get("calls_spent"),
+            Some(&Value::Integer(expected_calls as i64))
+        );
+        assert_eq!(usage.get("concurrency_reserved"), Some(&Value::Integer(0)));
+        engine.shutdown().await.unwrap();
+    }
 }
 
 async fn terminal(

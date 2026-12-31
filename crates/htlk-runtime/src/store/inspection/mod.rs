@@ -188,6 +188,13 @@ impl Store {
     /// # Errors
     /// Returns database or corrupt store identity failures.
     pub async fn inspection_position(&self) -> Result<StorePosition, StoreError> {
+        if let Some(p) = self.partition()? {
+            let authority = p.storage.authority();
+            return Ok(StorePosition {
+                namespace: authority.namespace().into(),
+                position: authority.watermark().await?.1,
+            });
+        }
         self.connection
             .read(|db| position(db, None))
             .await
@@ -201,6 +208,14 @@ impl Store {
     /// # Errors
     /// Returns invalid negative/future positions, database or corrupt identity failures.
     pub async fn inspection_position_at(&self, number: i64) -> Result<StorePosition, StoreError> {
+        if self.partition()?.is_some() {
+            let mut pin = self.inspection_position().await?;
+            if !(0..=pin.position).contains(&number) {
+                return Err(StoreError::Invalid);
+            }
+            pin.position = number;
+            return Ok(pin);
+        }
         self.connection
             .read(move |db| position(db, Some(number)))
             .await

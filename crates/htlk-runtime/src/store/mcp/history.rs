@@ -9,7 +9,7 @@ impl SqliteStore {
         attempt: Option<crate::identity::AttemptId>,
     ) -> Result<(Vec<Digest>, SecurityLabels), StoreError> {
         if let Some(p) = self.partition()? {
-            p.check_non_mcp(run).await?;
+            p.check_no_callbacks(run).await?;
             return Ok((Vec::new(), SecurityLabels::default()));
         }
         let (run, limits) = (run.clone(), self.config.limits.clone());
@@ -24,7 +24,7 @@ impl SqliteStore {
         run_id: &RunId,
     ) -> Result<(), StoreError> {
         if let Some(p) = self.partition()? {
-            return p.check_non_mcp(run_id).await;
+            return p.check_no_callbacks(run_id).await;
         }
         self.sql_validate_interactions(run_id).await
     }

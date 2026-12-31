@@ -79,6 +79,81 @@ async fn only_fresh_authority_can_publish_or_replay_the_original_recovery_receip
     assert_eq!(counts(&store).await, before);
 }
 
+async fn portable_active() -> (crate::storage::PortableStore, RunLease) {
+    use crate::storage::{PortableStore, codec::Batch};
+    let (source, lease) = active().await;
+    let run = lease.run_id();
+    let storage = PortableStore::ephemeral("recover", Arc::new(At(12)), Limits::default()).unwrap();
+    let mut rows = source.journal(run, 0, 2).await.unwrap().into_iter();
+    let mut batch = |id: &str| Batch {
+        id: id.into(),
+        entries: vec![rows.next().unwrap()],
+    };
+    let (view, _) = storage
+        .create(run.clone(), batch("start"), Default::default())
+        .await
+        .unwrap();
+    view.append(batch("claim"), Default::default())
+        .await
+        .unwrap();
+    (storage, lease)
+}
+
+#[actix::test]
+async fn portable_recovery_receipt_survives_reopen_without_republishing_a_response() {
+    let (storage, lease) = portable_active().await;
+    let open = || Store::portable(storage.clone(), Default::default(), Default::default()).unwrap();
+    let store = open();
+    let mut first = request(&store, &lease).await;
+    first.first = Some((12, response(&first)));
+    assert_eq!(
+        store
+            .commit_graph_response(&lease, first, Arc::new(At(12)))
+            .await,
+        Err(StoreError::Deadline(FailureCode::Timeout))
+    );
+    let mut first = request(&store, &lease).await;
+    first.first = Some((13, response(&first)));
+    let receipt = store
+        .commit_graph_response(&lease, first, Arc::new(At(12)))
+        .await
+        .unwrap();
+    let stale = request(&store, &lease).await;
+    store.renew(&lease, 12, 101).await.unwrap();
+    store.close().await.unwrap();
+    let store = open();
+    let submit = async |r, now| {
+        store
+            .commit_graph_response(&lease, r, Arc::new(At(now)))
+            .await
+    };
+    let before = store.inspection_position().await.unwrap();
+    assert_eq!(submit(stale, 12).await, Err(StoreError::Conflict));
+    let mut foreign = request(&store, &lease).await;
+    foreign.namespace.push('x');
+    assert_eq!(submit(foreign, 12).await, Err(StoreError::Invalid));
+    let mut changed = request(&store, &lease).await;
+    changed.response_digest = Digest::from_bytes([4; 32]);
+    assert_eq!(
+        submit(changed, 12).await,
+        Err(StoreError::IdempotencyConflict)
+    );
+    assert_eq!(
+        submit(request(&store, &lease).await, 12).await.unwrap(),
+        receipt
+    );
+    assert_eq!(
+        submit(request(&store, &lease).await, 101).await,
+        Err(StoreError::Fenced)
+    );
+    assert_eq!(store.inspection_position().await.unwrap(), before);
+    assert_eq!(store.inspection_position_at(4).await.unwrap(), before);
+    assert_eq!(
+        store.inspection_position_at(5).await,
+        Err(StoreError::Invalid)
+    );
+}
+
 #[actix::test]
 async fn malformed_or_provisional_responses_are_not_replay_authority() {
     for provisional in [false, true] {
