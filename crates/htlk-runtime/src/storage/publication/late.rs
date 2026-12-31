@@ -4,7 +4,7 @@ use crate::storage::codec::{reference, text};
 use htlk_executable::cbor;
 
 impl PortableStore {
-    fn late_key(&self, run: &RunId) -> Result<Key> {
+    pub(super) fn late_key(&self, run: &RunId) -> Result<Key> {
         Key::new(
             Domain::Binding,
             &Value::Array(vec![text("late"), text(run.as_str())]),

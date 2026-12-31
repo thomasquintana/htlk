@@ -5,7 +5,7 @@ use super::*;
 use crate::identity::{AttemptId, InvocationId};
 use crate::storage::RunView;
 
-fn owner(state: &ReplayState, limits: &Limits) -> Result<McpOwner> {
+pub(crate) fn owner(state: &ReplayState, limits: &Limits) -> Result<McpOwner> {
     let h = state.header();
     let scope = state
         .record(&RecordKey {

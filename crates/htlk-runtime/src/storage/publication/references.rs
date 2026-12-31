@@ -235,7 +235,7 @@ impl Prepared {
     }
 }
 
-fn referenced(fields: &cbor::Map) -> impl Iterator<Item = &str> {
+pub(super) fn referenced(fields: &cbor::Map) -> impl Iterator<Item = &str> {
     ["inputs", "outputs", "carried", "next"]
         .into_iter()
         .filter_map(|name| match fields.get(name) {

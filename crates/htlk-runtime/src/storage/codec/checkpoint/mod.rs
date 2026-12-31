@@ -88,6 +88,7 @@ impl<'a> Checkpoint<'a> {
         let header = state.header();
         require(self.stream.run == header.run_id)?;
         dependencies.check(state)?;
+        dependencies.check_size(self.limits)?;
         let chain = self.pages(state, dependencies).await?;
         let mut root = self.stream.prefix("htlk.checkpoint").to_vec();
         root.extend([

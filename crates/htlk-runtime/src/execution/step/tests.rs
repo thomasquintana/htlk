@@ -2,6 +2,7 @@
 use super::*;
 mod batching;
 mod cancellation;
+mod checkpoints;
 mod composite;
 pub(in crate::execution) use composite::nested_wait;
 mod coordination;

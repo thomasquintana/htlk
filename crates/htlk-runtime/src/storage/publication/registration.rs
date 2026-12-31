@@ -16,11 +16,11 @@ pub(super) struct Registration {
 }
 
 impl PortableStore {
-    fn registration_key(&self, fp: Digest) -> Result<Key> {
+    pub(super) fn registration_key(&self, fp: Digest) -> Result<Key> {
         Key::new(Domain::Registration, &reference(Some(fp)), &self.limits)
     }
 
-    async fn registration(&self, fp: Digest, object: Digest) -> Result<Registration> {
+    pub(super) async fn registration(&self, fp: Digest, object: Digest) -> Result<Registration> {
         let bytes = self.blobs.get(object, None).await?;
         let data = cbor::decode(&bytes, &self.limits)?;
         let [kind, logical, origin, items] = fields(&data)?;

@@ -42,6 +42,7 @@ pub use inspection::{
     InspectionRunPage, InspectionSnapshot, StorePosition,
 };
 mod mcp;
+pub(crate) use mcp::run_owner;
 pub use mcp::{
     McpInteractionIngress, McpJournalFact, McpLateEvidence, McpLateReply, McpOwnerUsage,
     McpReceivedTask, McpReceivedTaskLimits, McpReceivedTaskPage, McpReceivedTaskResult,

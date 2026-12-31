@@ -16,6 +16,7 @@ use htlk_executable::{
 };
 use std::{collections::BTreeMap, time::Instant};
 
+mod checkpoint;
 mod late;
 mod references;
 mod registration;

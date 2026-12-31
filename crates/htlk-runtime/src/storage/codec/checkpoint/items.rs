@@ -16,6 +16,15 @@ use htlk_executable::{
 };
 
 impl Dependencies {
+    pub(super) fn check_size(&self, limits: &Limits) -> Result<()> {
+        let count = self.origins.len().saturating_add(self.objects.len());
+        require(count.saturating_mul(64) <= limits.max_document_bytes)?;
+        let size = self.objects.keys().fold(0usize, |size, (kind, id)| {
+            size.saturating_add(kind.len()).saturating_add(id.len())
+        });
+        require(size <= limits.max_document_bytes)
+    }
+
     pub(super) fn check(&self, state: &ReplayState) -> Result<()> {
         require(self.origins.contains_key(&state.header().fingerprint))?;
         if let Some(receipt) = state.start_receipt() {

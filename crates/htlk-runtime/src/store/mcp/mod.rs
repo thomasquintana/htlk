@@ -23,6 +23,7 @@ use crate::{
 pub(super) use history::run_metadata;
 use htlk_executable::{JsonDocument, digest::hash_bytes};
 use leases::{authority, host_owner, session_authority};
+pub(crate) use ledger::run_owner;
 mod run;
 mod tasks;
 pub use tasks::*;
