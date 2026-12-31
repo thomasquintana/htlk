@@ -2,6 +2,156 @@ use super::*;
 use crate::store::InspectionRunFilter;
 
 #[tokio::test]
+async fn historical_filters_include_zero_and_reject_invalid_pins_and_ranges() {
+    let store = partition(&["created"]).await;
+    let run = seed("created");
+    let snapshot = store
+        .open_inspection_snapshot(&run.run_id, None)
+        .await
+        .unwrap();
+    let pin = snapshot.position();
+    let list = |since_ms, until_ms, after| {
+        store.inspection_runs(
+            Some(pin),
+            InspectionRunFilter {
+                since_ms,
+                until_ms,
+                run_id: Some(run.run_id.clone()),
+                fingerprint: Some(run.fingerprint),
+                status: Some(RunStatus::Running),
+            },
+            after,
+            1,
+        )
+    };
+    assert_eq!(
+        list(Some(0), Some(0), 0).await.unwrap().runs,
+        [snapshot.header().clone()]
+    );
+    for (start, end, cursor) in [(0, 0, -1), (-1, 0, 0), (0, -1, 0), (1, 0, 0)] {
+        assert_eq!(
+            list(Some(start), Some(end), cursor).await.unwrap_err(),
+            StoreError::Invalid
+        );
+    }
+    for position in [-1, pin.number() + 1] {
+        assert_eq!(
+            store.inspection_position_at(position).await,
+            Err(StoreError::Invalid)
+        );
+    }
+    assert_eq!(
+        store.inspection_journal(&snapshot, -1, 1).await,
+        Err(StoreError::Invalid)
+    );
+    assert!(
+        store
+            .inspection_journal(&snapshot, 1, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .acquire(&run.run_id, "worker".into(), 7, 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        list(Some(0), Some(0), 0).await.unwrap().runs,
+        [snapshot.header().clone()]
+    );
+}
+
+#[tokio::test]
+async fn byte_bounded_header_and_change_pages_resume_at_the_first_unreturned_run() {
+    let names: Vec<_> = (0..10).map(|n| n.to_string().repeat(511)).collect();
+    let input: Vec<_> = names.iter().map(String::as_str).collect();
+    let store = with_limits(
+        &input,
+        Limits {
+            max_document_bytes: 4096,
+            ..Default::default()
+        },
+    )
+    .await;
+    let pin = store.inspection_position().await.unwrap();
+    let mut runs = vec![];
+    let mut changes = vec![];
+    let mut cursor = 0;
+    for _ in 0..=names.len() {
+        let page = store
+            .inspection_runs(Some(&pin), Default::default(), cursor, 10)
+            .await
+            .unwrap();
+        assert!(page.runs.len() < 10);
+        runs.extend(page.runs.into_iter().map(|h| h.run_id));
+        let Some(next) = page.next else {
+            break;
+        };
+        assert!(next > cursor);
+        cursor = next;
+    }
+    cursor = 0;
+    for _ in 0..=names.len() {
+        let page = store
+            .inspection_changes(cursor, Some(&pin), 10)
+            .await
+            .unwrap();
+        assert!(page.len() < 10);
+        let Some(item) = page.last() else {
+            break;
+        };
+        assert!(item.cursor > cursor);
+        cursor = item.cursor;
+        changes.extend(page.into_iter().map(|c| c.run_id));
+    }
+    assert_eq!(
+        runs,
+        names
+            .iter()
+            .map(|name| seed(name).run_id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(changes, runs);
+}
+
+#[tokio::test]
+async fn journal_budget_does_not_advance_beyond_the_last_returned_revision() {
+    let store = with_limits(
+        &["large"],
+        Limits {
+            max_document_bytes: 16384,
+            ..Default::default()
+        },
+    )
+    .await;
+    let run = seed("large").run_id;
+    let lease = store.acquire(&run, "worker".into(), 7, 100).await.unwrap();
+    for (name, prior) in [("one", None), ("two", Some(1)), ("three", Some(2))] {
+        let mut item = write("item", prior, false, 0);
+        item.payload = Value::Bytes(vec![name.as_bytes()[0]; 7000]);
+        store
+            .commit(&lease, transition(name, vec![item], 7))
+            .await
+            .unwrap();
+    }
+    let snapshot = store.open_inspection_snapshot(&run, None).await.unwrap();
+    let records = store
+        .inspection_record_page(&snapshot, RecordFamily::Observation, 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].record.revision, 3);
+    let first = store.inspection_journal(&snapshot, 2, 10).await.unwrap();
+    assert_eq!(first.len(), 2);
+    let last = store
+        .inspection_journal(&snapshot, first[1].sequence, 10)
+        .await
+        .unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].sequence, snapshot.header().sequence);
+}
+
+#[tokio::test]
 async fn historical_records_and_journal_are_isolated_from_later_publications() {
     let store = partition(&["record"]).await;
     let run = seed("record").run_id;

@@ -406,7 +406,6 @@ mod navigation;
 mod tokens;
 mod workflow;
 use access::public_contract;
-use artifacts::cross_run_artifact_contract;
 
 fn portable() -> (Store, crate::storage::PortableStore) {
     struct Clock;
@@ -436,7 +435,7 @@ fn public_sqlite_service_policy_history_and_independent_feeds() {
     actix::System::new().block_on(async {
         let store = Store::in_memory(StoreConfig::default()).await.unwrap();
         public_contract(&store).await;
-        cross_run_artifact_contract(&store).await;
+        artifacts::cross_run(&store, None).await;
     });
 }
 
@@ -460,7 +459,7 @@ fn public_postgres_service_policy_history_and_independent_feeds() {
             .await
             .unwrap();
         public_contract(&store).await;
-        cross_run_artifact_contract(&store).await;
+        artifacts::cross_run(&store, None).await;
         store.close().await.unwrap();
     });
     postgres::Client::connect(&url, postgres::NoTls)
