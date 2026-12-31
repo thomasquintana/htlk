@@ -126,6 +126,47 @@ operation deadlines, deferred-constraint rollback, oversized stored fields, and
 conflicting lookup preimages. Worker tests fill the entire bounded queue and prove
 that abandoned admitted calls run while cancelled capacity waiters do not.
 
+### Portable execution qualification
+
+On Unix, run the worker-kill and competing-coordinator cases without a
+relational execution driver:
+
+```console
+cargo test --locked -p htlk --no-default-features --test runtime_crash --test runtime_stress -- filesystem_workers portable_coordinators
+```
+
+The worker owns the filesystem authority exclusively. The parent waits for
+evidence of a request at the peer, a response entering its postcondition, or a
+committed wait in the worker. It kills the process, waits for exit, then opens
+the partition. Recovery has no adapter. Check the higher fence, unchanged
+normalization evidence, original invocation identities, wait or loop result,
+uncertainty of an unanswered call, peer call count and full journal replay.
+The competition case uses two independent runtime handles over one ephemeral
+authority. Each submits the same 24 keys with one, two and four workers.
+
+For the paired checks run:
+
+```console
+cargo test --locked -p htlk --test runtime_write_batch --test runtime_inspection --test runtime_crash --test runtime_stress
+cargo test --locked -p htlk-runtime --lib -- storage:: store::inspection::tests execution::step::tests
+```
+
+The first command compares SQL and portable decision order and checks that
+batching reduces writes on each path. It exercises denied history and node
+reads as well as dependency causes and selected edges. The second covers
+malformed objects, conflicting revisions, interrupted publication, lost
+acknowledgments, pinned history and independent delivery cursors. For shared
+storage, run the workspace command above with `HTLK_TEST_MINIO_PORT` set to
+the loopback port of a disposable MinIO service configured as in the
+[performance guide](performance.md). Never use an application bucket for
+these tests: conformance and reclamation tests delete objects.
+
+The shared authority test writes marked graph bytes, provenance, journal
+causation, a late response and its protection labels. An independent client
+checks the table inventory and all columns, including binary fields, for those
+markers. The reporting test separately drops the destination during execution
+and rebuilds it from the authoritative feed.
+
 ### PostgreSQL synchronous acknowledgment qualification
 
 `crates/htlk-runtime/tests/postgres_sync_rep.rs` creates its own uniquely named

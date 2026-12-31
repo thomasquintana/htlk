@@ -334,6 +334,26 @@ took 0.18 and 0.17 ms locally, 4.06 and 4.16 ms on the shared partition
 (eight samples per point). These small samples check the read paths, not
 long-term storage growth or a latency guarantee.
 
+### Qualification and cutover
+
+The [paired correctness campaigns](testing.md#portable-execution-qualification)
+exercise cases the timing trials cannot establish. With storage closed, the
+resident reducer completed a producer and its dependent evaluation privately.
+With storage available, single-step and batched executions agreed on decision
+order, skipped dispatches and outputs. Abrupt filesystem worker termination
+preserved the accepted response and left the unanswered unsafe intent
+uncertain. The peer observed one call in each case. Two portable coordinators
+recovered the same run for each duplicate start key. Inspection rejected
+unauthorized reads and the change feed retained its pinned prefix on reopen.
+
+These results support the shared chain improvement and database-free local
+execution. They do **not** establish local throughput parity or a general
+speedup. At the tested concurrency the local chain took about 46 times as
+long at p95 as SQLite. Shared serial throughput also fell by 23%. A deployment
+depending on the old service rates needs a capacity decision before cutover.
+Keep the old store and its compatible runtime available until workloads have
+been drained or explicitly transferred and independently verified.
+
 ## Local baseline: `a3c751a`, 2026-11-19
 
 Release profile, Rust 1.98.0, Apple M4 Max (14 cores, 36 GiB), macOS 26.6.2.
