@@ -1,4 +1,4 @@
-//! Release-mode workload driver for disposable SQLite files and PostgreSQL schemas.
+//! Release-mode workload driver for disposable execution partitions.
 #[allow(dead_code)]
 #[path = "../../tests/support/e2e.rs"]
 mod e2e;
@@ -8,6 +8,7 @@ mod support;
 
 mod capacity;
 mod mixed;
+mod portable;
 mod recovery;
 mod workload;
 
@@ -43,7 +44,7 @@ use workload::Workload;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PAGE: usize = 256;
 const HELP: &str =
-    "performance [--backend sqlite|postgres] [--shape chain|wide|loop|wait|stdio|http|sse]
+    "performance [--backend sqlite|postgres|filesystem|s3] [--shape chain|guards|wide|loop|wait|stdio|http|sse]
   [--nodes 1] [--payload-bytes 16] [--peer-delay-ms 0] [--runs 128] [--warmup 8]
   [--workers 2] [--max-runs 64] [--coordinators 1] [--poll-ms 20] [--observe-ms 10]
   [--concurrency 16 | --rate 0] [--timeout-s 300] [--micro-samples 30]
@@ -93,7 +94,10 @@ impl Config {
         }
         let mut get = |key, default| options.remove(key).unwrap_or(default);
         let backend = get("--backend", "sqlite").to_owned();
-        if !matches!(backend.as_str(), "sqlite" | "postgres") {
+        if !matches!(
+            backend.as_str(),
+            "sqlite" | "postgres" | "filesystem" | "s3"
+        ) {
             return Err("unknown backend".into());
         }
         let shape = get("--shape", "chain");
@@ -206,16 +210,18 @@ impl Config {
 struct Database {
     path: PathBuf,
     settings: Option<PostgresConfig>,
+    portable: Option<portable::Partition>,
 }
 
 impl Database {
-    fn new(config: &Config) -> Result<Self> {
+    async fn new(config: &Config) -> Result<Self> {
         let id = format!(
             "htlk_perf_{}_{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
         let path = config.work_dir.join(&id);
+        let portable = portable::Partition::new(&config.backend, &path, &id).await?;
         let settings = if config.backend == "postgres" {
             let mut settings = PostgresConfig::new(
                 std::env::var("HTLK_PERF_POSTGRES_URL")
@@ -225,13 +231,18 @@ impl Database {
             println!("metadata,postgres_schema,{}", settings.schema);
             Some(settings)
         } else {
-            std::fs::create_dir(&path)?;
+            if portable.is_none() {
+                std::fs::create_dir(&path)?;
+            }
             None
         };
-        Ok(Self { path, settings })
+        Ok(Self { path, settings, portable })
     }
 
     async fn open(&self, initialize: bool) -> Result<Store> {
+        if let Some(partition) = &self.portable {
+            return partition.open(initialize).await;
+        }
         let config = StoreConfig::default();
         Ok(match &self.settings {
             Some(settings) if initialize => PostgresStore::initialize(settings.clone(), config)
@@ -243,7 +254,7 @@ impl Database {
     }
 
     fn sqlite_bytes(&self) -> Result<Option<u64>> {
-        if self.settings.is_some() {
+        if self.settings.is_some() || self.portable.is_some() {
             return Ok(None);
         }
         Ok(Some(
@@ -254,7 +265,7 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        if self.settings.is_none() {
+        if self.settings.is_none() && self.portable.is_none() {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
@@ -561,7 +572,7 @@ async fn measure(config: Config) -> Result<()> {
     {
         return capacity.serve(&config).await;
     }
-    let database = Database::new(&config)?;
+    let database = Database::new(&config).await?;
     let primary = database.open(true).await?;
     // Measure initial persisted SQLite bytes with the WAL checkpointed.
     primary.close().await?;
@@ -798,7 +809,19 @@ async fn measure(config: Config) -> Result<()> {
     // Keep journal reads and output assertions outside the timed interval.
     for s in &submissions {
         let done = completed.get(&s.run).ok_or("missing completion")?;
-        let first = reader.journal(&s.run, 0, 3).await?;
+        let mut first = reader.journal(&s.run, 0, 3).await?;
+        while first.len() < 3
+            && !first
+                .iter()
+                .any(|e| e.event == JournalEvent::OwnershipAcquired)
+        {
+            let after = first.last().ok_or("missing creation")?.sequence;
+            let next = reader.journal(&s.run, after, 3 - first.len()).await?;
+            if next.is_empty() {
+                break;
+            }
+            first.extend(next);
+        }
         let acquired = first
             .iter()
             .find(|entry| entry.event == JournalEvent::OwnershipAcquired)
@@ -855,9 +878,13 @@ async fn measure(config: Config) -> Result<()> {
     if config.recovery_samples > 0 {
         recovery::samples(&database, &reader, registry, &config, graph.fingerprint).await?;
     }
-    let (stored_payload, referenced_payload) = reader.checkpoint_payload_bytes().await?;
-    println!("metadata,checkpoint_stored_bytes,{stored_payload}");
-    println!("metadata,checkpoint_referenced_bytes,{referenced_payload}");
+    if let Some(partition) = &database.portable {
+        partition.report().await?;
+    } else {
+        let (stored_payload, referenced_payload) = reader.checkpoint_payload_bytes().await?;
+        println!("metadata,checkpoint_stored_bytes,{stored_payload}");
+        println!("metadata,checkpoint_referenced_bytes,{referenced_payload}");
+    }
     reader.close().await?;
     let (mut write_operations, mut affected_rows) = (0, 0);
     for (store, before) in stores.into_iter().zip(before) {
@@ -866,8 +893,10 @@ async fn measure(config: Config) -> Result<()> {
         write_operations += after.operations - before.operations;
         affected_rows += after.rows - before.rows;
     }
-    println!("metadata,write_operations,{write_operations}");
-    println!("metadata,affected_rows,{affected_rows}");
+    if database.portable.is_none() {
+        println!("metadata,write_operations,{write_operations}");
+        println!("metadata,affected_rows,{affected_rows}");
+    }
     if let (Some(before), Some(after)) = (initial_bytes, database.sqlite_bytes()?) {
         println!(
             "metadata,sqlite_growth_bytes,{}",

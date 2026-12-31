@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Run the performance driver against filesystem or S3-compatible execution
+  storage, including guard-heavy workloads and provider traffic measurements.
+
 - Check live retention on partition-bound cache hits and after transfers.
   Reject new observation references racing with logical expiry.
 

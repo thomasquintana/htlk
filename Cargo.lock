@@ -1075,12 +1075,14 @@ name = "htlk"
 version = "0.3.0"
 dependencies = [
  "actix",
+ "aws-sdk-s3",
  "htlk-analyzer",
  "htlk-compiler",
  "htlk-executable",
  "htlk-runtime",
  "postgres",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

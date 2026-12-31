@@ -36,6 +36,23 @@ container removes the PostgreSQL test schemas. The optional `--postgres-containe
 queries PostgreSQL statistics through `docker exec`; those statistics require an
 otherwise idle database. The tool does not log the connection string.
 
+For portable execution, use `--backend filesystem` on Unix or `--backend s3`
+for the disposable loopback MinIO fixture (`HTLK_TEST_MINIO_PORT`, bucket
+`htlk-conformance`, test credentials `htlk-test` / `htlk-disposable`) and
+the PostgreSQL authority above. `--backend portable` runs both with the same
+workload settings as their SQLite and PostgreSQL counterparts. Each trial uses
+a new namespace; discard the fixture after the campaign. Use `--cases guards_8`
+for eight skipped nodes and eight status-dependent evaluations. Use
+`--pure-batch-steps 8` to exercise dependent decisions between barriers.
+
+`run_publications` counts accepted physical run boundaries; compare with
+logical journal lengths. Provider counters cover the whole process through
+verification, including warm-up. PUT, HEAD and GET count provider calls before
+SDK retries. Uploaded and downloaded bytes count object bodies; growth counts
+only newly created bodies. Checkpoint and journal bytes classify those bodies
+by the wire tags used in these fixtures. Control metadata, filesystem block
+rounding, replication and transport headers are excluded.
+
 The baseline sweeps worker and coordinator contention, scheduler polling, mixed
 history reads, chain and fan-out/join shapes, loop feedback, host replies, distinct
 16 KiB artifacts, fixed-rate arrivals, and native MCP transport with and without

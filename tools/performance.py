@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 def cases(backend, suite):
-    sqlite = backend == "sqlite"
+    sqlite = backend in ("sqlite", "filesystem")
     common = {"warmup": 8 if sqlite else 4, "micro_samples": 0, "history_samples": 8}
 
     def case(name, runs, **options):
@@ -35,6 +35,7 @@ def cases(backend, suite):
         case("coordinators_2", runs, coordinators=2),
         case("mixed_reads", runs, readers=2),
         case("chain_8", runs // 4, nodes=8, micro_samples=20, **shape_load),
+        case("guards_8", runs // 4, shape="guards", nodes=8, **shape_load),
         case("wide_8", runs // 4, shape="wide", nodes=8, micro_samples=20, **shape_load),
         case("artifact_16k", runs // 2, payload_bytes=16_384, **shape_load),
         case("wait", runs // 3, shape="wait", **shape_load),
@@ -149,7 +150,7 @@ def run_trial(args, backend, name, spec, trial):
     command = [str(args.binary), "--backend", backend, "--work-dir", str(args.output)]
     for key, value in spec.items():
         command += ["--" + key.replace("_", "-"), str(value)]
-    pg = args.postgres_container if backend == "postgres" else None
+    pg = args.postgres_container if backend in ("postgres", "s3") else None
     before = postgres_stats(pg, args.postgres_database) if pg else None
     if pg and args.postgres_statements:
         psql(pg, args.postgres_database, "SELECT pg_stat_statements_reset()")
@@ -214,7 +215,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--binary", type=Path, default=Path("target/release/examples/performance"))
-    parser.add_argument("--backend", choices=["sqlite", "postgres", "both"], default="both")
+    parser.add_argument("--backend", choices=["sqlite", "postgres", "both", "filesystem", "s3", "portable"], default="both")
     parser.add_argument("--suite", choices=["smoke", "baseline", "extended"], default="baseline")
     parser.add_argument("--cases", help="optional comma-separated subset of cases")
     parser.add_argument("--runs", type=int, help="override measured run count per selected trial")
@@ -231,8 +232,12 @@ def main():
         parser.error("--runs must be in 1–100000")
     if args.postgres_statements and not args.postgres_container:
         parser.error("statement profiling requires a disposable --postgres-container")
-    backends = ["sqlite", "postgres"] if args.backend == "both" else [args.backend]
-    if "postgres" in backends and not os.environ.get("HTLK_PERF_POSTGRES_URL"):
+    pairs = {"both": ["sqlite", "postgres"], "portable": ["filesystem", "s3"]}
+    backends = pairs.get(args.backend, [args.backend])
+    if "s3" in backends and not os.environ.get("HTLK_TEST_MINIO_PORT"):
+        parser.error("HTLK_TEST_MINIO_PORT must point to the disposable loopback fixture")
+    shared = bool({"postgres", "s3"}.intersection(backends))
+    if shared and not os.environ.get("HTLK_PERF_POSTGRES_URL"):
         parser.error("HTLK_PERF_POSTGRES_URL must point to a disposable database")
     selected = set(args.cases.split(",")) if args.cases else None
     grid = [(backend, name, spec) for backend in backends for name, spec in cases(backend, args.suite)
@@ -254,7 +259,7 @@ def main():
                "platform": platform.platform(), "cpu_count": os.cpu_count(),
                "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
                "suite": args.suite, "trials": args.trials, "cases": grid}
-    if args.postgres_container and "postgres" in backends:
+    if args.postgres_container and shared:
         context["postgres_settings"] = psql(args.postgres_container, args.postgres_database, """
             SELECT version() UNION ALL SELECT name||'='||setting FROM pg_settings
             WHERE name IN ('fsync','synchronous_commit','full_page_writes','shared_buffers','track_io_timing')
