@@ -46,9 +46,34 @@ pub(in crate::storage) struct Stage {
 struct Pages {
     pending: BTreeMap<Digest, Vec<u8>>,
     bytes: usize,
+    projections: BTreeMap<Digest, Vec<u8>>,
+    projection_bytes: usize,
 }
 
 impl Blobs {
+    // These bodies are never read during preparation. An oversized projection
+    // spills directly to the provider instead of extending the staging budget.
+    pub(super) async fn projection(&self, data: Vec<u8>) -> Result<Digest> {
+        if data.len() > self.limit() {
+            return Err(StoreError::Invalid);
+        }
+        if let Some(stage) = &self.stage {
+            let mut pages = stage.pages.lock().map_err(|_| StoreError::Closed)?;
+            if pages.projections.len() < 4096
+                && data.len() <= 4 * 1024 * 1024 - pages.projection_bytes
+            {
+                let id = hash_bytes(&data);
+                stage.check(id)?;
+                if !pages.projections.contains_key(&id) {
+                    pages.projection_bytes += data.len();
+                    pages.projections.insert(id, data);
+                }
+                return Ok(id);
+            }
+        }
+        Ok(self.put(data).await?)
+    }
+
     pub(in crate::storage) async fn index_page(&self, id: Digest) -> Result<Vec<u8>> {
         if let Some(stage) = &self.stage
             && let Some(data) = stage
@@ -99,8 +124,20 @@ impl Blobs {
             return Ok(());
         };
         let pages = std::mem::take(&mut *stage.pages.lock().map_err(|_| StoreError::Closed)?);
-        for (id, page) in pages.pending {
-            require(self.put(page).await? == id)?;
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut bodies = pages.projections.into_iter().chain(pages.pending);
+        loop {
+            while tasks.len() < 8 {
+                let Some((id, bytes)) = bodies.next() else {
+                    break;
+                };
+                let blobs = self.clone();
+                tasks.spawn(async move { require(blobs.put(bytes).await? == id) });
+            }
+            let Some(result) = tasks.join_next().await else {
+                break;
+            };
+            result.map_err(|_| StoreError::Closed)??;
         }
         Ok(())
     }

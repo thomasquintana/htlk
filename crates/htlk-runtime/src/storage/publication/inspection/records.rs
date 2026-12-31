@@ -23,7 +23,7 @@ impl Prepared {
             let id = hash_bytes(&name);
             if *new {
                 cursor += 1;
-                store.blobs.put(name).await?;
+                store.blobs.projection(name).await?;
                 let ordinal = format!("{cursor:019}");
                 let order = IndexKey::Evidence(key.family.as_str(), &ordinal);
                 root = index.insert(Some(root), order, id).await?;
@@ -47,7 +47,9 @@ impl PortableStore {
             Value::Bool(record.final_record),
             record.payload.clone(),
         ]);
-        Ok(self.blobs.put(cbor::encode(&data, &self.limits)?).await?)
+        self.blobs
+            .projection(cbor::encode(&data, &self.limits)?)
+            .await
     }
 
     pub(crate) async fn selected_record(

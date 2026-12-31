@@ -8,6 +8,9 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Changed
 
+- Upload independent inspection records and index pages in bounded parallel
+  groups before sealing each portable manifest.
+
 - Group waiting local authority publications behind a single durable pointer
   update. Preserve individual fences, receipt identities and inspection order.
 

@@ -36,7 +36,10 @@ impl Prepared {
             encode_header(&self.state),
             Array(keys),
         ]);
-        let object = store.blobs.put(cbor::encode(&data, &store.limits)?).await?;
+        let object = store
+            .blobs
+            .projection(cbor::encode(&data, &store.limits)?)
+            .await?;
         index
             .project(Some(root), "inspection", "boundary", object)
             .await

@@ -5,6 +5,78 @@ use crate::storage::{
 };
 use tokio::sync::Notify;
 
+struct BlockedUploads {
+    backend: MemoryBlobs,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl BlobProvider for BlockedUploads {
+    fn durability(&self) -> Durability {
+        self.backend.durability()
+    }
+
+    fn create<'a>(&'a self, key: &'a BlobKey, bytes: Vec<u8>) -> Transfer<'a, Creation> {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            self.backend.create(key, bytes).await
+        })
+    }
+
+    fn length<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, u64> {
+        self.backend.length(key)
+    }
+
+    fn read<'a>(&'a self, key: &'a BlobKey, sink: &'a mut BlobSink) -> Transfer<'a, ()> {
+        self.backend.read(key, sink)
+    }
+
+    fn remove<'a>(&'a self, key: &'a BlobKey) -> Transfer<'a, ()> {
+        self.backend.remove(key)
+    }
+}
+
+#[tokio::test]
+async fn a_slow_upload_cannot_serialize_or_unbound_the_projection_queue() {
+    use tokio::sync::Semaphore;
+    let backend = Arc::new(BlockedUploads {
+        backend: MemoryBlobs::default(),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let authority = ExecutionAuthority::ephemeral("uploads", Arc::new(Fixed)).unwrap();
+    let blobs = Blobs::new("uploads", backend.clone(), 64).unwrap();
+    let store = PortableStore::bind(authority, blobs, Limits::default()).unwrap();
+    let staged = store.stage().await.unwrap();
+    for i in 0..20 {
+        staged.blobs.projection(vec![i]).await.unwrap();
+        staged.blobs.projection(vec![i]).await.unwrap();
+    }
+    assert!(staged.blobs.projection(vec![0; 65]).await.is_err());
+    let writer = tokio::spawn(async move { staged.blobs.flush_indexes().await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        backend.entered.acquire_many(8),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    tokio::task::yield_now().await;
+    assert_eq!(backend.entered.available_permits(), 0);
+    assert_eq!(store.authority.watermark().await.unwrap(), (0, 0));
+    backend.release.add_permits(40);
+    writer.await.unwrap().unwrap();
+    assert_eq!(backend.entered.available_permits(), 12);
+    for i in 0..20 {
+        assert_eq!(
+            store.blobs.get(hash_bytes(&[i]), Some(1)).await.unwrap(),
+            [i]
+        );
+    }
+}
+
 struct Paused {
     backend: Arc<dyn BlobProvider>,
     started: Notify,
