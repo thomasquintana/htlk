@@ -1,0 +1,189 @@
+use super::*;
+use crate::{
+    clock::CoordinatorClock,
+    storage::codec::{reference, text},
+    store::{JournalEntry, JournalEvent, RecordFamily, RecordKey},
+};
+use htlk_executable::cbor::{
+    Map,
+    Value::{Array, Bool, Integer, Null},
+};
+use std::sync::Arc;
+
+struct Fixed;
+
+impl CoordinatorClock for Fixed {
+    fn now_ms(&self) -> std::result::Result<i64, crate::failure::RuntimeFailure> {
+        Ok(20)
+    }
+}
+
+fn run() -> RunId {
+    RunId::new("run".into(), &Limits::default()).unwrap()
+}
+
+fn entry(sequence: i64, event: JournalEvent, payload: Value) -> JournalEntry {
+    JournalEntry {
+        sequence,
+        run_id: run(),
+        event,
+        record_version: "0.1",
+        actor: "owner".into(),
+        timestamp_ms: 10,
+        causation: "ownership".into(),
+        command_id: (event == JournalEvent::RecordsCommitted).then(|| sequence.to_string()),
+        payload,
+    }
+}
+
+fn batch(entry: JournalEntry) -> Batch {
+    Batch {
+        id: entry.sequence.to_string(),
+        entries: vec![entry],
+    }
+}
+
+fn decision(sequence: i64, previous: Value, final_record: bool) -> JournalEntry {
+    let write = Array(vec![
+        text("usage"),
+        text("count"),
+        previous,
+        Bool(final_record),
+        Integer(sequence),
+    ]);
+    let body = Array(vec![Array(vec![write]), Null, Null, Null]);
+    entry(
+        sequence,
+        JournalEvent::RecordsCommitted,
+        Array(vec![text("owner"), Integer(1), body]),
+    )
+}
+
+async fn start(store: &PortableStore) -> RunView {
+    let creation = batch(entry(
+        1,
+        JournalEvent::RunCreated,
+        Array(vec![
+            reference(Some(hash_bytes(b"graph"))),
+            reference(Some(hash_bytes(b"scope"))),
+        ]),
+    ));
+    let (view, r) = store
+        .create(run(), creation.clone(), PublicationWindow::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .create(run(), creation, PublicationWindow::default())
+            .await
+            .unwrap()
+            .1,
+        r
+    );
+    let acquire = batch(entry(
+        2,
+        JournalEvent::OwnershipAcquired,
+        Array(vec![text("owner"), Integer(1), Integer(100)]),
+    ));
+    view.append(acquire, PublicationWindow::default())
+        .await
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn one_position_for_two_revisions_and_no_partial_visibility_on_rejection() {
+    let store = PortableStore::ephemeral("ns", Arc::new(Fixed), Limits::default()).unwrap();
+    let view = start(&store).await;
+    let stale = store.open(run(), 2).await.unwrap();
+    let mut bad = batch(decision(3, Null, false));
+    bad.entries.push(decision(4, Integer(2), true));
+    assert!(
+        view.append(bad, PublicationWindow::default())
+            .await
+            .is_err()
+    );
+    let view = store.open(run(), 2).await.unwrap();
+    assert_eq!(view.state().records().count(), 0);
+    let mut good = batch(decision(3, Null, false));
+    good.entries.push(decision(4, Integer(1), true));
+    let (committed, receipt) = view
+        .append(good, PublicationWindow::default())
+        .await
+        .unwrap();
+    assert_eq!((receipt.position, committed.manifest.through), (3, 4));
+    let mut raced = batch(decision(3, Null, true));
+    raced.id = "raced".into();
+    assert!(matches!(
+        stale.append(raced, PublicationWindow::default()).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(
+        committed
+            .append(
+                batch(decision(5, Integer(2), true)),
+                PublicationWindow::default()
+            )
+            .await
+            .is_err()
+    );
+    let recovered = store.open(run(), 3).await.unwrap();
+    let key = RecordKey {
+        family: RecordFamily::Usage,
+        id: "count".into(),
+    };
+    let saved = recovered.state().record(&key).unwrap();
+    assert_eq!((saved.revision, &saved.payload), (2, &Integer(4)));
+    assert!(saved.final_record);
+    let head = recovered.manifest();
+    let index = Index::new(&head.stream, store.blobs(), &store.limits, 64, 32).unwrap();
+    for revision in 1..=2 {
+        assert_eq!(
+            index
+                .get(head.index, IndexKey::Record(&key, revision))
+                .await
+                .unwrap(),
+            Some(head.segment)
+        );
+    }
+}
+
+#[tokio::test]
+async fn acceptance_uses_current_time_not_preparation_time_and_rejects_missing_producers() {
+    let store = PortableStore::ephemeral("ns", Arc::new(Fixed), Limits::default()).unwrap();
+    let view = start(&store).await;
+    let wait = Value::Map(
+        Map::try_from_entries(vec![
+            ("state".into(), text("accepted")),
+            ("expires_at".into(), Integer(20)),
+        ])
+        .unwrap(),
+    );
+    let commit = |family, payload| {
+        let write = Array(vec![
+            text(family),
+            text("proposed"),
+            Null,
+            Bool(true),
+            payload,
+        ]);
+        let body = Array(vec![Array(vec![write]), Null, Null, Null]);
+        batch(entry(
+            3,
+            JournalEvent::RecordsCommitted,
+            Array(vec![text("owner"), Integer(1), body]),
+        ))
+    };
+    assert!(matches!(
+        view.append(commit("wait", wait), PublicationWindow::default())
+            .await,
+        Err(StoreError::Fenced)
+    ));
+    let view = store.open(run(), 2).await.unwrap();
+    assert!(
+        view.append(commit("artifact", Null), PublicationWindow::default())
+            .await
+            .is_err()
+    );
+    assert_eq!(store.open(run(), 2).await.unwrap().manifest.through, 2);
+}

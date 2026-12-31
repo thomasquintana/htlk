@@ -90,6 +90,8 @@ pub struct Head {
 pub enum Ownership {
     /// Only for a fact without an active lease or a first publication.
     Unowned,
+    /// Append only terminal evidence to an already final, pinned run.
+    TerminalEvidence,
     /// Claim eligible work and increment the fence.
     Acquire {
         /// New owner.
@@ -195,6 +197,7 @@ trait Backend: Send + Sync {
 /// run off the async worker. A cancelled publication may still commit.
 #[derive(Clone)]
 pub struct ExecutionAuthority {
+    pub(super) durable: bool,
     namespace: Arc<str>,
     backend: Arc<dyn Backend>,
     clock: Arc<dyn CoordinatorClock>,
@@ -206,7 +209,9 @@ impl ExecutionAuthority {
     /// # Errors
     /// Returns invalid for a nonportable namespace.
     pub fn ephemeral(namespace: &str, clock: Arc<dyn CoordinatorClock>) -> Result<Self> {
-        Self::bind(namespace, Arc::new(Mutex::<View>::default()), clock)
+        let mut result = Self::bind(namespace, Arc::new(Mutex::<View>::default()), clock)?;
+        result.durable = false;
+        Ok(result)
     }
 
     fn bind(
@@ -218,6 +223,7 @@ impl ExecutionAuthority {
             return Err(StoreError::Invalid);
         }
         Ok(Self {
+            durable: true,
             namespace: namespace.into(),
             backend,
             clock,

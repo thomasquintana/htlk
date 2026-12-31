@@ -83,13 +83,7 @@ impl ExecutionAuthority {
 impl Local {
     fn open(root: PathBuf, namespace: String, create: bool) -> Result<Self> {
         let root = std::path::absolute(root).map_err(io_error)?;
-        if create {
-            fs::create_dir(&root).map_err(io_error)?;
-            sync_parent(&root)?;
-        }
-        require(root.symlink_metadata().map_err(io_error)?.is_dir())?;
-        let directory = File::open(&root).map_err(io_error)?;
-        directory.try_lock().map_err(|_| StoreError::Conflict)?;
+        let directory = lock_directory(&root, create)?;
         let local = Self {
             root,
             directory,
@@ -224,6 +218,17 @@ fn check(view: &View, serial: i64, commit: &Commit) -> Result<()> {
 
 fn name(serial: i64) -> String {
     format!("{serial:019}.cbor")
+}
+
+fn lock_directory(root: &Path, create: bool) -> Result<File> {
+    if create {
+        fs::create_dir(root).map_err(io_error)?;
+        sync_parent(root)?;
+    }
+    require(root.symlink_metadata().map_err(io_error)?.is_dir())?;
+    let directory = File::open(root).map_err(io_error)?;
+    directory.try_lock().map_err(|_| StoreError::Conflict)?;
+    Ok(directory)
 }
 
 fn sync_parent(root: &Path) -> Result<()> {

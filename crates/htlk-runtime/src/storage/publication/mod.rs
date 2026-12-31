@@ -1,0 +1,330 @@
+//! Verified immutable preparation followed by fenced reference publication.
+use super::{
+    Blobs, Durability,
+    authority::{
+        Change, Domain, ExecutionAuthority, Head, Key, Ownership, Publication, Receipt, Request,
+    },
+    codec::{Batch, Checkpoint, Index, IndexKey, Manifest, Segment, Stream, require},
+};
+use crate::{
+    identity::RunId,
+    store::{ReplayState, StoreError},
+};
+use htlk_executable::{
+    cbor::{Limits, Value},
+    digest::{Digest, hash_bytes},
+};
+use std::{collections::BTreeMap, time::Instant};
+
+mod references;
+#[cfg(test)]
+mod tests;
+mod validation;
+use validation::Validation;
+type Result<T> = std::result::Result<T, StoreError>;
+
+/// Application-selected admission window, independently checked at publication.
+#[derive(Clone, Copy, Default)]
+pub struct PublicationWindow {
+    /// Exclusive coordinator timestamp.
+    pub deadline_ms: Option<i64>,
+    /// Exclusive local processing deadline.
+    pub processing: Option<Instant>,
+}
+
+/// Durable portable bytes and their unique coordination partition.
+#[derive(Clone)]
+pub struct PortableStore {
+    authority: ExecutionAuthority,
+    blobs: Blobs,
+    limits: Limits,
+}
+
+/// A verified committed context, bound to its originating authority. Consumed
+/// during publication so a rejected speculative successor cannot be reused.
+pub struct RunView {
+    store: PortableStore,
+    head: Head,
+    manifest: Manifest,
+    state: ReplayState,
+}
+
+impl RunView {
+    /// Exact pinned history.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Accepted decision state, never a live grant.
+    pub fn state(&self) -> &ReplayState {
+        &self.state
+    }
+
+    /// Validate against this committed state, upload, and compare the exact
+    /// predecessor again at publication. On failure reacquire a fresh view.
+    ///
+    /// # Errors
+    /// Invalid revisions, fences, deadlines, references or uncertain durability.
+    pub async fn append(self, batch: Batch, window: PublicationWindow) -> Result<(Self, Receipt)> {
+        let stream = self.manifest.stream.clone();
+        self.store
+            .publish(
+                stream,
+                Some((self.head, self.manifest, self.state)),
+                batch,
+                window,
+            )
+            .await
+    }
+}
+
+impl PortableStore {
+    /// Bind a durable provider to an authority. Ephemeral providers are accepted
+    /// only by the explicit test constructor.
+    ///
+    /// # Errors
+    /// Rejects namespace mismatch or insufficient persistence.
+    pub fn new(authority: ExecutionAuthority, blobs: Blobs, limits: Limits) -> Result<Self> {
+        if blobs.durability() != Durability::Durable || !authority.durable {
+            return Err(StoreError::Invalid);
+        }
+        Self::bind(authority, blobs, limits)
+    }
+
+    fn bind(authority: ExecutionAuthority, blobs: Blobs, limits: Limits) -> Result<Self> {
+        if *blobs.namespace != *authority.namespace() {
+            return Err(StoreError::Invalid);
+        }
+        Ok(Self { authority, blobs, limits })
+    }
+
+    /// Isolated nonpersistent storage for conformance testing.
+    ///
+    /// # Errors
+    /// Invalid namespace or budgets.
+    pub fn ephemeral(
+        namespace: &str,
+        clock: std::sync::Arc<dyn crate::clock::CoordinatorClock>,
+        limits: Limits,
+    ) -> Result<Self> {
+        let authority = ExecutionAuthority::ephemeral(namespace, clock)?;
+        let blobs = Blobs::new(
+            namespace,
+            std::sync::Arc::new(super::MemoryBlobs::default()),
+            limits.max_document_bytes,
+        )?;
+        Self::bind(authority, blobs, limits)
+    }
+
+    /// Object writer for verified immutable dependencies.
+    pub fn blobs(&self) -> &Blobs {
+        &self.blobs
+    }
+
+    fn stream(&self, run: RunId) -> Stream {
+        Stream {
+            namespace: self.authority.namespace().into(),
+            run,
+        }
+    }
+
+    /// Start an unowned run with its complete creation batch.
+    ///
+    /// # Errors
+    /// Rejects malformed creation or conflicts with a previous run.
+    pub async fn create(
+        &self,
+        run: RunId,
+        batch: Batch,
+        window: PublicationWindow,
+    ) -> Result<(RunView, Receipt)> {
+        self.publish(self.stream(run), None, batch, window).await
+    }
+
+    /// Read an authoritative head and recover its exact state, without claiming
+    /// the lease or dispatching. Limits bound the committed suffix to replay.
+    ///
+    /// # Errors
+    /// Missing or incompatible history, damaged state or resource limits.
+    pub async fn open(&self, run: RunId, max_segments: usize) -> Result<RunView> {
+        let stream = self.stream(run);
+        let key = self.run_key(&stream)?;
+        let head = self.authority.head(key).await?.ok_or(StoreError::Missing)?;
+        let manifest = self.load(&stream, head).await?;
+        let codec = Checkpoint::new(&stream, &self.blobs, &self.limits, 4096, 65536)?;
+        let state = codec.replay(&manifest, max_segments).await?;
+        validation::verify_owner(head, &state)?;
+        Ok(RunView {
+            store: self.clone(),
+            head,
+            manifest,
+            state,
+        })
+    }
+
+    fn run_key(&self, stream: &Stream) -> Result<Key> {
+        Key::new(
+            Domain::Run,
+            &Value::Text(stream.run.to_string()),
+            &self.limits,
+        )
+    }
+
+    async fn load(&self, stream: &Stream, head: Head) -> Result<Manifest> {
+        let bytes = self.blobs.get(head.object, None).await?;
+        let manifest = Manifest::decode(stream, &bytes, &self.limits)?;
+        require(manifest.generation == head.generation)?;
+        Ok(manifest)
+    }
+
+    async fn publish(
+        &self,
+        stream: Stream,
+        base: Option<(Head, Manifest, ReplayState)>,
+        batch: Batch,
+        window: PublicationWindow,
+    ) -> Result<(RunView, Receipt)> {
+        let previous = base.as_ref().map(|(_, m, _)| m.segment);
+        let segment = Segment {
+            stream,
+            previous,
+            batches: vec![batch],
+        };
+        let data = segment.encode(&self.limits)?;
+        let mut prepared = Prepared::new(self, &segment, hash_bytes(&data), base, window)?;
+        self.blobs.put(data).await?;
+        prepared.index(self, &segment).await?;
+        let object = self
+            .blobs
+            .put(prepared.manifest.encode(&self.limits)?)
+            .await?;
+        prepared.accept(self, object).await
+    }
+}
+
+struct Prepared {
+    manifest: Manifest,
+    state: ReplayState,
+    proposal: Publication,
+    key: Key,
+    expected: Option<Head>,
+    ownership: Ownership,
+}
+
+impl Prepared {
+    fn new(
+        store: &PortableStore,
+        segment: &Segment,
+        id: Digest,
+        base: Option<(Head, Manifest, ReplayState)>,
+        window: PublicationWindow,
+    ) -> Result<Self> {
+        let key = store.run_key(&segment.stream)?;
+        let batch = &segment.batches[0];
+        let request = request(key, &batch.id, id, &store.limits)?;
+        let (expected, prior, state) = match base {
+            Some((head, m, state)) => (Some(head), Some(m), Some(state)),
+            None => (None, None, None),
+        };
+        let validation = Validation::apply(state, batch, &store.limits, window)?;
+        let state = validation.state;
+        let header = state.header();
+        let manifest = Manifest {
+            stream: segment.stream.clone(),
+            generation: expected
+                .map_or(0, |h| h.generation)
+                .checked_add(1)
+                .ok_or(StoreError::Invalid)?,
+            previous: expected.map(|h| h.object),
+            fingerprint: header.fingerprint,
+            root: header.root_scope,
+            status: header.status,
+            timestamp_ms: header.last_time_ms,
+            through: header.sequence,
+            segment: id,
+            checkpoint: prior.as_ref().and_then(|m| m.checkpoint),
+            index: prior.map_or(id, |m| m.index),
+        };
+        let proposal = Publication {
+            request,
+            observed_ms: header.last_time_ms,
+            deadline_ms: validation.window.deadline_ms,
+            processing: validation.window.processing,
+            changes: BTreeMap::new(),
+        };
+        Ok(Self {
+            manifest,
+            state,
+            proposal,
+            key,
+            expected,
+            ownership: validation.ownership,
+        })
+    }
+
+    async fn index(&mut self, store: &PortableStore, segment: &Segment) -> Result<()> {
+        let stream = &segment.stream;
+        let index = Index::new(stream, &store.blobs, &store.limits, 64, 32)?;
+        let prior = self.expected.map(|_| self.manifest.index);
+        let mut root = index
+            .insert(
+                prior,
+                IndexKey::Journal(self.manifest.through),
+                self.manifest.segment,
+            )
+            .await?;
+        for entry in &segment.batches[0].entries {
+            root = self.index_entry(store, &index, root, entry).await?;
+        }
+        self.manifest.index = root;
+        Ok(())
+    }
+
+    async fn accept(mut self, store: &PortableStore, object: Digest) -> Result<(RunView, Receipt)> {
+        let change = Change {
+            expected: self.expected,
+            ownership: self.ownership,
+            object,
+        };
+        self.proposal.changes.insert(self.key, change);
+        let request = self.proposal.request;
+        let receipt = match store.authority.publish(self.proposal).await {
+            Err(StoreError::CommitUnknown) => store
+                .authority
+                .reconcile(request)
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?
+                .ok_or(StoreError::CommitUnknown)?,
+            result => result?,
+        };
+        let header = self.state.header();
+        let head = Head {
+            object,
+            generation: self.manifest.generation,
+            fence: header.fence,
+            owner: header.owner.as_deref().map(validation::owner),
+            eligible_ms: self.state.eligible_at_ms(),
+        };
+        Ok((
+            RunView {
+                store: store.clone(),
+                head,
+                manifest: self.manifest,
+                state: self.state,
+            },
+            receipt,
+        ))
+    }
+}
+
+fn request(key: Key, id: &str, digest: Digest, limits: &Limits) -> Result<Request> {
+    let identity = Value::Array(vec![
+        Value::Text("run".into()),
+        Value::Text(key.id.to_string()),
+        Value::Text(id.into()),
+    ]);
+    Ok(Request {
+        id: Key::new(Domain::Binding, &identity, limits)?.id,
+        digest,
+    })
+}

@@ -93,6 +93,7 @@ fn next(change: &Change, now: i64) -> Result<Head> {
     head.object = change.object;
     match change.ownership {
         Ownership::Unowned if head.owner.is_none() => {},
+        Ownership::TerminalEvidence if change.expected.is_some() => {},
         Ownership::Acquire { owner, until_ms } if now >= head.eligible_ms && until_ms > now => {
             head.fence = increment(head.fence)?;
             head.owner = Some(owner);
