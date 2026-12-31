@@ -86,7 +86,7 @@ pub(super) async fn journal(
             .flat_map(|b| b.entries)
             .filter(|e| e.sequence >= start)
         {
-            require(entry.sequence == after + 1 && entry.sequence <= m.through)?;
+            check_sequence(after, entry.sequence, m.through)?;
             if !budget.add(&entry_value(&entry))? {
                 return Ok(result);
             }
@@ -96,8 +96,13 @@ pub(super) async fn journal(
                 return Ok(result);
             }
         }
+        require(after >= start)?;
     }
     Ok(result)
+}
+
+fn check_sequence(after: i64, sequence: i64, through: i64) -> Result<(), StoreError> {
+    require(after.checked_add(1) == Some(sequence) && sequence <= through)
 }
 
 fn entry_value(e: &JournalEntry) -> Value {
@@ -172,16 +177,18 @@ pub(super) async fn changes(
             .authority()
             .history(History::Changed(start), pin.position)
             .await?;
-        let exhausted = page.len() < 128;
+        let size = page.len();
         for row in page {
+            require(row.ordinal > start)?;
             let (header, keys) = store.inspect_boundary(row).await?;
             if out.full(row, header, keys)? {
                 return Ok(out.result);
             }
             start = row.ordinal;
         }
-        if exhausted {
-            return Ok(out.result);
+        match size {
+            128 => continue,
+            _ => return Ok(out.result),
         }
     }
 }

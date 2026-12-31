@@ -63,6 +63,8 @@ fn identity(key: &RecordKey) -> Value {
 }
 
 mod records;
+#[cfg(test)]
+mod tests;
 
 impl PortableStore {
     pub(crate) async fn at_position(&self, run: &RunId, position: i64) -> Result<Boundary> {

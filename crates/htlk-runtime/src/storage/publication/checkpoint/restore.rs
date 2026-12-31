@@ -2,6 +2,8 @@
 //! retention, provider sessions and work accounting are rechecked on acquisition.
 use super::*;
 use crate::{storage::codec::Snapshot, store::OwnerProjection};
+#[cfg(test)]
+mod tests;
 
 impl PortableStore {
     pub(in crate::storage::publication) async fn restore(
