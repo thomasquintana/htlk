@@ -164,6 +164,22 @@ fn publication(n: u8, expected: Option<Head>, ownership: Ownership) -> Publicati
 }
 
 #[tokio::test]
+async fn durable_time_bounds_worker_observations_independently_of_clock_rollback() {
+    let clock = Arc::new(Time(AtomicI64::new(10)));
+    let authority = ExecutionAuthority::ephemeral("ns", clock.clone()).unwrap();
+    authority
+        .publish(publication(1, None, Ownership::Unowned))
+        .await
+        .unwrap();
+    clock.0.store(3, Ordering::SeqCst);
+    assert_eq!(authority.now(10).await, Ok(10));
+    assert_eq!(authority.now(11).await, Err(StoreError::Invalid));
+    assert_eq!(authority.now(-1).await, Err(StoreError::Invalid));
+    clock.0.store(-1, Ordering::SeqCst);
+    assert_eq!(authority.now(0).await, Err(StoreError::Invalid));
+}
+
+#[tokio::test]
 async fn session_facts_require_a_current_lease_without_advancing_run_visibility() {
     let clock = Arc::new(Time::default());
     let authority = ExecutionAuthority::ephemeral("ns", clock.clone()).unwrap();
