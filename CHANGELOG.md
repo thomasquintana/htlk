@@ -8,6 +8,26 @@ User-visible changes and compatibility boundaries are recorded here, following
 
 ### Added
 
+- Fresh split SQLite files use layout 22. Current and historical checkpoints
+  can read canonical payload bytes directly from their journal entries.
+  Existing split files retain layout 20 or 21. Older binaries cannot open
+  layout 22. Recompile graphs for the updated native identity.
+
+- Fresh split SQLite execution files share record identities between
+  checkpoints and inspection. Layout 21 requires the updated runtime.
+  Existing layout 20 files keep their original format when reopened.
+
+- An authorized inspector can start a change feed at a run's creation
+  commit, skipping earlier store history when initializing a new consumer.
+
+- Local execution batches can reuse successful artifact integrity checks
+  for identical bytes and bounds. Reads still check current access and
+  retention. Each expression decodes the selected bytes afresh.
+
+- Fresh split SQLite execution stores use 2 KiB pages. Automatic checkpoints
+  target 16 MiB of page data on each connection. Existing files retain their
+  page size. Commits still use full synchronization.
+
 - `Runtime::with_tuning` sets inspection and extension attempt counts, the
   batch step ceiling, scheduling slice and guard index allowance.
 - Split execution and management stores accept independent `StoreOptions`
@@ -23,6 +43,11 @@ User-visible changes and compatibility boundaries are recorded here, following
   consuming execution outbox notices or exposing inputs and outputs.
 
 ### Changed
+
+- Node inspection selects only the incoming guards, input bindings and
+  attempt responses for the requested invocation. Unrelated records in
+  those families no longer consume its projection budget. Full run
+  inspection still checks each family. Recompile for the new native identity.
 
 - Local batches now support up to 64 decisions under one processing grant.
   The default remains one. Larger commits keep separate journal entries and

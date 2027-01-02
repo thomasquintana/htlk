@@ -2,6 +2,8 @@
 use super::*;
 
 const APPLICATION: i64 = 0x48544c52;
+const SHARED_KEYS_VERSION: i64 = 21;
+const RANGE_VERSION: i64 = 22;
 
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -86,8 +88,7 @@ impl ExecutionStore {
             .call(move |db| {
                 setup(db)?;
                 db.stable_execution_plans()?;
-                let binding = identity(db, expected.as_deref())?;
-                schema::wal(db)?;
+                let binding = configure_execution(db, expected.as_deref())?;
                 Ok::<_, StoreError>(binding)
             })
             .await
@@ -130,9 +131,35 @@ impl std::ops::Deref for ExecutionStore {
     }
 }
 
+fn configure_execution(
+    db: &mut db::Connection,
+    expected: Option<&str>,
+) -> Result<Binding, StoreError> {
+    if expected.is_some() && db.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))? == 0
+    {
+        // A scattered index update logs the whole page. Choose the size
+        // before the first schema write, never rebuild a file.
+        db.pragma_update(None, "page_size", 2048_i64)?;
+    }
+    let binding = identity(db, expected)?;
+    schema::wal(db)?;
+    // Repeatedly dirty index pages can share one main-file write. Keep the
+    // target in page bytes on every connection, including older databases.
+    // This only changes passive checkpoint cadence. FULL still syncs every
+    // commit, and active readers or large transactions may grow the WAL.
+    const TARGET: i64 = 16 * 1024 * 1024;
+    let page: i64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    if !(512..=65536).contains(&page) {
+        return Err(StoreError::Schema);
+    }
+    db.pragma_update(None, "wal_autocheckpoint", TARGET / page)?;
+    Ok(binding)
+}
+
 fn identity(db: &mut db::Connection, expected: Option<&str>) -> Result<Binding, StoreError> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    layout(&tx, expected)?;
+    let selected = layout(&tx, expected)?;
+    check_catalog(&tx, selected)?;
     let binding = tx.query_row(
         "SELECT r.namespace,b.management FROM runtime_identity r JOIN execution_binding b
          ON r.singleton=b.singleton WHERE r.singleton=1",
@@ -146,17 +173,48 @@ fn identity(db: &mut db::Connection, expected: Option<&str>) -> Result<Binding, 
     )?;
     check(&binding, expected)?;
     tx.commit()?;
+    db.use_layout(selected)?;
     Ok(binding)
 }
 
-fn layout(tx: &db::Transaction<'_>, expected: Option<&str>) -> Result<(), StoreError> {
+fn layout(tx: &db::Transaction<'_>, expected: Option<&str>) -> Result<schema::Layout, StoreError> {
     let app: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match (app, version, expected) {
-        (0, 0, Some(id)) => create(tx, id),
-        (APPLICATION, SCHEMA_VERSION, _) => Ok(()),
+        (0, 0, Some(id)) => {
+            create(tx, id)?;
+            Ok(schema::Layout::Ranges)
+        },
+        (APPLICATION, SCHEMA_VERSION, _) => Ok(schema::Layout::Separate),
+        (APPLICATION, SHARED_KEYS_VERSION, _) => Ok(schema::Layout::Shared),
+        (APPLICATION, RANGE_VERSION, _) => Ok(schema::Layout::Ranges),
         _ => Err(StoreError::Schema),
     }
+}
+
+fn check_catalog(tx: &db::Transaction<'_>, selected: schema::Layout) -> Result<(), StoreError> {
+    let ranged: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pinned_values' AND type='view')",
+        [],
+        |r| r.get(0),
+    )?;
+    if ranged != (selected == schema::Layout::Ranges) {
+        return Err(StoreError::Schema);
+    }
+    let kind = if selected != schema::Layout::Separate {
+        "view"
+    } else {
+        "table"
+    };
+    let valid: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='inspection_record_keys' AND type=?1)",
+        [kind],
+        |row| row.get(0),
+    )?;
+    if !valid {
+        return Err(StoreError::Schema);
+    }
+    Ok(())
 }
 
 fn check(binding: &Binding, expected: Option<&str>) -> Result<(), StoreError> {
@@ -170,7 +228,8 @@ fn check(binding: &Binding, expected: Option<&str>) -> Result<(), StoreError> {
 }
 
 fn create(tx: &db::Transaction<'_>, management: &str) -> Result<(), StoreError> {
-    schema::initialize_empty(tx)?;
+    schema::initialize_empty(tx, schema::Layout::Ranges)?;
+    tx.pragma_update(None, "user_version", RANGE_VERSION)?;
     tx.execute_batch("DROP TABLE graph_provenance;
         CREATE TABLE execution_binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1),management TEXT NOT NULL) STRICT;")?;
     tx.execute("INSERT INTO execution_binding VALUES(1,?1)", [management])?;

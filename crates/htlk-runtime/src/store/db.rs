@@ -269,6 +269,7 @@ pub(crate) struct SqliteConnection {
     inner: rusqlite::Connection,
     max_field_bytes: usize,
     max_mcp_ancestry: usize,
+    layout: super::schema::Layout,
     projection: std::cell::RefCell<crate::store::ProjectionBatch>,
 }
 
@@ -279,6 +280,7 @@ impl SqliteConnection {
             inner,
             max_field_bytes: usize::MAX,
             max_mcp_ancestry: super::DEFAULT_MCP_ANCESTRY,
+            layout: Default::default(),
             projection: Default::default(),
         }
     }
@@ -288,6 +290,7 @@ impl SqliteConnection {
             inner,
             max_field_bytes,
             max_mcp_ancestry,
+            layout,
             projection,
         } = self;
         inner.close().map_err(|(inner, error)| {
@@ -296,6 +299,7 @@ impl SqliteConnection {
                     inner,
                     max_field_bytes,
                     max_mcp_ancestry,
+                    layout,
                     projection,
                 }),
                 error.into(),
@@ -638,6 +642,37 @@ impl Connection {
             #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
             Self::Disabled => Err(Error::Invalid),
         }
+    }
+
+    pub(super) fn use_layout(&mut self, layout: super::schema::Layout) -> Result<()> {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(db) => {
+                if layout == super::schema::Layout::Ranges {
+                    super::ranges::register(db)?;
+                }
+                db.layout = layout;
+                Ok(())
+            },
+            #[cfg(any(feature = "postgres", not(feature = "sqlite")))]
+            _ => {
+                let _ = layout;
+                Err(Error::Invalid)
+            },
+        }
+    }
+
+    pub(super) fn layout(&self) -> super::schema::Layout {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(db) => db.layout,
+            #[cfg(any(feature = "postgres", not(feature = "sqlite")))]
+            _ => Default::default(),
+        }
+    }
+
+    pub(super) fn journal_ranges(&self) -> bool {
+        self.layout() == super::schema::Layout::Ranges
     }
 
     pub(crate) fn projection(&self) -> Option<&std::cell::RefCell<crate::store::ProjectionBatch>> {
